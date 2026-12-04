@@ -18,9 +18,11 @@ use crate::ui::test_harness::{
 };
 use crate::vectors::{VectorFormatKind, VectorLayerId};
 
+use super::band_math_card::format_semantic_formula;
 use super::card::raster_card_is_loading;
 use super::{
-    LayerUiAction, LayersPanelInputs, LayersPanelState, count_visible_layers, show_layers_floating,
+    LayerUiAction, LayersPanelInputs, LayersPanelState, count_visible_and_total_layers,
+    show_layers_floating,
 };
 
 fn sample_sentinel2_layer(id: LayerId) -> LayerSummary {
@@ -35,11 +37,13 @@ fn sample_sentinel2_layer(id: LayerId) -> LayerSummary {
             epoch_b_date: "2026-07-15".to_owned(),
             epoch_a_date: None,
             winning_center_date: None,
+            no_clear_imagery: false,
             discovered_ticks: Vec::new(),
             max_cloud_cover: 20.0,
             compare: CatalogMosaicCompareMode::Single,
             has_clock_comparison: false,
             too_coarse: false,
+            viewport_mpp: 20.0,
             required_mpp: 150.0,
             max_tiles: 6,
             visible_mgrs_count: 2,
@@ -94,6 +98,7 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: true,
                     layer_summaries: &[],
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -120,16 +125,14 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
-            "Add Elevation Layer (30 m DEM)"
+            "Add Global Terrain (COP-DEM 30 m)"
         ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "3D Hillshade Relief (COP-DEM 30 m)"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "BASEMAP & TERRAIN"
-        ));
+        assert!(output_contains_text(&settled.output.shapes, "MAP BASE"));
+        assert!(output_contains_text(&settled.output.shapes, "Graticule"));
+        assert!(
+            !output_contains_text(&settled.output.shapes, "3D Hillshade Relief (COP-DEM 30 m)"),
+            "misleading 3D Hillshade Relief footer checkbox must be removed"
+        );
 
         let live_s2_act = harness.click_text("Add Live Sentinel-2 (10 m)", |ui| {
             show_layers_floating(
@@ -138,6 +141,7 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: true,
                     layer_summaries: &[],
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -152,6 +156,32 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
             .next()
         });
         assert!(matches!(live_s2_act, Some(LayerUiAction::AddLiveSentinel2)));
+
+        let graticule_act = harness.click_text("Graticule", |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: true,
+                    layer_summaries: &[],
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            )
+            .0
+            .actions
+            .into_iter()
+            .find(|a| matches!(a, LayerUiAction::SetGraticule(_)))
+        });
+        assert!(matches!(
+            graticule_act,
+            Some(LayerUiAction::SetGraticule(false))
+        ));
     }
 }
 
@@ -169,7 +199,10 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
     dirty_vec.is_dirty = true;
     let vectors = vec![dirty_vec];
 
-    assert_eq!(count_visible_layers(&layers, &vectors, &[]), 2);
+    assert_eq!(
+        count_visible_and_total_layers(&layers, &vectors, &[]),
+        (2, 3)
+    );
 
     let mut harness = HeadlessUiHarness::desktop();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
@@ -182,6 +215,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
             LayersPanelInputs {
                 active_basemap: BasemapSelection::BundledBlueMarble,
                 custom_xyz_configured: false,
+                show_graticule: false,
                 layer_summaries: &layers,
                 vector_summaries: &vectors,
                 xyz_overlays: &[],
@@ -195,6 +229,15 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
         &settled.output.shapes,
         "Ready · 10 m Sentinel-2"
     ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Draped on top"
+    ));
+    assert!(output_contains_text(&settled.output.shapes, "Style"));
+    assert!(
+        !output_contains_text(&settled.output.shapes, "Overrides"),
+        "Overrides disclosure must be replaced by Style + overflow menu"
+    );
     // Raw pool telemetry must NOT clutter the card surface (lives in tooltip).
     assert!(!output_contains_text(
         &settled.output.shapes,
@@ -213,6 +256,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
             LayersPanelInputs {
                 active_basemap: BasemapSelection::BundledBlueMarble,
                 custom_xyz_configured: false,
+                show_graticule: false,
                 layer_summaries: &layers,
                 vector_summaries: &vectors,
                 xyz_overlays: &[],
@@ -242,6 +286,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
             LayersPanelInputs {
                 active_basemap: BasemapSelection::BundledBlueMarble,
                 custom_xyz_configured: false,
+                show_graticule: false,
                 layer_summaries: &layers,
                 vector_summaries: &vectors,
                 xyz_overlays: &[],
@@ -268,6 +313,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
             LayersPanelInputs {
                 active_basemap: BasemapSelection::BundledBlueMarble,
                 custom_xyz_configured: false,
+                show_graticule: false,
                 layer_summaries: &layers,
                 vector_summaries: &vectors,
                 xyz_overlays: &[],
@@ -332,6 +378,7 @@ fn layers_pinned_footer_never_overflows_with_many_layers_and_shimmer_tracks_real
             LayersPanelInputs {
                 active_basemap: BasemapSelection::EoxSentinel2Cloudless,
                 custom_xyz_configured: false,
+                show_graticule: false,
                 layer_summaries: &stack,
                 vector_summaries: &[],
                 xyz_overlays: &[],
@@ -349,7 +396,7 @@ fn layers_pinned_footer_never_overflows_with_many_layers_and_shimmer_tracks_real
     );
     assert!(output_contains_text(
         &settled.output.shapes,
-        "Sentinel-2 Cloudless ▾"
+        "EOX Sentinel-2 Cloudless ▾"
     ));
     assert!(output_contains_text(
         &settled.output.shapes,
@@ -401,7 +448,8 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
 
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
 
-    // 1. CatalogMosaic inline Index ComboBox omits "Custom Band Math…".
+    // 1. CatalogMosaic inline Index ComboBox uses plain-English ProductRecipe::label
+    //    in the open menu and omits "Custom Band Math…".
     {
         let mut harness = HeadlessUiHarness::desktop();
         let mut state = LayersPanelState::default();
@@ -413,6 +461,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -430,6 +479,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -439,7 +489,10 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 },
             )
         });
-        assert!(output_contains_text(&popup.output.shapes, "NDVI"));
+        assert!(output_contains_text(
+            &popup.output.shapes,
+            "NDVI (Vegetation)"
+        ));
         assert!(
             !output_contains_text(&popup.output.shapes, "Custom Band Math…"),
             "CatalogMosaic inline Index dropdown must NOT include Custom Band Math…"
@@ -458,6 +511,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -475,6 +529,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -485,23 +540,28 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
             )
         });
         assert!(
+            output_contains_text(&popup.output.shapes, "NDVI (Vegetation)"),
+            "SingleRaster multispectral Index menu must show plain-English recipe labels"
+        );
+        assert!(
             output_contains_text(&popup.output.shapes, "Custom Band Math…"),
             "SingleRaster multispectral Index dropdown must include Custom Band Math…"
         );
     }
 
-    // 3. DEM Adjust section omits duplicate "Relief" mode dropdown (inline segmented pills handle it).
+    // 3. DEM Style section omits duplicate "Relief" mode dropdown (inline segmented pills handle it).
     {
         let mut harness = HeadlessUiHarness::desktop();
         let mut state = LayersPanelState::default();
         let layers = vec![sample_cop_dem_layer(dem_id)];
-        let _ = harness.click_text("Adjust", |ui| {
+        let _ = harness.click_text("Style", |ui| {
             let _ = show_layers_floating(
                 ui.ctx(),
                 vp,
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -519,6 +579,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                 LayersPanelInputs {
                     active_basemap: BasemapSelection::BundledBlueMarble,
                     custom_xyz_configured: false,
+                    show_graticule: false,
                     layer_summaries: &layers,
                     vector_summaries: &[],
                     xyz_overlays: &[],
@@ -531,7 +592,35 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
         assert!(output_contains_text(&expanded.output.shapes, "Azimuth"));
         assert!(
             !output_contains_text(&expanded.output.shapes, "Relief:"),
-            "DEM Adjust section must omit duplicate Relief dropdown"
+            "DEM Style section must omit duplicate Relief dropdown"
         );
     }
+
+    // 4. Semantic formula replaces raw `(b0 - b1) / (b0 + b1)` with `(NIR − Red) / (NIR + Red)`.
+    let ndvi_bm = BandMathSummary {
+        width: 512,
+        height: 512,
+        is_scalar: true,
+        formula_display: "(b0 - b1) / (b0 + b1)".to_owned(),
+        diff_sign: DiffSign::PostMinusPre,
+        recipe_label: "NDVI".to_owned(),
+        colormap: ColormapId::RdYlGn,
+        invert_colormap: false,
+        stretch_min: -0.2,
+        stretch_max: 0.9,
+        rgb_min: [0.0; 3],
+        rgb_max: [0.3; 3],
+        rgb_gamma: 1.0,
+        has_qa: true,
+        qa_schema: QaMaskSchema::sentinel2_scl(),
+        qa_mask_enabled: true,
+        qa_mask_bits: 0,
+        inputs: Vec::new(),
+        qa_label: None,
+        unit_warning: None,
+    };
+    assert_eq!(
+        format_semantic_formula(&ndvi_bm).as_deref(),
+        Some("(NIR − Red) / (NIR + Red)")
+    );
 }

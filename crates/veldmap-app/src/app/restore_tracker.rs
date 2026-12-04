@@ -58,6 +58,10 @@ enum SavedEntry {
     Vector(Box<SavedVectorEntry>),
 }
 
+fn normalized_layer_id(entry: &SavedLayerEntry) -> Option<&str> {
+    entry.id().map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl SavedEntry {
     fn kind(&self) -> RestoredEntryKind {
         match self {
@@ -70,6 +74,13 @@ impl SavedEntry {
                 SavedLayerEntry::CatalogMosaic(_) => RestoredEntryKind::CatalogMosaic,
             },
             Self::Vector(_) => RestoredEntryKind::Vector,
+        }
+    }
+
+    fn stable_id(&self) -> Option<&str> {
+        match self {
+            Self::Raster(entry) => normalized_layer_id(entry),
+            Self::Vector(_) => None,
         }
     }
 
@@ -132,6 +143,8 @@ pub(super) struct SessionRestoreTracker {
     pending_swipe: Option<SavedSwipeState>,
     restored_layer_ids: HashMap<usize, LayerId>,
     layer_slots: HashMap<LayerId, usize>,
+    restored_stable_ids: HashMap<String, LayerId>,
+    layer_stable_ids: HashMap<LayerId, String>,
 }
 
 impl Default for SessionRestoreTracker {
@@ -145,6 +158,8 @@ impl Default for SessionRestoreTracker {
             pending_swipe: None,
             restored_layer_ids: HashMap::new(),
             layer_slots: HashMap::new(),
+            restored_stable_ids: HashMap::new(),
+            layer_stable_ids: HashMap::new(),
         }
     }
 }
@@ -172,6 +187,8 @@ impl SessionRestoreTracker {
         self.pending_swipe = swipe;
         self.restored_layer_ids.clear();
         self.layer_slots.clear();
+        self.restored_stable_ids.clear();
+        self.layer_stable_ids.clear();
     }
 
     pub(super) fn begin_session_restore(
@@ -183,16 +200,23 @@ impl SessionRestoreTracker {
         self.pending_swipe = swipe;
         self.restored_layer_ids.clear();
         self.layer_slots.clear();
+        self.restored_stable_ids.clear();
+        self.layer_stable_ids.clear();
     }
 
     /// Record a synchronously opened restored layer (such as a `Timeline`
-    /// entry) directly against its saved painter's-order slot without staging
-    /// a temporary pending entry.
+    /// entry) directly against its saved painter's-order slot and optional
+    /// stable layer ID without staging a temporary pending entry.
     pub(super) fn record_opened_layer(
         &mut self,
         layer_index: Option<usize>,
+        stable_id: Option<&str>,
         id: LayerId,
     ) -> Option<usize> {
+        if let Some(sid) = stable_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.restored_stable_ids.insert(sid.to_owned(), id);
+            self.layer_stable_ids.insert(id, sid.to_owned());
+        }
         let idx = layer_index?;
         self.restored_layer_ids.insert(idx, id);
         self.layer_slots.insert(id, idx);
@@ -261,10 +285,16 @@ impl SessionRestoreTracker {
             && let Some(pos) = self.pending.iter().position(|e| e.restore_id == rid)
         {
             let entry = self.pending.remove(pos);
-            if let (Some(idx), Some(lid)) = (entry.layer_index, opened_layer_id) {
-                self.restored_layer_ids.insert(idx, lid);
-                self.layer_slots.insert(lid, idx);
-                return Some(idx);
+            if let Some(lid) = opened_layer_id {
+                if let Some(sid) = entry.saved.stable_id() {
+                    self.restored_stable_ids.insert(sid.to_owned(), lid);
+                    self.layer_stable_ids.insert(lid, sid.to_owned());
+                }
+                if let Some(idx) = entry.layer_index {
+                    self.restored_layer_ids.insert(idx, lid);
+                    self.layer_slots.insert(lid, idx);
+                    return Some(idx);
+                }
             }
             return entry.layer_index;
         }
@@ -321,6 +351,18 @@ impl SessionRestoreTracker {
         true
     }
 
+    fn has_pending_stable_id(&self, stable_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|p| p.saved.stable_id() == Some(stable_id))
+    }
+
+    fn has_unavailable_stable_id(&self, stable_id: &str) -> bool {
+        self.unavailable
+            .iter()
+            .any(|u| u.saved.stable_id() == Some(stable_id))
+    }
+
     fn has_pending_slot(&self, slot: usize) -> bool {
         self.pending
             .iter()
@@ -333,35 +375,50 @@ impl SessionRestoreTracker {
             .any(|u| matches!(u.saved, SavedEntry::Raster(_)) && u.layer_index == Some(slot))
     }
 
-    /// Resolve saved swipe indices into live [`LayerId`]s once all referenced
-    /// slots have opened (supporting both [`SavedSwipeMode::BetweenLayers`] and
-    /// [`SavedSwipeMode::IntraLayerEpochs`]). If a referenced slot failed into
-    /// `unavailable` (e.g. offline launch), keeps `pending_swipe` preserved so
-    /// quitting never wipes the user's swipe setup and retrying unavailable
-    /// layers restores it.
+    fn is_swipe_target_waiting(&self, stable_id: Option<&str>, slot: Option<usize>) -> bool {
+        if let Some(sid) = stable_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.has_pending_stable_id(sid) || self.has_unavailable_stable_id(sid);
+        }
+        slot.is_some_and(|idx| self.has_pending_slot(idx) || self.has_unavailable_slot(idx))
+    }
+
+    fn resolve_swipe_target(
+        &self,
+        stable_id: Option<&str>,
+        slot: Option<usize>,
+    ) -> Option<LayerId> {
+        if let Some(sid) = stable_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.restored_stable_ids.get(sid).copied();
+        }
+        slot.and_then(|idx| self.restored_layer_ids.get(&idx).copied())
+    }
+
+    /// Resolve saved swipe references into live [`LayerId`]s (by stable layer
+    /// ID first, falling back to positional slot index for legacy `v1` fixtures
+    /// without IDs) once all referenced slots have opened (supporting both
+    /// [`SavedSwipeMode::BetweenLayers`] and [`SavedSwipeMode::IntraLayerEpochs`]).
+    /// If a referenced slot failed into `unavailable` (e.g. offline launch),
+    /// keeps `pending_swipe` preserved so quitting never wipes the user's swipe
+    /// setup and retrying unavailable layers restores it.
     pub(super) fn try_resolve_pending_swipe(&mut self) -> Option<(f32, AppSwipeTarget)> {
-        let sw = self.pending_swipe?;
+        let sw = self.pending_swipe.clone()?;
         if !sw.active {
             self.pending_swipe = None;
             return None;
         }
         match sw.mode {
             SavedSwipeMode::BetweenLayers => {
-                let slots = [sw.left_layer_index, sw.right_layer_index];
-                if slots
-                    .into_iter()
-                    .flatten()
-                    .any(|idx| self.has_pending_slot(idx) || self.has_unavailable_slot(idx))
+                if self.is_swipe_target_waiting(sw.left_layer_id.as_deref(), sw.left_layer_index)
+                    || self
+                        .is_swipe_target_waiting(sw.right_layer_id.as_deref(), sw.right_layer_index)
                 {
                     return None;
                 }
                 self.pending_swipe = None;
-                let left = sw
-                    .left_layer_index
-                    .and_then(|i| self.restored_layer_ids.get(&i).copied());
-                let right = sw
-                    .right_layer_index
-                    .and_then(|i| self.restored_layer_ids.get(&i).copied());
+                let left =
+                    self.resolve_swipe_target(sw.left_layer_id.as_deref(), sw.left_layer_index);
+                let right =
+                    self.resolve_swipe_target(sw.right_layer_id.as_deref(), sw.right_layer_index);
                 if left.is_none() && right.is_none() {
                     return None;
                 }
@@ -374,15 +431,18 @@ impl SessionRestoreTracker {
                 ))
             }
             SavedSwipeMode::IntraLayerEpochs => {
-                let Some(idx) = sw.target_layer_index else {
+                if sw.target_layer_id.is_none() && sw.target_layer_index.is_none() {
                     self.pending_swipe = None;
                     return None;
-                };
-                if self.has_pending_slot(idx) || self.has_unavailable_slot(idx) {
+                }
+                if self
+                    .is_swipe_target_waiting(sw.target_layer_id.as_deref(), sw.target_layer_index)
+                {
                     return None;
                 }
                 self.pending_swipe = None;
-                let layer_id = self.restored_layer_ids.get(&idx).copied()?;
+                let layer_id = self
+                    .resolve_swipe_target(sw.target_layer_id.as_deref(), sw.target_layer_index)?;
                 Some((
                     sw.split_t,
                     AppSwipeTarget::IntraLayerEpochs {
@@ -465,7 +525,12 @@ impl SessionRestoreTracker {
             live_entries.len() + slotted_preserved.len() + unslotted_preserved.len(),
         );
         let mut preserved_iter = slotted_preserved.into_iter().peekable();
-        for (lid, entry) in live_entries {
+        for (lid, mut entry) in live_entries {
+            if normalized_layer_id(&entry).is_none()
+                && let Some(sid) = self.layer_stable_ids.get(&lid)
+            {
+                entry.set_id(Some(sid.clone()));
+            }
             let live_slot = self.layer_slots.get(&lid).copied();
             if let Some(slot) = live_slot {
                 while preserved_iter
@@ -505,36 +570,68 @@ impl SessionRestoreTracker {
             return None;
         }
         if let Some((split_t, target)) = live_swipe {
-            let find_live = |tid: LayerId| merged.iter().position(|(lid, _, _)| *lid == Some(tid));
+            let find_live = |tid: LayerId| -> Option<(usize, Option<String>)> {
+                merged
+                    .iter()
+                    .position(|(lid, _, _)| *lid == Some(tid))
+                    .map(|idx| (idx, normalized_layer_id(&merged[idx].2).map(str::to_owned)))
+            };
             return match target {
                 AppSwipeTarget::BetweenLayers {
                     left_layer,
                     right_layer,
-                } => Some(SavedSwipeState::between_layers(
-                    split_t,
-                    left_layer.and_then(find_live),
-                    right_layer.and_then(find_live),
-                )),
-                AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => find_live(layer_id)
-                    .map(|idx| SavedSwipeState::intra_layer_epochs(split_t, idx, swapped)),
+                } => {
+                    let left = left_layer.and_then(find_live);
+                    let right = right_layer.and_then(find_live);
+                    Some(SavedSwipeState::between_layers_with_ids(
+                        split_t,
+                        left.as_ref().map(|(i, _)| *i),
+                        right.as_ref().map(|(i, _)| *i),
+                        left.and_then(|(_, id)| id),
+                        right.and_then(|(_, id)| id),
+                    ))
+                }
+                AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
+                    find_live(layer_id).map(|(idx, id)| {
+                        SavedSwipeState::intra_layer_epochs_with_id(split_t, idx, id, swapped)
+                    })
+                }
             };
         }
-        let sw = self.pending_swipe.filter(|s| s.active)?;
-        let remap_slot = |old_slot: Option<usize>| {
-            old_slot.and_then(|os| merged.iter().position(|(_, slot, _)| *slot == Some(os)))
-        };
+        let sw = self.pending_swipe.as_ref().filter(|s| s.active)?;
+        let remap_ref =
+            |stable_id: Option<&str>, old_slot: Option<usize>| -> Option<(usize, Option<String>)> {
+                if let Some(sid) = stable_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    return merged
+                        .iter()
+                        .position(|(_, _, entry)| normalized_layer_id(entry) == Some(sid))
+                        .map(|idx| (idx, Some(sid.to_owned())));
+                }
+                old_slot
+                    .and_then(|os| merged.iter().position(|(_, slot, _)| *slot == Some(os)))
+                    .map(|idx| (idx, normalized_layer_id(&merged[idx].2).map(str::to_owned)))
+            };
         match sw.mode {
             SavedSwipeMode::BetweenLayers => {
-                let left = remap_slot(sw.left_layer_index);
-                let right = remap_slot(sw.right_layer_index);
+                let left = remap_ref(sw.left_layer_id.as_deref(), sw.left_layer_index);
+                let right = remap_ref(sw.right_layer_id.as_deref(), sw.right_layer_index);
                 if left.is_none() && right.is_none() {
                     None
                 } else {
-                    Some(SavedSwipeState::between_layers(sw.split_t, left, right))
+                    Some(SavedSwipeState::between_layers_with_ids(
+                        sw.split_t,
+                        left.as_ref().map(|(i, _)| *i),
+                        right.as_ref().map(|(i, _)| *i),
+                        left.and_then(|(_, id)| id),
+                        right.and_then(|(_, id)| id),
+                    ))
                 }
             }
-            SavedSwipeMode::IntraLayerEpochs => remap_slot(sw.target_layer_index)
-                .map(|idx| SavedSwipeState::intra_layer_epochs(sw.split_t, idx, sw.swapped)),
+            SavedSwipeMode::IntraLayerEpochs => {
+                remap_ref(sw.target_layer_id.as_deref(), sw.target_layer_index).map(|(idx, id)| {
+                    SavedSwipeState::intra_layer_epochs_with_id(sw.split_t, idx, id, sw.swapped)
+                })
+            }
         }
     }
 

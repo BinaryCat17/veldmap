@@ -284,6 +284,7 @@ mod tests {
             self_href: Some(format!("https://stac.example.com/items/{id}")),
             datetime: Some(dt.to_owned()),
             cloud_cover: Some(cloud),
+            nodata_percentage: None,
             platform: Some("sentinel-2a".to_owned()),
             processing_level: Some(level.to_owned()),
             mgrs_tile: Some(tile.to_owned()),

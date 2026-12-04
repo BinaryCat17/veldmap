@@ -44,10 +44,17 @@ pub(super) struct CompositeUniformSpec {
 }
 
 impl CompositeUniformSpec {
-    pub(super) fn from_mode(mode: &DrawBandMathMode, opacity: f32) -> Self {
+    pub(super) fn from_mode(
+        mode: &DrawBandMathMode,
+        rgb_input_is_srgb: bool,
+        opacity: f32,
+    ) -> Self {
         let (shader_mode, expr) = match mode {
             DrawBandMathMode::Scalar(compiled) => {
                 (BandMathCompositeMode::ScalarExpr, Some(**compiled))
+            }
+            DrawBandMathMode::Rgb if rgb_input_is_srgb => {
+                (BandMathCompositeMode::RgbCompositeSrgbInput, None)
             }
             DrawBandMathMode::Rgb => (BandMathCompositeMode::RgbComposite, None),
         };
@@ -138,6 +145,10 @@ pub(super) struct PreparedBandMath {
 
 /// Push uniforms for every visible ready scene in `epochs`, intersecting each
 /// scene's projected AABB scissor with `layer_scissor`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by BandMath, TemporalDiff, and BandMathRgb CrossFade"
+)]
 pub(super) fn push_visible_band_scenes(
     ctx: &BandMathUniformCtx<'_>,
     arena: &mut DynamicUniformArena,
@@ -146,6 +157,7 @@ pub(super) fn push_visible_band_scenes(
     band_count: usize,
     qa_mask: DrawQaMaskConfig,
     mrt_flags: &[bool],
+    dilate_mask: bool,
 ) -> Vec<PreparedBandMathScene> {
     let mut scenes = Vec::new();
     for (scene_idx, epoch) in epochs.iter().enumerate() {
@@ -167,6 +179,7 @@ pub(super) fn push_visible_band_scenes(
             epoch.qa.as_ref(),
             qa_mask,
             use_mrt,
+            dilate_mask,
         );
         scenes.push(PreparedBandMathScene {
             scene_idx,
@@ -394,6 +407,10 @@ pub(super) fn push_band_math_uniforms(
     };
 
     let n = bm.mode.required_bands();
+    // Enable 3x3 source-texel QA dilation strictly for visual RGB composites
+    // (trimming 20 m cloud-edge halos) while preserving exact 1:1 source-texel
+    // masking for scientific scalar indices to match CPU CursorProber & Analytics.
+    let dilate_mask = matches!(bm.mode, DrawBandMathMode::Rgb);
     let mut scenes = push_visible_band_scenes(
         ctx,
         arena,
@@ -402,6 +419,7 @@ pub(super) fn push_band_math_uniforms(
         n,
         bm.qa_mask,
         mrt_flags,
+        dilate_mask,
     );
     if scenes.is_empty() {
         return PreparedBandMath {
@@ -423,7 +441,7 @@ pub(super) fn push_band_math_uniforms(
             rgb_max: bm.rgb_max,
             rgb_gamma: bm.rgb_gamma,
             invert_colormap: bm.invert_colormap,
-            ..CompositeUniformSpec::from_mode(&bm.mode, opacity)
+            ..CompositeUniformSpec::from_mode(&bm.mode, bm.rgb_input_is_srgb, opacity)
         },
     );
 

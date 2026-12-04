@@ -7,20 +7,24 @@
 //! Strictly presentation-only (`ui_forbidden`-compliant).
 
 use eframe::egui;
+use veldmap_core::expr::DiffSign;
 
+use crate::colormap::ColormapId;
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
 use crate::measure::{MeasureMode, MeasureSummary};
 use crate::vectors::{EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerSummary};
 
 use super::hud::swipe::{
-    SwipeHudAction, SwipeHudMode, format_swipe_layer_label, format_swipe_side_label,
-    truncate_badge_label,
+    CompareBarMode, CompareDatesChoice, CompareDatesMode, SwipeHudAction, format_swipe_layer_label,
+    format_swipe_side_label, truncate_badge_label,
 };
 use super::icons::{IconKind, paint_icon};
 use super::theme;
 use super::tools::vector_editor::VectorEditorAction;
-use super::widgets::{floating_pill_frame, icon_button_sized, segmented_control};
+use super::widgets::{
+    floating_pill_frame, icon_button_sized, segmented_control, track_response_drag_commit,
+};
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
 
 const MODE_PILL_CTRL_HEIGHT_PT: f32 = 22.0;
@@ -394,8 +398,8 @@ pub(crate) enum ActiveModePill<'a> {
         summary: MeasureSummary,
         notice: Option<&'a str>,
     },
-    Swipe {
-        mode: &'a SwipeHudMode,
+    Compare {
+        mode: &'a CompareBarMode,
         layers: &'a [LayerListEntry],
         primary_temporal_layer: Option<LayerId>,
     },
@@ -674,38 +678,38 @@ fn show_measure_pill_contents(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SwipePillKind {
+enum ComparePillKind {
     Layers,
     Dates,
 }
 
-fn show_swipe_pill_contents(
+fn show_compare_pill_contents(
     ui: &mut egui::Ui,
-    mode: &SwipeHudMode,
+    mode: &CompareBarMode,
     layers: &[LayerListEntry],
     primary_temporal_layer: Option<LayerId>,
     avail_w: f32,
     actions: &mut Vec<ModePillAction>,
 ) {
-    let cur_kind = match mode {
-        SwipeHudMode::BetweenLayers { .. } => SwipePillKind::Layers,
-        SwipeHudMode::IntraLayerEpochs { .. } => SwipePillKind::Dates,
+    let (cur_kind, dates_layer_id) = match mode {
+        CompareBarMode::Layers { .. } => (ComparePillKind::Layers, primary_temporal_layer),
+        CompareBarMode::Dates { layer_id, .. } => (ComparePillKind::Dates, Some(*layer_id)),
     };
 
-    if let Some(temporal_id) = primary_temporal_layer {
+    if let Some(temporal_id) = dates_layer_id {
         if let Some(next_kind) = segmented_control(
             ui,
             cur_kind,
             &[
-                (SwipePillKind::Layers, "Layers"),
-                (SwipePillKind::Dates, "Dates A↔B"),
+                (ComparePillKind::Layers, "Layers"),
+                (ComparePillKind::Dates, "Dates"),
             ],
         ) {
             match next_kind {
-                SwipePillKind::Layers => {
+                ComparePillKind::Layers => {
                     actions.push(ModePillAction::Swipe(SwipeHudAction::SwitchToBetweenLayers));
                 }
-                SwipePillKind::Dates => {
+                ComparePillKind::Dates => {
                     actions.push(ModePillAction::Swipe(
                         SwipeHudAction::SwitchToIntraLayerEpochs(temporal_id),
                     ));
@@ -716,8 +720,8 @@ fn show_swipe_pill_contents(
     }
 
     match mode {
-        SwipeHudMode::BetweenLayers { left, right } => {
-            let combo_w = ((avail_w - 280.0) * 0.5).clamp(78.0, 136.0);
+        CompareBarMode::Layers { left, right } => {
+            let combo_w = ((avail_w - 260.0) * 0.5).clamp(78.0, 136.0);
             ui.label(egui::RichText::new("L:").small().color(theme::TEXT_MUTED));
             if let Some(a) = show_swipe_side_combo(
                 ui,
@@ -747,41 +751,155 @@ fn show_swipe_pill_contents(
                 actions.push(ModePillAction::Swipe(a));
             }
         }
-        SwipeHudMode::IntraLayerEpochs {
-            layer_name,
-            left_label,
-            right_label,
-            ..
+        CompareBarMode::Dates {
+            layer_id,
+            is_catalog,
+            supports_scalar_diff,
+            supports_cross_fade,
+            mode: dates_mode,
         } => {
-            if avail_w >= 540.0 {
-                ui.label(
-                    egui::RichText::new(truncate_badge_label(layer_name, 16))
+            let cur_choice = dates_mode.choice();
+            let second_option = if *supports_scalar_diff {
+                Some((CompareDatesChoice::ScalarDiff, "Δ Diff"))
+            } else if *supports_cross_fade {
+                Some((CompareDatesChoice::Fade, "Fade"))
+            } else {
+                None
+            };
+            if let Some(second) = second_option {
+                if let Some(next_choice) = segmented_control(
+                    ui,
+                    cur_choice,
+                    &[(CompareDatesChoice::Swipe, "Swipe"), second],
+                ) {
+                    actions.push(ModePillAction::Swipe(SwipeHudAction::SetDatesMode {
+                        layer_id: *layer_id,
+                        choice: next_choice,
+                    }));
+                }
+                ui.separator();
+            }
+
+            match dates_mode {
+                CompareDatesMode::Swipe {
+                    left_label,
+                    right_label,
+                } => {
+                    ui.label(
+                        egui::RichText::new(format!("L: {}", truncate_badge_label(left_label, 12)))
+                            .small()
+                            .monospace()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if pill_button(ui, "⇄")
+                        .on_hover_text("Swap Epoch A and Epoch B sides")
+                        .clicked()
+                    {
+                        actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "R: {}",
+                            truncate_badge_label(right_label, 12)
+                        ))
                         .small()
-                        .strong()
+                        .monospace()
                         .color(theme::TEXT_PRIMARY),
-                );
+                    );
+                }
+                CompareDatesMode::Fade {
+                    blend_t,
+                    date_a,
+                    date_b,
+                } => {
+                    let mut blend = blend_t.clamp(0.0, 1.0);
+                    let pct_b = (blend * 100.0).round() as u32;
+                    let pct_a = 100u32.saturating_sub(pct_b);
+                    let tip = format!("Cross-fade: {pct_a}% {date_a} ↔ {pct_b}% {date_b}");
+                    ui.label(
+                        egui::RichText::new("A")
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .on_hover_text(format!("Epoch A: {date_a}"));
+                    ui.spacing_mut().slider_width = 92.0;
+                    let resp = ui
+                        .add(
+                            egui::Slider::new(&mut blend, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text(tip);
+                    if let Some(commit) =
+                        track_response_drag_commit(ui, ("compare_bar_fade", *layer_id), &resp)
+                            .into_commit()
+                    {
+                        actions.push(ModePillAction::Swipe(SwipeHudAction::SetCrossFadeBlend {
+                            layer_id: *layer_id,
+                            is_catalog: *is_catalog,
+                            blend_t: blend,
+                            commit,
+                        }));
+                    }
+                    ui.label(
+                        egui::RichText::new("B")
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .on_hover_text(format!("Epoch B: {date_b}"));
+                }
+                CompareDatesMode::ScalarDiff {
+                    diff_sign,
+                    colormap,
+                    invert_colormap,
+                } => {
+                    let (sign_lbl, sign_tip) = match diff_sign {
+                        DiffSign::PreMinusPost => {
+                            ("A − B", "Difference sign: Pre (A) minus Post (B)")
+                        }
+                        DiffSign::PostMinusPre => {
+                            ("B − A", "Difference sign: Post (B) minus Pre (A)")
+                        }
+                    };
+                    ui.label(
+                        egui::RichText::new(sign_lbl)
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .on_hover_text(sign_tip);
+
+                    let mut selected_cm = *colormap;
+                    egui::ComboBox::from_id_salt(("compare_bar_diff_cm", *layer_id))
+                        .width(78.0)
+                        .selected_text(egui::RichText::new(selected_cm.label()).small())
+                        .show_ui(ui, |ui| {
+                            for cm in ColormapId::ALL {
+                                if ui
+                                    .selectable_value(&mut selected_cm, cm, cm.label())
+                                    .clicked()
+                                    && selected_cm != *colormap
+                                {
+                                    actions.push(ModePillAction::Swipe(
+                                        SwipeHudAction::SetDiffColormap {
+                                            layer_id: *layer_id,
+                                            is_catalog: *is_catalog,
+                                            colormap: selected_cm,
+                                            invert: *invert_colormap,
+                                        },
+                                    ));
+                                }
+                            }
+                        });
+                }
             }
-            ui.label(
-                egui::RichText::new(format!("L: {}", truncate_badge_label(left_label, 14)))
-                    .small()
-                    .color(theme::TEXT_PRIMARY),
-            );
-            if pill_button(ui, "⇄")
-                .on_hover_text("Swap Epoch A and Epoch B sides")
-                .clicked()
-            {
-                actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
-            }
-            ui.label(
-                egui::RichText::new(format!("R: {}", truncate_badge_label(right_label, 14)))
-                    .small()
-                    .color(theme::TEXT_PRIMARY),
-            );
         }
     }
 
     if pill_button(ui, "Done")
-        .on_hover_text("Exit Swipe mode (Esc)")
+        .on_hover_text("Exit Compare mode (Esc)")
         .clicked()
     {
         actions.push(ModePillAction::Swipe(SwipeHudAction::Close));
@@ -823,7 +941,12 @@ fn format_compact_edit_metrics(summary: &VectorEditorSummary) -> Option<(String,
 
 fn edit_vector_draw_hint(summary: &VectorEditorSummary) -> Option<&'static str> {
     match summary.tool {
-        VectorEditTool::DrawPolygon | VectorEditTool::DrawLine
+        VectorEditTool::DrawPolygon
+            if summary.draft_vertex_count == 0 || !summary.can_finish_draft =>
+        {
+            Some("Click map to add vertices · Click start point or double-click to finish")
+        }
+        VectorEditTool::DrawLine
             if summary.draft_vertex_count == 0 || !summary.can_finish_draft =>
         {
             Some("Click map to add vertices · Double-click to finish")
@@ -896,7 +1019,7 @@ fn show_edit_vector_pill_contents(
         actions.push(ModePillAction::Edit(VectorEditorAction::SetTool(next_tool)));
     }
 
-    // 3. Compact 22×22 bordered Undo / Redo icon buttons.
+    // 3. Compact 22×22 bordered Undo / Redo / Delete icon buttons.
     if pill_icon_button(ui, IconKind::Undo, summary.can_undo, "Undo (Ctrl+Z)").clicked()
         && summary.can_undo
     {
@@ -906,6 +1029,22 @@ fn show_edit_vector_pill_contents(
         && summary.can_redo
     {
         actions.push(ModePillAction::Edit(VectorEditorAction::Redo));
+    }
+    if summary.selected_row.is_some() {
+        let (delete_action, delete_tip) = if summary.can_delete_selected_vertex {
+            (
+                VectorEditorAction::DeleteSelectedVertex,
+                "Delete selected vertex (Del)",
+            )
+        } else {
+            (
+                VectorEditorAction::DeleteSelectedFeature,
+                "Delete selected feature (Del)",
+            )
+        };
+        if pill_icon_button(ui, IconKind::Trash, true, delete_tip).clicked() {
+            actions.push(ModePillAction::Edit(delete_action));
+        }
     }
 
     // 4. Draft Finish / Cancel when drafting Polygon/Line.
@@ -1020,8 +1159,8 @@ fn show_edit_vector_pill_contents(
         }
     });
 
-    // 8. Done.
-    if pill_button(ui, "Done")
+    // 8. Exit Edit.
+    if pill_button(ui, "Exit Edit")
         .on_hover_text("Exit Draw / Edit mode (Esc)")
         .clicked()
     {
@@ -1079,12 +1218,12 @@ pub(crate) fn show_mode_pill(
                                             &mut actions,
                                         );
                                     }
-                                    ActiveModePill::Swipe {
+                                    ActiveModePill::Compare {
                                         mode,
                                         layers,
                                         primary_temporal_layer,
                                     } => {
-                                        show_swipe_pill_contents(
+                                        show_compare_pill_contents(
                                             ui,
                                             mode,
                                             layers,
@@ -1188,7 +1327,6 @@ mod tests {
     use eframe::egui;
 
     use crate::measure::{MeasureMode, MeasureSummary};
-    use crate::ui::hud::SwipeHudMode;
     use crate::ui::test_harness::{
         HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
         output_contains_text,
@@ -1292,36 +1430,130 @@ mod tests {
             assert!(output_contains_text(&measure.output.shapes, "Distance"));
             assert!(output_contains_text(&measure.output.shapes, "Done"));
 
-            // Swipe mode pill (IntraLayerEpochs with Layers | Dates A↔B switch).
+            // Unified Compare Bar: Dates + Swipe, Dates + Fade, Dates + Δ Diff, and Layers.
             let lid = LayerId::from_raw_for_test(1);
-            let swipe_mode = SwipeHudMode::IntraLayerEpochs {
-                layer_name: "Sentinel-2 L2A".to_owned(),
-                left_label: "2024-06-01".to_owned(),
-                right_label: "2024-07-01".to_owned(),
+            let compare_swipe = CompareBarMode::Dates {
+                layer_id: lid,
+                is_catalog: true,
+                supports_scalar_diff: false,
+                supports_cross_fade: true,
+                mode: CompareDatesMode::Swipe {
+                    left_label: "2024-06-01".to_owned(),
+                    right_label: "2024-07-01".to_owned(),
+                },
             };
             let swipe = harness.run_two_frames(|ui| {
                 show_mode_pill(
                     ui.ctx(),
                     vp,
                     safe,
-                    ActiveModePill::Swipe {
-                        mode: &swipe_mode,
+                    ActiveModePill::Compare {
+                        mode: &compare_swipe,
                         layers: &[],
                         primary_temporal_layer: Some(lid),
                     },
                 )
             });
             assert_finite_panel_rect(swipe.value.1, viewport);
-            assert!(output_contains_text(&swipe.output.shapes, "Dates A↔B"));
+            assert!(output_contains_text(&swipe.output.shapes, "Layers"));
+            assert!(output_contains_text(&swipe.output.shapes, "Dates"));
+            assert!(output_contains_text(&swipe.output.shapes, "Swipe"));
+            assert!(output_contains_text(&swipe.output.shapes, "Fade"));
+            assert!(output_contains_text(&swipe.output.shapes, "L: 2024-06-01"));
+            assert!(output_contains_text(&swipe.output.shapes, "R: 2024-07-01"));
             assert!(
-                !output_contains_text(&swipe.output.shapes, "vs Basemap"),
-                "redundant 'vs Basemap' button must be removed from IntraLayerEpochs pill"
+                swipe.value.1.height() <= 40.0 && swipe.value.1.width() <= 570.0,
+                "Compare Bar (Dates/Swipe) must stay on 1 compact row <= 570 pt, got {:?}",
+                swipe.value.1.size()
             );
+
+            // Dates + Fade keeps Compare Bar open with inline A..B slider and Done button.
+            let compare_fade = CompareBarMode::Dates {
+                layer_id: lid,
+                is_catalog: true,
+                supports_scalar_diff: false,
+                supports_cross_fade: true,
+                mode: CompareDatesMode::Fade {
+                    blend_t: 0.4,
+                    date_a: "2024-06-01".to_owned(),
+                    date_b: "2024-07-01".to_owned(),
+                },
+            };
+            let fade = harness.run_two_frames(|ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Compare {
+                        mode: &compare_fade,
+                        layers: &[],
+                        primary_temporal_layer: Some(lid),
+                    },
+                )
+            });
+            assert_finite_panel_rect(fade.value.1, viewport);
+            assert!(output_contains_text(&fade.output.shapes, "Fade"));
+            assert!(output_contains_text(&fade.output.shapes, "Done"));
             assert!(
-                swipe.value.1.height() <= 40.0,
-                "Swipe Mode Pill must stay on 1 clean row, got height={}",
-                swipe.value.1.height()
+                fade.value.1.height() <= 40.0 && fade.value.1.width() <= 570.0,
+                "Compare Bar (Dates/Fade) must stay on 1 compact row <= 570 pt, got {:?}",
+                fade.value.1.size()
             );
+
+            // Dates + Δ Diff shows sign indicator (A − B / B − A) and colormap selector on 1 row.
+            let compare_diff = CompareBarMode::Dates {
+                layer_id: lid,
+                is_catalog: true,
+                supports_scalar_diff: true,
+                supports_cross_fade: false,
+                mode: CompareDatesMode::ScalarDiff {
+                    diff_sign: DiffSign::PreMinusPost,
+                    colormap: ColormapId::RdBu,
+                    invert_colormap: false,
+                },
+            };
+            let diff = harness.run_two_frames(|ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Compare {
+                        mode: &compare_diff,
+                        layers: &[],
+                        primary_temporal_layer: Some(lid),
+                    },
+                )
+            });
+            assert_finite_panel_rect(diff.value.1, viewport);
+            assert!(output_contains_text(&diff.output.shapes, "Δ Diff"));
+            assert!(output_contains_text(&diff.output.shapes, "A − B"));
+            assert!(output_contains_text(&diff.output.shapes, "RdBu"));
+            assert!(
+                diff.value.1.height() <= 40.0 && diff.value.1.width() <= 570.0,
+                "Compare Bar (Dates/Δ Diff) must stay on 1 compact row <= 570 pt, got {:?}",
+                diff.value.1.size()
+            );
+
+            // Clicking "Δ Diff" emits SetDatesMode { ScalarDiff } and clicking "Layers" switches cleanly.
+            let click_layers = harness.click_text("Layers", |ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Compare {
+                        mode: &compare_diff,
+                        layers: &[],
+                        primary_temporal_layer: Some(lid),
+                    },
+                )
+                .0
+                .into_iter()
+                .next()
+            });
+            assert!(matches!(
+                click_layers,
+                Some(ModePillAction::Swipe(SwipeHudAction::SwitchToBetweenLayers))
+            ));
 
             // Edit mode pill at 1280×800 with BOTH Layers AND Inspector open:
             // Row 1 controls fit strictly on 1 single row (<= 490 pt) with Done
@@ -1378,8 +1610,8 @@ mod tests {
                 });
                 assert_finite_panel_rect(edit.value.1, egui::vec2(1280.0, 800.0));
                 assert!(
-                    edit.value.1.width() <= 490.0,
-                    "Edit Mode Pill Row 1 must stay compact <= 490 pt, got width={:.1}",
+                    edit.value.1.width() <= 520.0,
+                    "Edit Mode Pill Row 1 must stay compact <= 520 pt, got width={:.1}",
                     edit.value.1.width()
                 );
                 let select_r =
@@ -1387,25 +1619,28 @@ mod tests {
                         .expect("Select tool pill");
                 let props_r = crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Props")
                     .expect("Props button");
-                let done_r = crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Done")
-                    .expect("Done button");
+                let done_r =
+                    crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Exit Edit")
+                        .expect("Exit Edit button");
                 let hint_r = crate::ui::test_harness::find_text_rect(
                     &edit.output.shapes,
-                    "Click map to add vertices · Double-click to finish",
+                    "Click map to add vertices · Click start point or double-click to finish",
                 )
                 .expect("inline drawing hint");
                 assert!(
                     (select_r.center().y - done_r.center().y).abs() <= 3.0
                         && (props_r.center().y - done_r.center().y).abs() <= 3.0,
-                    "Select ({select_r:?}), Props ({props_r:?}), and Done ({done_r:?}) must share 1 single row"
+                    "Select ({select_r:?}), Props ({props_r:?}), and Exit Edit ({done_r:?}) must share 1 single row"
                 );
                 assert!(
                     hint_r.top() > done_r.bottom(),
                     "drawing hint ({hint_r:?}) must sit cleanly on a dedicated sub-line below Row 1 ({done_r:?})"
                 );
 
-                // In Select mode (no drawing hint), the entire Edit Mode Pill is strictly 1 row.
+                // In Select mode with a selected feature (Delete icon shown), the entire
+                // Edit Mode Pill stays strictly 1 compact row (<= 560 pt).
                 summary.tool = VectorEditTool::SelectAndEdit;
+                summary.selected_row = Some(0);
                 let select_mode = edit_harness.run_two_frames(|ui| {
                     show_mode_pill(
                         ui.ctx(),
@@ -1422,6 +1657,11 @@ mod tests {
                     select_mode.value.1.height() <= 40.0,
                     "Select-mode Edit Pill must stay strictly 1 row, got height={:.1}",
                     select_mode.value.1.height()
+                );
+                assert!(
+                    select_mode.value.1.width() <= 560.0,
+                    "Select-mode Edit Pill with Delete button must stay compact <= 560 pt, got width={:.1}",
+                    select_mode.value.1.width()
                 );
             }
 

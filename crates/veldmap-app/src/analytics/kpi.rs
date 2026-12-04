@@ -63,7 +63,8 @@ impl QaMaskPercent {
         }
     }
 
-    /// Concise table cell label (`"n/a"`, `"—"`, or `"12%"`).
+    /// Concise table cell label for the masked percentage (`"n/a"`, `"—"`, or `"12%"`).
+    #[cfg(test)]
     pub(crate) fn format_cell(self) -> String {
         match self {
             Self::Disabled => "n/a".to_owned(),
@@ -72,12 +73,31 @@ impl QaMaskPercent {
         }
     }
 
-    /// Sort key placing numeric percentages before `NoPixels` / `Disabled`.
-    pub(crate) fn sort_value(self) -> Option<f64> {
+    /// Percentage of unmasked valid pixels (`100.0 - masked_pct`), or `None`
+    /// when QA masking is disabled or no pixels exist.
+    pub(crate) fn valid_percent(self) -> Option<f64> {
         match self {
-            Self::Percent(p) => Some(p),
+            Self::Percent(masked_pct) => Some((100.0 - masked_pct).clamp(0.0, 100.0)),
             Self::NoPixels | Self::Disabled => None,
         }
+    }
+
+    /// Concise table cell label for the `Valid%` column (`"n/a"`, `"—"`, or
+    /// `"88%"`, showing `"0%"` when all AOI pixels are QA-masked).
+    pub(crate) fn format_valid_cell(self) -> String {
+        match self {
+            Self::Disabled => "n/a".to_owned(),
+            Self::NoPixels => "—".to_owned(),
+            Self::Percent(masked_pct) => {
+                let valid = (100.0 - masked_pct).clamp(0.0, 100.0);
+                format!("{valid:.0}%")
+            }
+        }
+    }
+
+    /// Sort key placing numeric valid percentages before `NoPixels` / `Disabled`.
+    pub(crate) fn sort_value(self) -> Option<f64> {
+        self.valid_percent()
     }
 }
 
@@ -86,11 +106,19 @@ impl QaMaskPercent {
 pub(crate) enum FieldAlertStatus {
     Normal,
     Alert(String),
+    /// Polygon epoch has no valid finite samples (`status != EpochRowStatus::Ok`,
+    /// `valid_px == 0`, or `mean.is_none()`).
+    NoData,
 }
 
 impl FieldAlertStatus {
-    pub(crate) const fn is_alert(&self) -> bool {
-        matches!(self, Self::Alert(_))
+    /// Sort rank ordering `Alert` > `Normal` > `NoData`.
+    pub(crate) const fn sort_rank(&self) -> u8 {
+        match self {
+            Self::NoData => 0,
+            Self::Normal => 1,
+            Self::Alert(_) => 2,
+        }
     }
 }
 
@@ -190,6 +218,10 @@ pub(crate) struct AnalyticsViewConfig {
     pub(crate) choropleth_metric: ChoroplethMetric,
     pub(crate) choropleth_colormap: ColormapId,
     pub(crate) ref_epoch_pos: Option<usize>,
+    /// `true` once the user explicitly chooses a `Ref:` epoch in the Inspector
+    /// dropdown for the current zonal result, preventing automatic Timeline
+    /// `Epoch A` sync from overriding their choice.
+    pub(crate) ref_epoch_user_overridden: bool,
     pub(crate) alert_config: ZonalAlertConfig,
     pub(crate) zonal_sort_col: ZonalSortColumn,
     pub(crate) zonal_sort_asc: bool,
@@ -201,11 +233,51 @@ impl Default for AnalyticsViewConfig {
             choropleth_metric: ChoroplethMetric::Mean,
             choropleth_colormap: ColormapId::RdYlGn,
             ref_epoch_pos: None,
+            ref_epoch_user_overridden: false,
             alert_config: ZonalAlertConfig::default(),
             zonal_sort_col: ZonalSortColumn::Mean,
             zonal_sort_asc: false,
         }
     }
+}
+
+/// Automatically align `view.ref_epoch_pos` with the active Timeline Compare
+/// `Epoch A` date (exact ISO match or nearest parseable reference epoch in
+/// `zonal.epochs[..len-1]`) unless the user explicitly picked a different
+/// `Ref:` epoch for the current run. Returns `true` if `ref_epoch_pos` changed.
+pub(crate) fn sync_ref_epoch_with_compare_epoch_a(
+    zonal: &ZonalSeriesResult,
+    epoch_a: veldmap_core::clock::UtcDate,
+    view: &mut AnalyticsViewConfig,
+) -> bool {
+    if view.ref_epoch_user_overridden || zonal.epochs.len() < 2 {
+        return false;
+    }
+    let candidates = &zonal.epochs[..zonal.epochs.len() - 1];
+    let target_iso = epoch_a.format_iso();
+    let matched = candidates
+        .iter()
+        .position(|e| e.date_label == target_iso)
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, ep)| {
+                    let prefix = ep.date_label.get(..10)?;
+                    let parsed = veldmap_core::clock::UtcDate::parse_iso(prefix)?;
+                    let diff = (parsed.days_since_epoch() - epoch_a.days_since_epoch()).abs();
+                    Some((diff, idx))
+                })
+                .min_by_key(|&(diff, _)| diff)
+                .map(|(_, idx)| idx)
+        });
+    if let Some(pos) = matched
+        && view.ref_epoch_pos != Some(pos)
+    {
+        view.ref_epoch_pos = Some(pos);
+        return true;
+    }
+    false
 }
 
 /// Unified per-polygon zonal summary row serving both Agronomy Field
@@ -311,7 +383,7 @@ pub(crate) fn build_zonal_summary_rows(
             None => (0, 0, EpochRowStatus::Nodata, fallback_date.to_owned(), None),
         };
         let qa_masked = QaMaskPercent::compute(qa_enabled, valid_px, qa_masked_px);
-        let alert = evaluate_field_alert(mean, delta_vs_ref, alert_cfg);
+        let alert = evaluate_field_alert(status, valid_px, mean, delta_vs_ref, alert_cfg);
         let severity = is_dnbr
             .then_some(mean)
             .flatten()
@@ -352,10 +424,15 @@ pub(crate) fn build_zonal_summary_rows(
 }
 
 fn evaluate_field_alert(
+    status: EpochRowStatus,
+    valid_px: u64,
     mean: Option<f64>,
     delta_vs_ref: Option<f64>,
     cfg: ZonalAlertConfig,
 ) -> FieldAlertStatus {
+    if status != EpochRowStatus::Ok || valid_px == 0 || mean.is_none() {
+        return FieldAlertStatus::NoData;
+    }
     if let Some(d) = delta_vs_ref
         && cfg.delta_threshold.is_finite()
         && d <= cfg.delta_threshold
@@ -409,7 +486,7 @@ pub(crate) fn sort_zonal_summary_rows(
                 ascending,
             ),
             ZonalSortColumn::Alert => {
-                let ord = a.alert.is_alert().cmp(&b.alert.is_alert());
+                let ord = a.alert.sort_rank().cmp(&b.alert.sort_rank());
                 if ascending { ord } else { ord.reverse() }
             }
             ZonalSortColumn::Severity => cmp_opt_f64(
@@ -545,4 +622,65 @@ fn map_values_to_choropleth_rgba(
     }
 
     table_colors
+}
+
+#[cfg(test)]
+mod ref_sync_tests {
+    use veldmap_core::clock::UtcDate;
+
+    use super::*;
+    use crate::analytics::types::{WeightMode, ZonalEpochInfo};
+
+    #[test]
+    fn sync_ref_epoch_tracks_compare_epoch_a_until_user_overrides() {
+        let zonal = ZonalSeriesResult {
+            layer_id: crate::layers::LayerId::from_raw_for_test(1),
+            layer_name: "Sentinel-2 L2A".to_owned(),
+            aoi_name: "Fields".to_owned(),
+            formula_or_band: "NDVI".to_owned(),
+            unit: None,
+            crs: "EPSG:32632".to_owned(),
+            weighting: WeightMode::Unweighted,
+            qa_mask_bits: None,
+            polygons: Vec::new(),
+            epochs: vec![
+                ZonalEpochInfo {
+                    epoch_index: 0,
+                    date_label: "2024-05-01".to_owned(),
+                    timestamp_utc: "2024-05-01T00:00:00Z".to_owned(),
+                },
+                ZonalEpochInfo {
+                    epoch_index: 1,
+                    date_label: "2024-06-15".to_owned(),
+                    timestamp_utc: "2024-06-15T00:00:00Z".to_owned(),
+                },
+                ZonalEpochInfo {
+                    epoch_index: 2,
+                    date_label: "2024-07-20".to_owned(),
+                    timestamp_utc: "2024-07-20T00:00:00Z".to_owned(),
+                },
+            ],
+            rows: Vec::new(),
+            secondary_metrics: Vec::new(),
+        };
+        let mut view = AnalyticsViewConfig::default();
+
+        // Exact ISO match syncs ref_epoch_pos to epoch 1 ("2024-06-15").
+        let d_june = UtcDate::new(2024, 6, 15).expect("june");
+        assert!(sync_ref_epoch_with_compare_epoch_a(
+            &zonal, d_june, &mut view
+        ));
+        assert_eq!(view.ref_epoch_pos, Some(1));
+        assert!(!sync_ref_epoch_with_compare_epoch_a(
+            &zonal, d_june, &mut view
+        ));
+
+        // User override prevents Compare Epoch A from overwriting manual selection.
+        view.ref_epoch_pos = Some(0);
+        view.ref_epoch_user_overridden = true;
+        assert!(!sync_ref_epoch_with_compare_epoch_a(
+            &zonal, d_june, &mut view
+        ));
+        assert_eq!(view.ref_epoch_pos, Some(0));
+    }
 }

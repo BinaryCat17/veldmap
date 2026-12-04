@@ -263,7 +263,7 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                         epoch_b: epochs_b,
                     }))
                 } else {
-                    build_band_math_content(style, epochs_b)?
+                    build_band_math_content(style, false, epochs_b)?
                 }
             }
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::CrossFade { blend_t })
@@ -278,6 +278,7 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                             rgb_min: style.rgb_min().map(|v| v as f32),
                             rgb_max: style.rgb_max().map(|v| v as f32),
                             rgb_gamma: style.rgb_gamma(),
+                            rgb_input_is_srgb: false,
                             qa_mask: style.draw_qa_mask(),
                             epoch_a: epochs_a,
                             epoch_b: epochs_b,
@@ -290,8 +291,8 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
             {
                 let epochs_a = finish_band_math_scenes(cm, plan.epoch_a, ctx);
                 let epochs_b = finish_band_math_scenes(cm, plan.epoch_b, ctx);
-                let a_content = build_band_math_content(style, epochs_a);
-                let b_content = build_band_math_content(style, epochs_b);
+                let a_content = build_band_math_content(style, false, epochs_a);
+                let b_content = build_band_math_content(style, false, epochs_b);
                 match (a_content, b_content) {
                     (Some(epoch_a), Some(epoch_b)) => DrawOverlayContent::TemporalEpochSwipe(
                         Box::new(DrawTemporalEpochSwipeLayer { epoch_a, epoch_b }),
@@ -302,7 +303,7 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
             }
             (CatalogStreamKind::BandMath(_), _) => {
                 let epochs_b = finish_band_math_scenes(cm, plan.epoch_b, ctx);
-                build_band_math_content(style, epochs_b)?
+                build_band_math_content(style, false, epochs_b)?
             }
         };
 

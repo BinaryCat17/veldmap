@@ -318,6 +318,7 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
     let local_tif = tmp.path().join("scenes").join("2024-06-01.tif");
 
     let entry = SavedLayerEntry::Timeline(Box::new(SavedTimelineEntry {
+        id: None,
         title: "Study Timeline".to_owned(),
         visible: true,
         opacity: 0.9,
@@ -567,6 +568,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
                     }),
                 ),
                 SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
+                    id: None,
                     title: "Per-channel RGB".to_owned(),
                     visible: true,
                     opacity: 1.0,
@@ -664,6 +666,7 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     let tmp = TestTempDir::new("veldmap-dem-mosaic-persist");
     let paths = StoragePaths::with_root(tmp.path());
     let entry = SavedLayerEntry::DemMosaic(SavedDemMosaicEntry {
+        id: None,
         title: "COP-DEM GLO-30".to_owned(),
         preset: Some(DemMosaicPreset::CopDemGlo30),
         custom_base_url: Some(
@@ -925,6 +928,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     clock.set_auto_stream_paused(true);
 
     let chm_entry = SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
+        id: None,
         title: "Canopy Height".to_owned(),
         visible: true,
         opacity: 0.9,
@@ -962,6 +966,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         },
     }));
     let mosaic_entry = SavedLayerEntry::CatalogMosaic(Box::new(SavedCatalogMosaicEntry {
+        id: None,
         title: "Live S2 EVI".to_owned(),
         sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
         lens: Some(CatalogMosaicLens::analytical("evi")),
@@ -1452,6 +1457,7 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     session
         .open_layers
         .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+            id: None,
             remote: SavedRemoteAssetRef {
                 url: "https://example.org/drone_ms.tif".to_owned(),
                 auth_mode: Some(StacCogAuthMode::None),
@@ -1479,6 +1485,7 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     session
         .open_layers
         .push(SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
+            id: None,
             path: PathBuf::from("/tmp/generic_4band.tif"),
             visible: true,
             opacity: 1.0,
@@ -1535,4 +1542,175 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
         }
         other => panic!("expected LocalRaster, got {other:?}"),
     }
+}
+
+#[test]
+fn stable_layer_ids_round_trip_and_resolve_swipe_across_reordering_and_drops() {
+    let dir = TestTempDir::new("stable-layer-ids-swipe");
+    let paths = StoragePaths::with_root(dir.path());
+    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
+
+    // 1. `assign_stable_layer_ids` assigns deterministic IDs ("layer-1", "layer-2", ...),
+    //    preserves explicit unique IDs, deduplicates collisions, and syncs swipe IDs.
+    let mut session = AppSession::default();
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/tmp/first.tif"), true, 1.0, None);
+    e0.set_id(Some("custom-base".to_owned()));
+    let e1 = SavedLayerEntry::new(PathBuf::from("/tmp/second.tif"), true, 1.0, None);
+    let mut e2 = SavedLayerEntry::new(PathBuf::from("/tmp/third.tif"), true, 1.0, None);
+    e2.set_id(Some("custom-base".to_owned())); // collision must be deduplicated
+    session.workspace.open_layers = vec![e0, e1, e2];
+    session.workspace.swipe = Some(SavedSwipeState::between_layers(0.42, Some(0), Some(2)));
+    assign_stable_layer_ids(
+        &mut session.workspace.open_layers,
+        session.workspace.swipe.as_mut(),
+    );
+
+    assert_eq!(session.open_layers[0].id(), Some("custom-base"));
+    assert_eq!(session.open_layers[1].id(), Some("layer-1"));
+    assert_eq!(session.open_layers[2].id(), Some("layer-2"));
+    assert_eq!(
+        session.swipe,
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.42,
+            Some(0),
+            Some(2),
+            Some("custom-base".to_owned()),
+            Some("layer-2".to_owned()),
+        ))
+    );
+
+    session.save(&paths).expect("save session with stable ids");
+    let reloaded = AppSession::load_or_default(&paths);
+    assert_eq!(reloaded.open_layers[0].id(), Some("custom-base"));
+    assert_eq!(reloaded.open_layers[1].id(), Some("layer-1"));
+    assert_eq!(reloaded.open_layers[2].id(), Some("layer-2"));
+    assert_eq!(reloaded.swipe, session.swipe);
+
+    // 2. Stable IDs take precedence over stale positional indices when layers are
+    //    reordered AND a sibling layer is dropped/skipped!
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 1,
+          "open_layers": [
+            { "kind": "future_v99_cube", "id": "layer-0" },
+            { "kind": "local_raster", "id": "layer-right", "path": "/tmp/right.tif" },
+            { "kind": "local_raster", "id": "layer-bad", "path": "" },
+            { "kind": "local_raster", "id": "layer-left", "path": "/tmp/left.tif" }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.65,
+            "mode": "between_layers",
+            "left_layer_id": "layer-left",
+            "right_layer_id": "layer-right",
+            "left_layer_index": 0,
+            "right_layer_index": 3
+          }
+        }"#,
+    )
+    .expect("write reordered stable-id session");
+    let reordered = AppSession::load_or_default(&paths);
+    assert_eq!(reordered.open_layers.len(), 2);
+    assert_eq!(reordered.open_layers[0].id(), Some("layer-right"));
+    assert_eq!(reordered.open_layers[1].id(), Some("layer-left"));
+    assert_eq!(
+        reordered.swipe,
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.65,
+            Some(1),
+            Some(0),
+            Some("layer-left".to_owned()),
+            Some("layer-right".to_owned()),
+        ))
+    );
+
+    // 3. IntraLayerEpochs resolves purely from `target_layer_id` even when
+    //    `target_layer_index` is omitted and earlier siblings are dropped.
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 1,
+          "open_layers": [
+            { "kind": "local_raster", "id": "dropped", "path": "" },
+            { "kind": "local_raster", "id": "base", "path": "/tmp/base.tif" },
+            {
+              "kind": "catalog_mosaic",
+              "id": "s2-live",
+              "title": "S2 Live",
+              "lens": { "kind": "analytical", "recipe_id": "ndvi" }
+            }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.35,
+            "mode": "intra_layer_epochs",
+            "target_layer_id": "s2-live",
+            "swapped": true
+          }
+        }"#,
+    )
+    .expect("write intra-layer id-only swipe");
+    let intra = AppSession::load_or_default(&paths);
+    assert_eq!(intra.open_layers.len(), 2);
+    assert_eq!(
+        intra.swipe,
+        Some(SavedSwipeState::intra_layer_epochs_with_id(
+            0.35,
+            1,
+            Some("s2-live".to_owned()),
+            true,
+        ))
+    );
+
+    // 4. If an explicit `target_layer_id` is missing/dropped, swipe clears
+    //    cleanly instead of falling back to a stale positional index!
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 1,
+          "open_layers": [
+            { "kind": "local_raster", "id": "dropped", "path": "" },
+            { "kind": "local_raster", "id": "survivor", "path": "/tmp/survivor.tif" }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.5,
+            "mode": "intra_layer_epochs",
+            "target_layer_id": "dropped",
+            "target_layer_index": 1
+          }
+        }"#,
+    )
+    .expect("write missing explicit-id swipe");
+    let missing = AppSession::load_or_default(&paths);
+    assert_eq!(missing.open_layers.len(), 1);
+    assert_eq!(missing.swipe, None);
+}
+
+#[test]
+fn assign_stable_layer_ids_two_pass_preserves_later_explicit_ids_and_deduplicates() {
+    // Unassigned entry ahead of an explicit "layer-1" must NOT steal "layer-1".
+    let e0 = SavedLayerEntry::new(PathBuf::from("/tmp/unassigned.tif"), true, 1.0, None);
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/tmp/explicit.tif"), true, 1.0, None);
+    e1.set_id(Some("  layer-1  ".to_owned()));
+    let mut layers = vec![e0, e1];
+    let mut swipe = SavedSwipeState::between_layers(0.5, Some(0), Some(1));
+
+    assign_stable_layer_ids(&mut layers, Some(&mut swipe));
+    assert_eq!(layers[0].id(), Some("layer-2"));
+    assert_eq!(layers[1].id(), Some("layer-1"));
+    assert_eq!(swipe.left_layer_id.as_deref(), Some("layer-2"));
+    assert_eq!(swipe.right_layer_id.as_deref(), Some("layer-1"));
+
+    // Duplicate explicit IDs keep the first occurrence and allocate the next unused ID.
+    let mut d0 = SavedLayerEntry::new(PathBuf::from("/tmp/dup0.tif"), true, 1.0, None);
+    d0.set_id(Some("layer-1".to_owned()));
+    let mut d1 = SavedLayerEntry::new(PathBuf::from("/tmp/dup1.tif"), true, 1.0, None);
+    d1.set_id(Some(" layer-1 ".to_owned()));
+    let mut dup_layers = vec![d0, d1];
+
+    assign_stable_layer_ids(&mut dup_layers, None);
+    assert_eq!(dup_layers[0].id(), Some("layer-1"));
+    assert_eq!(dup_layers[1].id(), Some("layer-2"));
 }

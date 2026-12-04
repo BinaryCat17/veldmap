@@ -316,6 +316,15 @@ fn parse_stac_item(val: &Value) -> Option<StacItem> {
         .and_then(|p| p.get("eo:cloud_cover"))
         .and_then(Value::as_f64)
         .map(|v| v as f32);
+    let nodata_percentage = props
+        .and_then(|p| p.get("s2:nodata_pixel_percentage"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| (v as f32).clamp(0.0, 100.0));
+    let boa_offset_applied = props
+        .and_then(|p| p.get("earthsearch:boa_offset_applied"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let platform = props
         .and_then(|p| p.get("platform"))
         .and_then(Value::as_str)
@@ -331,7 +340,7 @@ fn parse_stac_item(val: &Value) -> Option<StacItem> {
     let mut assets = Vec::new();
     if let Some(asset_map) = obj.get("assets").and_then(Value::as_object) {
         for (key, a_val) in asset_map {
-            if let Some(asset) = parse_stac_asset(key, a_val) {
+            if let Some(asset) = parse_stac_asset(key, a_val, boa_offset_applied) {
                 assets.push(asset);
             }
         }
@@ -344,6 +353,7 @@ fn parse_stac_item(val: &Value) -> Option<StacItem> {
         self_href,
         datetime,
         cloud_cover,
+        nodata_percentage,
         platform,
         mgrs_tile,
         processing_level,
@@ -369,7 +379,45 @@ fn asset_sort_rank(key: &str) -> u8 {
     }
 }
 
-fn parse_stac_asset(key: &str, val: &Value) -> Option<StacAsset> {
+fn is_non_reflectance_asset(key: &str, roles: &[String]) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "scl"
+            | "visual"
+            | "tci"
+            | "aot"
+            | "wvp"
+            | "thumbnail"
+            | "overview"
+            | "preview"
+            | "rendered_preview"
+            | "info"
+            | "metadata"
+            | "granule_metadata"
+            | "tileinfo_metadata"
+            | "product_metadata"
+            | "datastrip_metadata"
+            | "cloud"
+            | "snow"
+    ) || lower.starts_with("scl_")
+        || lower.starts_with("aot_")
+        || lower.starts_with("wvp_")
+    {
+        return true;
+    }
+    roles.iter().any(|r| {
+        r.eq_ignore_ascii_case("visual")
+            || r.eq_ignore_ascii_case("overview")
+            || r.eq_ignore_ascii_case("thumbnail")
+            || r.eq_ignore_ascii_case("metadata")
+            || r.eq_ignore_ascii_case("scl")
+            || r.eq_ignore_ascii_case("cloud")
+            || r.eq_ignore_ascii_case("snow")
+    })
+}
+
+fn parse_stac_asset(key: &str, val: &Value, boa_offset_applied: bool) -> Option<StacAsset> {
     let obj = val.as_object()?;
     let href = obj.get("href")?.as_str()?.to_owned();
     let title = obj.get("title").and_then(Value::as_str).map(str::to_owned);
@@ -380,7 +428,7 @@ fn parse_stac_asset(key: &str, val: &Value) -> Option<StacAsset> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let eo_bands = obj
@@ -405,13 +453,27 @@ fn parse_stac_asset(key: &str, val: &Value) -> Option<StacAsset> {
         })
         .unwrap_or_default();
     let gsd = obj.get("gsd").and_then(Value::as_f64);
-    let raster_bands = obj
+    let mut raster_bands: Vec<StacRasterBandMeta> = obj
         .get("raster:bands")
         .and_then(Value::as_array)
         .filter(|arr| !arr.is_empty())
         .or_else(|| obj.get("bands").and_then(Value::as_array))
         .map(|arr| arr.iter().filter_map(parse_raster_band_meta).collect())
         .unwrap_or_default();
+
+    // Earth Search v1 Sentinel-2 L2A COGs with `earthsearch:boa_offset_applied: true`
+    // already baked the ESA PB 04.00+ `-1000` DN (-0.1 reflectance) BOA offset into the
+    // COG pixels during JP2->COG conversion while still reporting `offset: -0.1` in
+    // `raster:bands`. Zero that duplicate offset strictly on optical reflectance assets.
+    if boa_offset_applied && !is_non_reflectance_asset(key, &roles) {
+        for band in &mut raster_bands {
+            let is_optical_scale = band.scale.is_some_and(|s| (s - 0.0001).abs() < 1e-6);
+            let has_boa_offset = band.offset.is_some_and(|o| (-0.15..=-0.05).contains(&o));
+            if is_optical_scale && has_boa_offset {
+                band.offset = Some(0.0);
+            }
+        }
+    }
 
     Some(StacAsset {
         key: key.to_owned(),

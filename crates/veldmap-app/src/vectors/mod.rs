@@ -28,8 +28,9 @@ use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
 
 pub(crate) use edit::{
-    EDIT_HANDLE_HIT_RADIUS_PT, EditHandleKind, EditSavePolicy, ProjectedEditHandle,
-    VectorEditSession, VectorEditTool, VectorEditorSummary, write_table_to_path,
+    EDIT_HANDLE_HIT_RADIUS_PT, EDIT_SNAP_CLOSE_RADIUS_PT, EditHandleKind, EditSavePolicy,
+    ProjectedEditHandle, VectorEditSession, VectorEditTool, VectorEditorSummary,
+    write_table_to_path,
 };
 #[cfg(test)]
 pub(crate) use edit::{EditAttributeField, EditGeometryMetrics};
@@ -561,7 +562,6 @@ impl VectorLayerStack {
         had
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.layers.len()
     }
@@ -1008,7 +1008,7 @@ impl VectorManager {
         self.stack.clear() || cleared_sel
     }
 
-    #[cfg(test)]
+    /// Number of currently loaded vector layers.
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
     }

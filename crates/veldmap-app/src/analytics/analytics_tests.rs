@@ -1296,10 +1296,15 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
         QaMaskPercent::Disabled
     );
     assert_eq!(QaMaskPercent::Disabled.format_cell(), "n/a");
+    assert_eq!(QaMaskPercent::Disabled.format_valid_cell(), "n/a");
     assert_eq!(QaMaskPercent::compute(true, 0, 0), QaMaskPercent::NoPixels);
     assert_eq!(QaMaskPercent::NoPixels.format_cell(), "—");
+    assert_eq!(QaMaskPercent::NoPixels.format_valid_cell(), "—");
     let pct = QaMaskPercent::compute(true, 75, 25);
     assert_eq!(pct.format_cell(), "25%");
+    assert_eq!(pct.format_valid_cell(), "75%");
+    let all_masked = QaMaskPercent::compute(true, 0, 50);
+    assert_eq!(all_masked.format_valid_cell(), "0%");
 
     // 2. Mixed-geometry + null-row FeatureTable preserves original feature_row_index!
     // Row 0 = Null, Row 1 = Point, Row 2 = Polygon A, Row 3 = LineString, Row 4 = Polygon B.
@@ -1439,9 +1444,27 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
         },
     );
     assert_eq!(lb[0].qa_masked.format_cell(), "20%");
+    assert_eq!(lb[0].qa_masked.format_valid_cell(), "80%");
     assert!(matches!(lb[0].alert, FieldAlertStatus::Alert(_)));
     assert_eq!(lb[1].qa_masked, QaMaskPercent::NoPixels);
-    assert_eq!(lb[1].alert, FieldAlertStatus::Normal);
+    assert_eq!(
+        lb[1].alert,
+        FieldAlertStatus::NoData,
+        "polygon epoch with status=Nodata / mean=None must report NoData, never green OK"
+    );
+
+    // Also verify all-QA-masked polygon (valid_px=0, qa_masked_px=100, status=QaMasked)
+    // shows Valid%=0% and FieldAlertStatus::NoData (never OK!).
+    let mut zonal_masked = zonal.clone();
+    if let Some(last) = zonal_masked.rows.last_mut() {
+        last.status = EpochRowStatus::QaMasked;
+        last.stats.valid_px = 0;
+        last.stats.qa_masked_px = 100;
+        last.stats.mean = None;
+    }
+    let lb_masked = build_zonal_summary_rows(&zonal_masked, Some(0), ZonalAlertConfig::default());
+    assert_eq!(lb_masked[1].qa_masked.format_valid_cell(), "0%");
+    assert_eq!(lb_masked[1].alert, FieldAlertStatus::NoData);
 
     sort_zonal_summary_rows(&mut lb, ZonalSortColumn::Alert, false);
     assert_eq!(lb[0].feature_row_index, 2);
@@ -1488,6 +1511,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             collection: Some("sentinel-2-l2a".into()),
             datetime: Some("2024-05-10T10:00:00Z".into()),
             cloud_cover: Some(45.0),
+            nodata_percentage: None,
             platform: None,
             mgrs_tile: Some(tile.clone()),
             processing_level: None,
@@ -1498,6 +1522,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             collection: Some("sentinel-2-l2a".into()),
             datetime: Some("2024-05-10T10:05:00Z".into()),
             cloud_cover: Some(8.0),
+            nodata_percentage: None,
             platform: None,
             mgrs_tile: Some(tile.clone()),
             processing_level: None,
@@ -1508,6 +1533,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             collection: Some("sentinel-2-l2a".into()),
             datetime: Some("2024-06-15T10:00:00Z".into()),
             cloud_cover: Some(92.0),
+            nodata_percentage: None,
             platform: None,
             mgrs_tile: Some(tile.clone()),
             processing_level: None,
@@ -1518,6 +1544,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             collection: Some("sentinel-2-l2a".into()),
             datetime: Some("2024-06-20T10:00:00Z".into()),
             cloud_cover: Some(5.0),
+            nodata_percentage: None,
             platform: None,
             mgrs_tile: Some(tile.clone()),
             processing_level: None,
@@ -1528,6 +1555,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             collection: Some("sentinel-2-l2a".into()),
             datetime: Some("2024-07-15T10:00:00Z".into()),
             cloud_cover: Some(2.0),
+            nodata_percentage: None,
             platform: None,
             mgrs_tile: Some(tile.clone()),
             processing_level: None,
@@ -1565,6 +1593,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
         collection: Some("sentinel-2-l2a".into()),
         datetime: Some(dt.into()),
         cloud_cover: Some(5.0),
+        nodata_percentage: None,
         platform: None,
         mgrs_tile: Some(tile.clone()),
         processing_level: None,
@@ -1599,6 +1628,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
         collection: Some("sentinel-2-l2a".into()),
         datetime: Some("2024-06-01T10:00:00Z".into()),
         cloud_cover: None,
+        nodata_percentage: None,
         platform: None,
         mgrs_tile: Some(tile.clone()),
         processing_level: None,
@@ -1722,6 +1752,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
                             collection: Some("sentinel-2-l2a".into()),
                             datetime: Some("2024-05-15T10:00:00Z".into()),
                             cloud_cover: Some(4.0),
+                            nodata_percentage: None,
                             platform: Some("sentinel-2a".into()),
                             mgrs_tile: Some(mgrs),
                             processing_level: None,
@@ -1732,6 +1763,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
                             collection: Some("sentinel-2-l2a".into()),
                             datetime: Some("2024-06-15T10:00:00Z".into()),
                             cloud_cover: Some(6.0),
+                            nodata_percentage: None,
                             platform: Some("sentinel-2a".into()),
                             mgrs_tile: Some(mgrs),
                             processing_level: None,
@@ -1742,6 +1774,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
                             collection: Some("sentinel-2-l2a".into()),
                             datetime: Some("2024-07-15T10:00:00Z".into()),
                             cloud_cover: Some(2.0),
+                            nodata_percentage: None,
                             platform: Some("sentinel-2a".into()),
                             mgrs_tile: Some(mgrs),
                             processing_level: None,
@@ -1779,6 +1812,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
                         self_href: None,
                         datetime: Some(dt.into()),
                         cloud_cover: Some(4.0),
+                        nodata_percentage: None,
                         platform: Some("sentinel-2a".into()),
                         mgrs_tile: Some(mgrs.clone()),
                         processing_level: None,
@@ -1813,11 +1847,10 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
         }
     }
 
-    h.overlays
-        .attach_catalog_provider(Arc::new(MockSeriesCatalog {
-            mgrs: expected_mgrs.clone(),
-            base_url,
-        }));
+    h.overlays.set_catalog_provider(Arc::new(MockSeriesCatalog {
+        mgrs: expected_mgrs.clone(),
+        base_url,
+    }));
     let clock = SceneClock::from_utc_date(UtcDate::new(2024, 7, 20).expect("anchor"));
     let (cm_id, _) = h
         .overlays

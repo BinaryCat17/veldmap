@@ -7,13 +7,16 @@ use veldmap_core::geo::{LocationKind, ParsedLocation};
 
 use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
 use crate::storage::DiskCacheStatus;
-use crate::storage::settings::{AppSettings, BasemapSelection};
+use crate::storage::session::{CameraBookmark, SavedCameraPose};
+use crate::storage::settings::AppSettings;
 use crate::ui::dialogs::settings::{SettingsTab, SettingsWindowState, show_settings_window};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
     output_contains_text,
 };
-use crate::ui::top_bar::{TopBarAction, TopBarInputs, TopBarState, show_top_bar};
+use crate::ui::top_bar::{
+    TopBarAction, TopBarInputs, TopBarState, format_layers_badge, show_top_bar,
+};
 
 use super::{OmnibarAction, OmnibarInputs, OmnibarUiState};
 
@@ -38,6 +41,7 @@ fn sample_suggestions() -> Vec<OmnibarSuggestion> {
                 lat_deg: 47.2357,
                 lon_deg: 39.7015,
                 radius_deg: 0.18,
+                max_height_m: Some(22_000.0),
                 label: "Rostov-on-Don".to_owned(),
             },
         },
@@ -55,11 +59,9 @@ fn render_top_bar_with_omnibar(
         ui.ctx(),
         vp_rect,
         TopBarInputs {
-            active_basemap: BasemapSelection::BundledBlueMarble,
-            custom_xyz_configured: false,
-            show_graticule: true,
             adapter_label: "Test GPU",
             visible_source_count: 1,
+            total_source_count: 1,
             raster_layer_count: 1,
             unavailable_layer_count: 0,
             layers_open: true,
@@ -114,11 +116,9 @@ fn floating_top_bar_is_non_wrapping_has_no_go_button_and_selects_suggestions() {
                 ui.ctx(),
                 vp_rect,
                 TopBarInputs {
-                    active_basemap: BasemapSelection::BundledBlueMarble,
-                    custom_xyz_configured: false,
-                    show_graticule: true,
                     adapter_label: "Test GPU",
                     visible_source_count: 1,
+                    total_source_count: 1,
                     raster_layer_count: 1,
                     unavailable_layer_count: 0,
                     layers_open: true,
@@ -299,6 +299,7 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                 lat_deg: 39.7817,
                 lon_deg: -89.6501,
                 radius_deg: 0.1,
+                max_height_m: Some(22_000.0),
                 label: "Springfield, Illinois, US".to_owned(),
             },
         },
@@ -310,6 +311,7 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                 lat_deg: 42.1015,
                 lon_deg: -72.5898,
                 radius_deg: 0.1,
+                max_height_m: Some(22_000.0),
                 label: "Springfield, Massachusetts, US".to_owned(),
             },
         },
@@ -411,6 +413,7 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                     lat_deg: 10.0,
                     lon_deg: 20.0,
                     radius_deg: 0.1,
+                    max_height_m: Some(22_000.0),
                     label: format!("Place {i:02}"),
                 },
             })
@@ -455,11 +458,9 @@ fn top_bar_omnibar_and_right_zone_never_overlap_at_1024_with_missing_badge_or_90
                 ui.ctx(),
                 vp_rect,
                 TopBarInputs {
-                    active_basemap: BasemapSelection::BundledBlueMarble,
-                    custom_xyz_configured: false,
-                    show_graticule: true,
                     adapter_label: "Test GPU",
                     visible_source_count: 2,
+                    total_source_count: 2,
                     raster_layer_count: 2,
                     unavailable_layer_count: unavailable_count,
                     layers_open: true,
@@ -503,25 +504,168 @@ fn top_bar_omnibar_and_right_zone_never_overlap_at_1024_with_missing_badge_or_90
 }
 
 #[test]
-fn settings_stac_tab_renders_opt_in_online_geocoder_controls_at_both_viewports() {
+fn settings_general_tab_renders_opt_in_online_geocoder_controls_at_both_viewports() {
     let settings = AppSettings::default();
     let disk_status = DiskCacheStatus::default();
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
         let mut win_state = SettingsWindowState::new(&settings);
-        win_state.open_tab(&settings, SettingsTab::StacCloud);
+        win_state.open_tab(&settings, SettingsTab::GeneralNetwork);
 
         let settled = harness.run_two_frames(|ui| {
             show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut win_state)
         });
         assert!(output_contains_text(
             &settled.output.shapes,
-            "Online Geocoder (Opt-In)"
+            "Online Place Search (Opt-In)"
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
             "© OpenStreetMap contributors (ODbL)"
         ));
     }
+}
+
+#[test]
+fn top_bar_omits_map_menu_shows_layers_visible_total_badge_and_bookmarks_popover() {
+    assert_eq!(format_layers_badge(0, 0), "Layers");
+    assert_eq!(format_layers_badge(3, 3), "Layers (3)");
+    assert_eq!(format_layers_badge(1, 3), "Layers (1/3)");
+    assert_eq!(format_layers_badge(0, 3), "Layers (0/3)");
+
+    let status = OnlineGeocodeStatus::Idle;
+    let empty: [OmnibarSuggestion; 0] = [];
+    let bookmarks = vec![CameraBookmark {
+        name: "Matterhorn".to_owned(),
+        pose: SavedCameraPose {
+            lat_deg: 45.9763,
+            lon_deg: 7.6586,
+            height_m: 14_000.0,
+            heading_deg: 0.0,
+        },
+    }];
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = TopBarState::default();
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    let run = |ui: &mut egui::Ui, state: &mut TopBarState, bms: &[CameraBookmark]| {
+        show_top_bar(
+            ui.ctx(),
+            vp_rect,
+            TopBarInputs {
+                adapter_label: "Test GPU",
+                visible_source_count: 1,
+                total_source_count: 3,
+                raster_layer_count: 3,
+                unavailable_layer_count: 0,
+                layers_open: true,
+                inspector_open: false,
+                settings_open: false,
+                help_open: false,
+                recent_files: &[],
+                bookmarks: bms,
+                omnibar: test_omnibar_inputs(&empty, false, false, &status, None),
+            },
+            state,
+        )
+        .0
+    };
+
+    // 1. Top bar renders "Layers (1/3)", NO "Map ▾", and "★" bookmarks button.
+    let settled = harness.run_two_frames(|ui| run(ui, &mut state, &bookmarks));
+    assert!(output_contains_text(&settled.output.shapes, "Layers (1/3)"));
+    assert!(
+        !output_contains_text(&settled.output.shapes, "Map ▾"),
+        "Map ▾ menu must be removed from Top Bar"
+    );
+    assert!(output_contains_text(&settled.output.shapes, "★"));
+
+    // 2. Clicking "★" opens CAMERA BOOKMARKS popover and clicking "Matterhorn" emits GoToBookmark.
+    let _ = harness.click_text("★", |ui| {
+        let _ = run(ui, &mut state, &bookmarks);
+        Option::<()>::None
+    });
+    let pop = harness.run_frame(Vec::new(), |ui| run(ui, &mut state, &bookmarks));
+    assert!(output_contains_text(&pop.output.shapes, "CAMERA BOOKMARKS"));
+    assert!(output_contains_text(&pop.output.shapes, "Matterhorn"));
+
+    let jump = harness.click_text("Matterhorn", |ui| {
+        run(ui, &mut state, &bookmarks)
+            .into_iter()
+            .find(|a| matches!(a, TopBarAction::GoToBookmark(_)))
+    });
+    assert!(matches!(
+        jump,
+        Some(TopBarAction::GoToBookmark(bm)) if bm.name == "Matterhorn"
+    ));
+}
+
+#[test]
+fn bookmarks_popover_stays_fixed_width_even_with_long_typed_input_and_long_labels() {
+    let status = OnlineGeocodeStatus::Idle;
+    let empty: [OmnibarSuggestion; 0] = [];
+    let long_bookmarks = vec![CameraBookmark {
+        name: "SuperLongAgriculturalParcelAndWatershedMonitoringStationName_2026_RegionA_Sector42_ExtraSuffix"
+            .to_owned(),
+        pose: SavedCameraPose {
+            lat_deg: 42.036,
+            lon_deg: -93.628,
+            height_m: 22_000.0,
+            heading_deg: 0.0,
+        },
+    }];
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = TopBarState::default();
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    let run = |ui: &mut egui::Ui, state: &mut TopBarState| {
+        show_top_bar(
+            ui.ctx(),
+            vp_rect,
+            TopBarInputs {
+                adapter_label: "Test GPU",
+                visible_source_count: 1,
+                total_source_count: 1,
+                raster_layer_count: 1,
+                unavailable_layer_count: 0,
+                layers_open: false,
+                inspector_open: false,
+                settings_open: false,
+                help_open: false,
+                recent_files: &[],
+                bookmarks: &long_bookmarks,
+                omnibar: test_omnibar_inputs(&empty, false, false, &status, None),
+            },
+            state,
+        )
+    };
+
+    let _ = harness.run_two_frames(|ui| run(ui, &mut state));
+    let _ = harness.click_text("★", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+
+    // Type a very long bookmark name and run 8 frames to catch any feedback-loop horizontal drift.
+    state.set_bookmark_name_for_test(
+        "ExtremelyLongTypedCameraBookmarkNameThatWouldPreviouslyExplodeThePopoverOffScreen1234567890",
+    );
+    for _ in 0..8 {
+        let _ = harness.run_frame(Vec::new(), |ui| run(ui, &mut state));
+    }
+    let popup_rect = state
+        .last_bookmarks_popup_rect
+        .expect("bookmarks popup must be open");
+    assert!(
+        popup_rect.width() <= 320.0,
+        "bookmarks popover width must stay bounded <= 320 pt, got {:.1} ({popup_rect:?})",
+        popup_rect.width()
+    );
+    assert!(
+        popup_rect.left() >= 0.0 && popup_rect.right() <= VIEWPORT_DESKTOP.x,
+        "bookmarks popover must stay inside viewport: {popup_rect:?}"
+    );
 }

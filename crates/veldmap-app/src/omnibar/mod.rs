@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use veldmap_core::geo::{LocationKind, parse_location};
-use veldmap_storage::GazetteerIndex;
+use veldmap_storage::{GazetteerIndex, GazetteerKind};
 
 use crate::format;
 use crate::storage::session::CameraBookmark;
@@ -31,6 +31,11 @@ pub(crate) use geocoder::geocoder_attribution_for_url;
 #[cfg(test)]
 pub(crate) use types::OnlineGeocodeStatus;
 pub(crate) use types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier};
+
+/// Maximum fly-to camera altitude in metres when selecting a city, town,
+/// landmark, or local place from the Omnibar (`22 km` lands comfortably inside
+/// 10 m Sentinel-2 streaming altitude).
+pub(crate) const CITY_PLACE_MAX_FLY_TO_HEIGHT_M: f64 = 22_000.0;
 
 const MAX_TIER2_BOOKMARKS: usize = 4;
 const MAX_TIER3_VECTOR_FEATURES: usize = 5;
@@ -90,7 +95,8 @@ impl OmnibarController {
     }
 
     /// Recompute (or serve memoized) local Tiers 1–4 suggestions for `query`
-    /// in `< 1 ms` with **zero HTTP requests**.
+    /// in `< 1 ms` with **zero HTTP requests**. When `query` is empty, surfaces
+    /// saved camera bookmarks as zero-query quick-jump suggestions.
     pub(crate) fn update_local(
         &mut self,
         query: &str,
@@ -98,18 +104,21 @@ impl OmnibarController {
         vectors: &VectorManager,
     ) -> &[OmnibarSuggestion] {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
-            self.cached_query.clear();
-            self.cached_local.clear();
-            return &self.cached_local;
-        }
         let fp = fingerprint_local_sources(bookmarks, vectors.content_rev());
         if self.cached_query == trimmed && self.cached_fingerprint == fp {
             return &self.cached_local;
         }
 
-        let gazetteer = self.active_gazetteer();
-        let local = compute_local_suggestions(trimmed, bookmarks, vectors, gazetteer);
+        let local = if trimmed.is_empty() {
+            bookmarks
+                .iter()
+                .take(MAX_LOCAL_SUGGESTIONS)
+                .map(bookmark_to_suggestion)
+                .collect()
+        } else {
+            let gazetteer = self.active_gazetteer();
+            compute_local_suggestions(trimmed, bookmarks, vectors, gazetteer)
+        };
         self.cached_query.clear();
         self.cached_query.push_str(trimmed);
         self.cached_fingerprint = fp;
@@ -140,6 +149,19 @@ fn fingerprint_local_sources(bookmarks: &[CameraBookmark], vector_rev: u64) -> u
         bm.pose.lon_deg.to_bits().hash(&mut hasher);
     }
     hasher.finish()
+}
+
+fn bookmark_to_suggestion(bm: &CameraBookmark) -> OmnibarSuggestion {
+    let subtitle = format!(
+        "Camera Bookmark · {}",
+        format::format_lat_lon(bm.pose.lat_deg, bm.pose.lon_deg)
+    );
+    OmnibarSuggestion {
+        tier: OmnibarTier::Bookmark,
+        title: bm.name.clone(),
+        subtitle,
+        target: OmnibarTarget::Bookmark(bm.clone()),
+    }
 }
 
 /// Pure 4-tier local suggestion ranker (exposed internally for deterministic
@@ -184,20 +206,7 @@ pub(crate) fn compute_local_suggestions(
 
     for bm in bookmarks {
         if let Some(rank) = match_text_rank(&bm.name, &needle) {
-            let subtitle = format!(
-                "Camera Bookmark · {}",
-                format::format_lat_lon(bm.pose.lat_deg, bm.pose.lon_deg)
-            );
-            tier2.push((
-                rank,
-                bm.name.clone(),
-                OmnibarSuggestion {
-                    tier: OmnibarTier::Bookmark,
-                    title: bm.name.clone(),
-                    subtitle,
-                    target: OmnibarTarget::Bookmark(bm.clone()),
-                },
-            ));
+            tier2.push((rank, bm.name.clone(), bookmark_to_suggestion(bm)));
         }
     }
 
@@ -243,14 +252,21 @@ pub(crate) fn compute_local_suggestions(
         }
         let e = gm.entry;
         let mut sub_parts = Vec::with_capacity(4);
-        if !e.alt_name.is_empty() && !e.alt_name.eq_ignore_ascii_case(&e.name) {
-            sub_parts.push(e.alt_name.clone());
+        if let Some(formatted_alt) = format_gazetteer_alt_names(&e.alt_name, &e.name, trimmed) {
+            sub_parts.push(formatted_alt);
         }
         if let Some(cc) = e.country_code_str() {
             sub_parts.push(cc.to_owned());
         }
         sub_parts.push(e.kind.label().to_owned());
         sub_parts.push(format::format_lat_lon(e.lat_deg, e.lon_deg));
+        let max_height_m = match e.kind {
+            GazetteerKind::Country | GazetteerKind::Region => None,
+            GazetteerKind::City
+            | GazetteerKind::Town
+            | GazetteerKind::Landmark
+            | GazetteerKind::Water => Some(CITY_PLACE_MAX_FLY_TO_HEIGHT_M),
+        };
         out.push(OmnibarSuggestion {
             tier: OmnibarTier::OfflineGazetteer,
             title: e.name.clone(),
@@ -259,12 +275,83 @@ pub(crate) fn compute_local_suggestions(
                 lat_deg: e.lat_deg,
                 lon_deg: e.lon_deg,
                 radius_deg: e.radius_deg,
+                max_height_m,
                 label: e.name.clone(),
             },
         });
     }
 
     out
+}
+
+fn is_latin_char(c: char) -> bool {
+    let cp = u32::from(c);
+    c.is_ascii_alphabetic() || (0x00C0..=0x024F).contains(&cp) || (0x1E00..=0x1EFF).contains(&cp)
+}
+
+fn is_latin_text(s: &str) -> bool {
+    let mut has_alpha = false;
+    for c in s.chars() {
+        if c.is_alphabetic() {
+            has_alpha = true;
+            if !is_latin_char(c) {
+                return false;
+            }
+        }
+    }
+    has_alpha
+}
+
+/// Format offline gazetteer alternate names for the Omnibar subtitle:
+/// - Deduplicates aliases and suppresses redundant copies of `primary_name`.
+/// - When `query` is Latin-script (e.g. `"Zurich"`), suppresses non-Latin
+///   aliases (such as Cyrillic) and ranks query-matching Latin aliases first.
+/// - When `query` uses a non-Latin script, ranks query-matching aliases first.
+pub(crate) fn format_gazetteer_alt_names(
+    alt_name: &str,
+    primary_name: &str,
+    query: &str,
+) -> Option<String> {
+    let raw = alt_name.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let primary_lower = primary_name.trim().to_lowercase();
+    let query_lower = query.trim().to_lowercase();
+    let query_is_latin = is_latin_text(query);
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut candidates: Vec<(u8, usize, &str)> = Vec::new();
+    for (idx, token) in raw.split([';', ',']).enumerate() {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower == primary_lower || seen.iter().any(|s| s == &lower) {
+            continue;
+        }
+        let alias_is_latin = is_latin_text(trimmed);
+        let matches_query = !query_lower.is_empty() && lower.contains(&query_lower);
+        if query_is_latin && !alias_is_latin {
+            continue;
+        }
+        seen.push(lower);
+        let rank = match (matches_query, alias_is_latin) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        candidates.push((rank, idx, trimmed));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    let selected: Vec<&str> = candidates.into_iter().take(2).map(|(_, _, s)| s).collect();
+    Some(selected.join(", "))
 }
 
 fn match_text_rank(candidate: &str, needle_lower: &str) -> Option<u8> {

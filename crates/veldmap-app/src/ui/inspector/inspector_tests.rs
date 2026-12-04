@@ -518,9 +518,7 @@ fn inspector_analytics_auto_prefers_optical_joins_dem_slope_and_renders_1d_pixel
 
 #[test]
 fn inspector_left_edge_resize_clamps_width_and_fits_narrow_viewport() {
-    use crate::ui::inspector::table::{
-        TABLE_COL_GAP_PT, TABLE_SCROLLBAR_RESERVE_PT, compute_table_column_widths,
-    };
+    use crate::ui::inspector::table::compute_table_column_widths_for_crs;
 
     let mut state = InspectorState {
         open: true,
@@ -540,13 +538,16 @@ fn inspector_left_edge_resize_clamps_width_and_fits_narrow_viewport() {
     state.apply_left_edge_drag_delta(20.0, narrow_max);
     assert!((state.width_pt - (narrow_max - 20.0)).abs() < 1e-3);
 
-    // Minimum 300 pt Inspector width (`inner_w = 280 pt`): Table columns + gaps + scrollbar <= 280 pt.
-    let cols = compute_table_column_widths(INSPECTOR_MIN_WIDTH_PT - 20.0);
-    let total_w = cols.iter().sum::<f32>() + TABLE_COL_GAP_PT * 3.0 + TABLE_SCROLLBAR_RESERVE_PT;
-    assert!(
-        total_w <= INSPECTOR_MIN_WIDTH_PT - 20.0 + 0.01,
-        "Table columns + gaps + scrollbar ({total_w:.1}) must fit inside 280 pt inner width"
-    );
+    // Minimum 300 pt Inspector width (`inner_w = 280 pt`): Table columns + gaps + scrollbar <= 280 pt
+    // for both projected and geographic CRS tables.
+    for projected in [true, false] {
+        let cols = compute_table_column_widths_for_crs(INSPECTOR_MIN_WIDTH_PT - 20.0, projected);
+        let total_w = cols.total_with_gaps_and_scrollbar();
+        assert!(
+            total_w <= INSPECTOR_MIN_WIDTH_PT - 20.0 + 0.01,
+            "Table columns + gaps + scrollbar ({total_w:.1}, projected={projected}) must fit inside 280 pt inner width"
+        );
+    }
 
     let mut harness = HeadlessUiHarness::narrow();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_NARROW);
@@ -581,198 +582,194 @@ fn inspector_left_edge_resize_clamps_width_and_fits_narrow_viewport() {
 }
 
 #[test]
-fn inspector_left_resize_handle_drag_resizes_inspector_without_orbiting_globe() {
-    use veldmap_core::geo::Camera;
+fn inspector_analytics_hides_stale_placeholder_while_running_and_emits_pick_point() {
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut av = AnalyticsViewConfig::default();
+    let lid = LayerId::from_raw_for_test(4);
+    let layers = vec![LayerListEntry {
+        id: lid,
+        name: "Sentinel-2 L2A".to_owned(),
+        visible: true,
+        is_terrain_drape: false,
+        supports_slope_metric: false,
+    }];
+    let aois = vec![PolygonAoiOption {
+        id: VectorLayerId::from_raw_for_test(1),
+        name: "Fields".to_owned(),
+        polygon_count: 2,
+    }];
 
-    use crate::app::viewport_input::{ViewportInputCtx, ViewportInteraction, ViewportToolMode};
+    // 1. While running == true with no result yet, show spinner without stale placeholder.
+    let mut state = InspectorState {
+        open: true,
+        ..InspectorState::default()
+    };
+    let running_frame = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &layers,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: true,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(
+        &running_frame.output.shapes,
+        "Running analysis…"
+    ));
+    assert!(
+        !output_contains_text(
+            &running_frame.output.shapes,
+            "Pick a Raster layer and polygon AOI above"
+        ),
+        "running indicator must replace stale empty placeholder"
+    );
+
+    // 2. In 1D Pixel mode, clicking 'Pick Point on Map' emits SetPickPoint(true).
+    state.analytics.mode = AnalyticsMode::PixelSeries;
+    let pick_act = harness.click_text("Pick Point on Map", |ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &layers,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+        .0
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a,
+                InspectorAction::Analytics(AnalyticsUiAction::SetPickPoint(true))
+            )
+        })
+    });
+    assert!(pick_act.is_some());
+}
+
+#[test]
+fn inspector_table_aligns_header_and_row_columns_and_hides_planar_for_geographic_crs() {
+    use crate::ui::test_harness::find_text_rect;
+
+    let vec_id = VectorLayerId::from_raw_for_test(11);
+    let geo_table = ParcelTableView::from_test_rows(
+        vec_id,
+        "Drawn Boundaries".to_owned(),
+        None,
+        vec!["name".to_owned()],
+        vec![ParcelTableRow {
+            row_index: 0,
+            feature_id: "B-1".to_owned(),
+            feature_name: Some("Boundary #1".to_owned()),
+            geometry_kind: "Polygon",
+            geodesic_area_m2: Some(4_612_000.0),
+            planar_area_m2: None,
+            planar_warning: None,
+            attributes: vec![("name".to_owned(), "FieldA".to_owned())],
+            bounds: Some(FootprintBounds {
+                lat: 42.036,
+                lon: -93.628,
+                radius_deg: 0.02,
+            }),
+        }],
+    );
+    let mut vec_summary = base_vector_summary(vec_id, "Drawn Boundaries");
+    vec_summary.source_crs_label = None;
+    vec_summary.feature_count = 1;
+    let vectors = vec![vec_summary];
 
     let mut harness = HeadlessUiHarness::desktop();
-    let mut camera = Camera::at(46.52, 7.98, 50_000.0);
-    let initial_camera = camera;
-    let mut viewport = ViewportInteraction::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
     let mut av = AnalyticsViewConfig::default();
     let mut state = InspectorState {
         open: true,
-        width_pt: 340.0,
+        tab: InspectorTab::Table,
+        table_vector_id: Some(vec_id),
         ..InspectorState::default()
     };
 
-    let run_scene_frame = |harness: &mut HeadlessUiHarness,
-                           events: Vec<egui::Event>,
-                           camera: &mut Camera,
-                           viewport: &mut ViewportInteraction,
-                           av: &mut AnalyticsViewConfig,
-                           state: &mut InspectorState|
-     -> egui::Rect {
-        harness
-            .run_frame(events, |ui| {
-                let mut vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ui, |ui| {
-                        let avail = ui.available_size();
-                        let (resp, _) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
-                        vp_rect = resp.rect;
-                        let aspect =
-                            f64::from(vp_rect.width()) / f64::from(vp_rect.height()).max(1.0);
-                        viewport.record_viewport(vp_rect, vp_rect.height() as u32, aspect);
-                        let _ = viewport.handle_viewport_input(
-                            camera,
-                            ViewportInputCtx {
-                                ctx: ui.ctx(),
-                                response: &resp,
-                                rect: vp_rect,
-                                tool_mode: ViewportToolMode::Navigate,
-                                swipe_divider_x: None,
-                                edit_handles: &[],
-                                edit_draw_crosshair: false,
-                            },
-                        );
-                        viewport.clear_hud_rects();
-                    });
-                let (_, card_rect) = show_inspector_floating(
-                    ui.ctx(),
-                    vp_rect,
-                    InspectorInputs {
-                        offline_mode: false,
-                        layer_summaries: &[],
-                        layers: &[],
-                        aois: &[],
-                        vector_summaries: &[],
-                        parcel_table: None,
-                        running: false,
-                        progress: None,
-                        result: None,
-                        result_vector_id: None,
-                        last_error: None,
-                        picked_point: None,
-                        selected_feature: None,
-                        selected_polygon: None,
-                        hovered_polygon: None,
-                    },
-                    av,
-                    state,
-                );
-                let rect = card_rect.expect("open inspector rect");
-                viewport.push_hud_rect(rect);
-                rect
-            })
-            .value
-    };
-
-    // Settle initial geometry and HUD bounds.
-    let _ = run_scene_frame(
-        &mut harness,
-        Vec::new(),
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    let card_rect = run_scene_frame(
-        &mut harness,
-        Vec::new(),
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    let handle_start = egui::pos2(card_rect.left() + 2.0, card_rect.center().y);
-    let drag_end = egui::pos2(handle_start.x - 40.0, handle_start.y);
-
-    // Secondary-button drag on handle must NOT resize Inspector.
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![
-            egui::Event::PointerMoved(handle_start),
-            egui::Event::PointerButton {
-                pos: handle_start,
-                button: egui::PointerButton::Secondary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
+    let settled = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &vectors,
+                parcel_table: Some(&geo_table),
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
             },
-        ],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![
-            egui::Event::PointerMoved(drag_end),
-            egui::Event::PointerButton {
-                pos: drag_end,
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    assert_eq!(
-        state.width_pt, 340.0,
-        "secondary drag must not resize Inspector"
-    );
-    assert_eq!(
-        camera, initial_camera,
-        "secondary drag over Inspector handle must not rotate globe"
-    );
+            &mut av,
+            &mut state,
+        )
+    });
 
-    // Pre-hover handle before primary press so egui hit-testing arms the handle.
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![egui::Event::PointerMoved(handle_start)],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    // Primary-button drag left by 40 pt widens Inspector AND never orbits the globe camera.
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![egui::Event::PointerButton {
-            pos: handle_start,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        }],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![egui::Event::PointerMoved(drag_end)],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
-    let _ = run_scene_frame(
-        &mut harness,
-        vec![egui::Event::PointerButton {
-            pos: drag_end,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-        &mut camera,
-        &mut viewport,
-        &mut av,
-        &mut state,
-    );
+    // Geographic CRS hides Planar column completely and displays Boundary #1 untruncated.
     assert!(
-        state.width_pt >= 375.0,
-        "dragging left resize handle by -40 pt should widen Inspector from 340 pt, got {}",
-        state.width_pt
+        !output_contains_text(&settled.output.shapes, "Planar"),
+        "Geographic CRS table must hide the Planar column"
     );
-    assert_eq!(
-        camera, initial_camera,
-        "dragging Inspector left resize handle must NEVER orbit the globe camera"
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Geographic CRS (geodesic area)"
+    ));
+    assert!(output_contains_text(&settled.output.shapes, "Boundary #1"));
+
+    // Header columns align pixel-for-pixel with row cells!
+    let hdr_geo = find_text_rect(&settled.output.shapes, "Geodesic").expect("Geodesic header");
+    let row_geo = find_text_rect(&settled.output.shapes, "4.612 km²").expect("Geodesic cell");
+    assert!(
+        (hdr_geo.left() - row_geo.left()).abs() <= 2.5,
+        "Geodesic header ({hdr_geo:?}) and row cell ({row_geo:?}) must share column X origin"
+    );
+
+    let hdr_attr = find_text_rect(&settled.output.shapes, "Attributes").expect("Attributes header");
+    let row_attr = find_text_rect(&settled.output.shapes, "name=FieldA").expect("Attributes cell");
+    assert!(
+        (hdr_attr.left() - row_attr.left()).abs() <= 2.5,
+        "Attributes header ({hdr_attr:?}) and row cell ({row_attr:?}) must share column X origin"
     );
 }

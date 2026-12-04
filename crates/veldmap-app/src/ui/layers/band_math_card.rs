@@ -2,7 +2,7 @@
 //! gamma, formula/unit notices, and data-driven [`QaMaskSchema`] mask toggles).
 
 use eframe::egui;
-use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::domain::{QaMaskSchema, band_role_display_name, builtin_product_recipes_ref};
 
 use crate::format;
 use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
@@ -13,6 +13,87 @@ use super::LayerUiAction;
 use super::style_controls::{
     MinMaxEvent, show_colormap_picker, show_min_max_drag, show_min_max_drag_labeled,
 };
+
+fn is_generic_band_slot(name: &str) -> bool {
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 2 && matches!(bytes[0], b'b' | b'B') && matches!(bytes[1], b'0'..=b'3')
+}
+
+/// Replace whole-word `b0`..`b3` tokens in `formula` with semantic band names
+/// (`NIR`, `Red`, `B08`, `B04`, etc.) and replace ASCII ` - ` with typographic
+/// minus ` − `, returning `None` if `formula` is empty.
+pub(in crate::ui) fn format_semantic_formula(bm: &BandMathSummary) -> Option<String> {
+    let raw = bm.formula_display.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let mut slot_names: Vec<Option<String>> = bm
+        .inputs
+        .iter()
+        .map(|inp| {
+            let slot = inp.slot_name.trim();
+            if !slot.is_empty() && !is_generic_band_slot(slot) {
+                Some(slot.to_owned())
+            } else {
+                let lbl = inp.label.trim();
+                if !lbl.is_empty()
+                    && lbl.chars().count() <= 16
+                    && !lbl.contains('/')
+                    && !lbl.contains('\\')
+                {
+                    Some(lbl.to_owned())
+                } else {
+                    None
+                }
+            }
+        })
+        .collect();
+
+    if let Some(recipe) = builtin_product_recipes_ref().iter().find(|r| {
+        r.short_label.eq_ignore_ascii_case(&bm.recipe_label)
+            || r.label.eq_ignore_ascii_case(&bm.recipe_label)
+            || r.id.eq_ignore_ascii_case(&bm.recipe_label)
+    }) {
+        if slot_names.len() < recipe.required_roles.len() {
+            slot_names.resize(recipe.required_roles.len(), None);
+        }
+        for (idx, role) in recipe.required_roles.iter().enumerate() {
+            if slot_names[idx].is_none() {
+                slot_names[idx] = Some(band_role_display_name(role).to_owned());
+            }
+        }
+    }
+
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if prev_ok
+            && i + 1 < bytes.len()
+            && matches!(bytes[i], b'b' | b'B')
+            && matches!(bytes[i + 1], b'0'..=b'3')
+        {
+            let next_ok = i + 2 >= bytes.len()
+                || !(bytes[i + 2].is_ascii_alphanumeric() || bytes[i + 2] == b'_');
+            if next_ok {
+                let slot_idx = usize::from(bytes[i + 1] - b'0');
+                if let Some(Some(name)) = slot_names.get(slot_idx) {
+                    out.push_str(name);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Some(out.replace(" - ", " − "))
+}
 
 fn toggle_mask_bit(
     ui: &mut egui::Ui,
@@ -323,8 +404,11 @@ pub(in crate::ui) fn show_band_math_controls_with_options(
     actions: &mut Vec<LayerUiAction>,
     mut wrap_edit: impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
-    if bm.is_scalar && !bm.formula_display.is_empty() {
-        ui.label(small_mono(&bm.formula_display).color(theme::TEXT_MUTED));
+    if bm.is_scalar
+        && let Some(semantic_formula) = format_semantic_formula(bm)
+    {
+        ui.label(small_mono(&semantic_formula).color(theme::TEXT_MUTED))
+            .on_hover_text(format!("Formula: {semantic_formula}"));
     }
     for input in &bm.inputs {
         let gsd = input

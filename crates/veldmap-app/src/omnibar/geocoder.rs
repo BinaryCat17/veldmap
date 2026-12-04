@@ -338,6 +338,13 @@ fn result_to_suggestion(res: GeocodeResult) -> OmnibarSuggestion {
     } else {
         format!("{rest} · {coords}")
     };
+    let is_broad_region = res.place_type.as_deref().is_some_and(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "country" | "state" | "region" | "continent" | "province" | "county" | "administrative"
+        )
+    }) && res.radius_deg > 0.5;
+    let max_height_m = (!is_broad_region).then_some(super::CITY_PLACE_MAX_FLY_TO_HEIGHT_M);
     OmnibarSuggestion {
         tier: OmnibarTier::OnlineGeocode,
         title: primary.clone(),
@@ -346,6 +353,7 @@ fn result_to_suggestion(res: GeocodeResult) -> OmnibarSuggestion {
             lat_deg: res.lat_deg,
             lon_deg: res.lon_deg,
             radius_deg: res.radius_deg,
+            max_height_m,
             label: res.display_name,
         },
     }

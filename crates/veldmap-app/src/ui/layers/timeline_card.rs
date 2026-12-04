@@ -17,7 +17,9 @@ use super::band_math_card::show_band_math_controls_with_options;
 use super::style_controls::{
     show_categorical_controls_with, show_nodata_override_controls, show_scientific_controls_with,
 };
-use super::timeline_compare::show_compare_mode_controls;
+use super::timeline_compare::{
+    DiffRampControls, show_cross_fade_slider, show_diff_colormap_and_stretch,
+};
 
 pub(super) fn show_epoch_load_badge(
     ui: &mut egui::Ui,
@@ -189,8 +191,28 @@ pub(in crate::ui) fn show_timeline_controls(
         show_cloud_filter_row(ui, id, tl, actions);
     }
 
-    if tl.epochs.len() >= 2 && (tl.supports_scalar_diff || tl.supports_cross_fade) {
-        show_compare_mode_controls(ui, id, tl, is_scalar_diff, actions);
+    if let TimelineCompareMode::CrossFade { blend_t, .. } = tl.compare {
+        show_cross_fade_slider(ui, id, "tl_blend_t", blend_t, actions, |t| {
+            OverlayEdit::Timeline(TimelineEdit::SetBlendT(t))
+        });
+    } else if is_scalar_diff {
+        show_diff_colormap_and_stretch(
+            ui,
+            id,
+            DiffRampControls {
+                cmap_salt: "tl_diff_cmap",
+                stretch_salt: "tl_diff_stretch",
+                colormap: tl.diff_colormap,
+                invert_colormap: tl.diff_invert_colormap,
+                stretch_min: tl.diff_stretch_min,
+                stretch_max: tl.diff_stretch_max,
+            },
+            actions,
+            |colormap, invert| {
+                OverlayEdit::Timeline(TimelineEdit::SetDiffColormap { colormap, invert })
+            },
+            |min, max| OverlayEdit::Timeline(TimelineEdit::SetDiffStretchRange { min, max }),
+        );
     }
 
     // Shared BandMath / QA controls when BandMath-backed (suppressing

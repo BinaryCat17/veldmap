@@ -6,15 +6,25 @@
 //! shifts cleanly below `mode_pill_rect` whenever horizontal clearance is tight.
 
 use eframe::egui;
-use veldmap_core::clock::UtcDate;
+use veldmap_core::clock::{SceneTemporalMode, UtcDate};
 
 use crate::format::{format_resolution, format_source_pixel_size};
 use crate::layers::{
-    CatalogMosaicCompareMode, LayerSummary, LayerSummaryKind, TimelineCompareMode,
+    CatalogMosaicCompareMode, LayerId, LayerSummary, LayerSummaryKind, TimelineCompareMode,
 };
+use crate::ui::layers::catalog_mosaic::{catalog_too_coarse_reason, catalog_too_coarse_tooltip};
 use crate::ui::theme;
-use crate::ui::widgets::floating_pill_frame;
+use crate::ui::widgets::{compact_button, floating_pill_frame};
 use crate::ui::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
+
+/// Interactive action emitted by the Top-Left **Provenance Pill**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProvenancePillAction {
+    /// Smoothly fly camera down to streaming altitude for a `too_coarse` layer.
+    ZoomInToLayer(LayerId),
+    /// Jump `SceneClock` to the nearest discovered clear acquisition pass.
+    JumpToDate(UtcDate),
+}
 
 /// Pure provenance message projected for the active analytical raster layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +34,63 @@ pub(crate) struct ProvenancePillMessage {
     pub(crate) scale_hint: Option<String>,
     pub(crate) is_warn: bool,
     pub(crate) tooltip: String,
+    pub(crate) inline_action: Option<(String, ProvenancePillAction)>,
+}
+
+/// Find the nearest discovered clear acquisition date to `target` from
+/// `ticks` (`(date, cloud_cover)`), preferring passes with cloud cover
+/// `<= max_cloud_cover.min(30%)` (then `<= max_cloud_cover`, then clearest
+/// overall `< 95%`).
+fn find_nearest_clear_tick(
+    target: UtcDate,
+    max_cloud_cover: f32,
+    ticks: &[(UtcDate, Option<f32>)],
+) -> Option<UtcDate> {
+    if ticks.is_empty() {
+        return None;
+    }
+    let threshold = max_cloud_cover.clamp(0.0, 100.0);
+    let very_clear_limit = threshold.min(30.0);
+    let pick_nearest = |iter: Vec<UtcDate>| -> Option<UtcDate> {
+        iter.into_iter().min_by_key(|&d| {
+            let diff = d.days_since(target).unsigned_abs();
+            let same_day = u8::from(d == target);
+            (same_day, diff, u8::from(d > target))
+        })
+    };
+
+    let very_clear: Vec<UtcDate> = ticks
+        .iter()
+        .filter(|&&(d, cc)| {
+            d != target && cc.is_some_and(|c| c.is_finite() && c <= very_clear_limit)
+        })
+        .map(|&(d, _)| d)
+        .collect();
+    if let Some(best) = pick_nearest(very_clear) {
+        return Some(best);
+    }
+
+    let acceptable: Vec<UtcDate> = ticks
+        .iter()
+        .filter(|&&(d, cc)| d != target && cc.is_some_and(|c| c.is_finite() && c <= threshold))
+        .map(|&(d, _)| d)
+        .collect();
+    if let Some(best) = pick_nearest(acceptable) {
+        return Some(best);
+    }
+
+    // Fallback: clearest tick on a different day (or any finite-cloud tick < 95%).
+    ticks
+        .iter()
+        .filter(|&&(d, cc)| d != target && cc.is_none_or(|c| c.is_finite() && c < 95.0))
+        .min_by(|&&(da, ca), &&(db, cb)| {
+            let ca_v = ca.unwrap_or(50.0);
+            let cb_v = cb.unwrap_or(50.0);
+            let dist_a = da.days_since(target).unsigned_abs();
+            let dist_b = db.days_since(target).unsigned_abs();
+            ca_v.total_cmp(&cb_v).then_with(|| dist_a.cmp(&dist_b))
+        })
+        .map(|&(d, _)| d)
 }
 
 /// Derive a concise provenance summary for the topmost visible analytical
@@ -46,28 +113,87 @@ pub(crate) fn format_provenance_pill(
     match &topmost_imagery.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {
             let lens_label = cm.lens.label();
+            let effective_mpp = if cm.viewport_mpp.is_finite() && cm.viewport_mpp > 0.0 {
+                cm.viewport_mpp
+            } else {
+                viewport_mpp
+            };
             if cm.too_coarse {
                 return Some(ProvenancePillMessage {
-                    primary: format!("Zoom in to stream 10 m {lens_label}"),
+                    primary: catalog_too_coarse_reason(
+                        effective_mpp,
+                        cm.required_mpp,
+                        cm.visible_mgrs_count,
+                        cm.max_tiles,
+                    )
+                    .to_owned(),
                     lens_badge: None,
                     scale_hint: None,
                     is_warn: true,
-                    tooltip: format!(
-                        "Live Sentinel-2 L2A streams at ≤{:.0} m/px and ≤{} visible MGRS tiles (currently {} tiles).",
-                        cm.required_mpp, cm.max_tiles, cm.visible_mgrs_count
+                    tooltip: catalog_too_coarse_tooltip(
+                        effective_mpp,
+                        cm.required_mpp,
+                        cm.visible_mgrs_count,
+                        cm.max_tiles,
                     ),
+                    inline_action: Some((
+                        "Zoom in".to_owned(),
+                        ProvenancePillAction::ZoomInToLayer(topmost_imagery.id),
+                    )),
                 });
             }
             let is_comparing =
                 cm.has_clock_comparison && !matches!(cm.compare, CatalogMosaicCompareMode::Single);
+            if is_comparing {
+                return None;
+            }
+            if cm.no_clear_imagery {
+                let target_date = UtcDate::parse_iso(&cm.epoch_b_date);
+                let nearest_clear = target_date.and_then(|t| {
+                    find_nearest_clear_tick(t, cm.max_cloud_cover, &cm.discovered_ticks)
+                });
+                let inline_action = nearest_clear.map(|d| {
+                    (
+                        "Nearest clear pass".to_owned(),
+                        ProvenancePillAction::JumpToDate(d),
+                    )
+                });
+                let tooltip = match nearest_clear {
+                    Some(d) => format!(
+                        "No cloud-free Sentinel-2 pass covers the viewport on {} (nearest clear pass: {}).",
+                        cm.epoch_b_date,
+                        d.format_iso()
+                    ),
+                    None => format!(
+                        "No cloud-free Sentinel-2 pass covers the viewport on {}. Try widening the date window or increasing Max cloud.",
+                        cm.epoch_b_date
+                    ),
+                };
+                return Some(ProvenancePillMessage {
+                    primary: "No clear imagery on this date".to_owned(),
+                    lens_badge: None,
+                    scale_hint: None,
+                    is_warn: true,
+                    tooltip,
+                    inline_action,
+                });
+            }
             let date_str = cm
                 .winning_center_date
                 .map(UtcDate::format_iso)
                 .unwrap_or_else(|| cm.epoch_b_date.clone());
-            let primary = if is_comparing && let Some(ref date_a) = cm.epoch_a_date {
-                format!("Compare A↔B · {date_a} vs {}", cm.epoch_b_date)
-            } else {
-                format!("10 m Sentinel-2 · {date_str}")
+            let primary = match cm.temporal_mode {
+                SceneTemporalMode::SinglePass => format!("10 m Sentinel-2 · {date_str}"),
+                SceneTemporalMode::CloudFreeComposite { window_days } => {
+                    if let Some(winning) = cm.winning_center_date {
+                        format!(
+                            "Cloud-Free {window_days}d · latest {}",
+                            winning.format_iso()
+                        )
+                    } else {
+                        format!("Cloud-Free {window_days}d · {}", cm.epoch_b_date)
+                    }
+                }
             };
             let lens_badge = cm.lens.is_analytical().then_some(lens_label);
             let scale_mismatch =
@@ -78,15 +204,10 @@ pub(crate) fn format_provenance_pill(
                     "Zoomed below 1 m/px ({}) over 10 m Sentinel-2 imagery; load a local orthophoto for sub-metre detail.",
                     format_resolution(viewport_mpp)
                 )
-            } else if is_comparing && let Some(ref date_a) = cm.epoch_a_date {
-                format!(
-                    "Active Sentinel-2 L2A dual-epoch comparison ({date_a} vs {}, {} open scene(s) across {} MGRS tile(s)).",
-                    cm.epoch_b_date, cm.visible_open_scenes, cm.visible_mgrs_count
-                )
             } else {
                 format!(
-                    "Active Sentinel-2 L2A live mosaic ({} open scene(s) across {} MGRS tile(s)).",
-                    cm.visible_open_scenes, cm.visible_mgrs_count
+                    "Active Sentinel-2 L2A live mosaic ({} open scene(s) across {} MGRS tile(s), target {}).",
+                    cm.visible_open_scenes, cm.visible_mgrs_count, cm.epoch_b_date
                 )
             };
             Some(ProvenancePillMessage {
@@ -95,6 +216,7 @@ pub(crate) fn format_provenance_pill(
                 scale_hint,
                 is_warn: scale_mismatch,
                 tooltip,
+                inline_action: None,
             })
         }
         LayerSummaryKind::SingleRaster(single) => {
@@ -109,6 +231,7 @@ pub(crate) fn format_provenance_pill(
                 scale_hint: None,
                 is_warn: false,
                 tooltip: format!("Local raster '{}' ({gsd})", topmost_imagery.name),
+                inline_action: None,
             })
         }
         LayerSummaryKind::BandMath(bm) => {
@@ -122,9 +245,13 @@ pub(crate) fn format_provenance_pill(
                 scale_hint: None,
                 is_warn: false,
                 tooltip: format!("Band Math '{}' ({})", topmost_imagery.name, bm.recipe_label),
+                inline_action: None,
             })
         }
         LayerSummaryKind::Timeline(tl) => {
+            if !matches!(tl.compare, TimelineCompareMode::Single) {
+                return None;
+            }
             let date_b = tl
                 .epochs
                 .get(tl.active_idx)
@@ -134,50 +261,42 @@ pub(crate) fn format_provenance_pill(
                 .source_pixel_size_m
                 .map(|(mx, my)| format_source_pixel_size(mx, my))
                 .unwrap_or_else(|| "Timeline".to_owned());
-            let is_comparing = !matches!(tl.compare, TimelineCompareMode::Single);
-            let (primary, tooltip) = if is_comparing
-                && let Some(ref_idx) = tl.compare.ref_idx()
-                && let Some(ep_a) = tl.epochs.get(ref_idx)
-            {
-                (
-                    format!("Compare A↔B · {} vs {date_b}", ep_a.date_label),
-                    format!(
-                        "Timeline '{}' · comparing {} vs {date_b}",
-                        topmost_imagery.name, ep_a.date_label
-                    ),
-                )
-            } else {
-                (
-                    format!("{gsd} · {date_b}"),
-                    format!(
-                        "Timeline '{}' · active epoch {date_b}",
-                        topmost_imagery.name
-                    ),
-                )
-            };
+            let primary = format!("{gsd} · {date_b}");
+            let tooltip = format!(
+                "Timeline '{}' · active epoch {date_b}",
+                topmost_imagery.name
+            );
             Some(ProvenancePillMessage {
                 primary,
                 lens_badge: tl.band_math.as_ref().map(|bm| bm.recipe_label.clone()),
                 scale_hint: None,
                 is_warn: false,
                 tooltip,
+                inline_action: None,
             })
         }
         LayerSummaryKind::DemMosaic(dm) => {
             let primary = if dm.too_coarse {
-                "Zoom in to stream 30 m COP-DEM".to_owned()
+                "Zoom in closer to stream 30 m COP-DEM".to_owned()
             } else {
                 "30 m COP-DEM GLO-30".to_owned()
             };
+            let inline_action = dm.too_coarse.then(|| {
+                (
+                    "Zoom in".to_owned(),
+                    ProvenancePillAction::ZoomInToLayer(topmost_imagery.id),
+                )
+            });
             Some(ProvenancePillMessage {
                 primary,
-                lens_badge: Some(dm.relief.mode.label().to_owned()),
+                lens_badge: (!dm.too_coarse).then(|| dm.relief.mode.label().to_owned()),
                 scale_hint: None,
                 is_warn: dm.too_coarse,
                 tooltip: format!(
                     "COP-DEM GLO-30 global terrain mosaic ({} open geocells).",
                     dm.open_geocells
                 ),
+                inline_action,
             })
         }
     }
@@ -194,10 +313,12 @@ pub(crate) fn show_provenance_pill(
     mode_pill_rect: Option<egui::Rect>,
     viewport_mpp: f64,
     layers: &[LayerSummary],
-) -> Option<egui::Rect> {
-    let msg = format_provenance_pill(viewport_mpp, layers)?;
+) -> (Option<egui::Rect>, Option<ProvenancePillAction>) {
+    let Some(msg) = format_provenance_pill(viewport_mpp, layers) else {
+        return (None, None);
+    };
     if safe_rect.width() < 120.0 {
-        return None;
+        return (None, None);
     }
 
     let area_id = egui::Id::unique("provenance_hud_pill");
@@ -207,8 +328,12 @@ pub(crate) fn show_provenance_pill(
         .unwrap_or_else(|| {
             let chars = msg.primary.chars().count()
                 + msg.lens_badge.as_ref().map_or(0, |s| s.chars().count() + 3)
-                + msg.scale_hint.as_ref().map_or(0, |s| s.chars().count() + 3);
-            (chars as f32 * 6.4 + 24.0).clamp(110.0, 340.0)
+                + msg.scale_hint.as_ref().map_or(0, |s| s.chars().count() + 3)
+                + msg
+                    .inline_action
+                    .as_ref()
+                    .map_or(0, |(lbl, _)| lbl.chars().count() + 5);
+            (chars as f32 * 6.4 + 24.0).clamp(110.0, 440.0)
         });
 
     let anchor_x = safe_rect.left() + 10.0;
@@ -217,7 +342,8 @@ pub(crate) fn show_provenance_pill(
         Some(mp) if anchor_x + estimated_w + 8.0 > mp.left() => mp.bottom() + 6.0,
         _ => default_y,
     };
-    let max_width = (safe_rect.right() - anchor_x - 10.0).clamp(120.0, 380.0);
+    let max_width = (safe_rect.right() - anchor_x - 10.0).clamp(120.0, 480.0);
+    let mut emitted_action = None;
 
     let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Background)
@@ -258,6 +384,13 @@ pub(crate) fn show_provenance_pill(
                             ui.label(egui::RichText::new(hint).small().color(WARN_TEXT_COLOR))
                                 .on_hover_text(&msg.tooltip);
                         }
+                        if let Some((btn_label, action)) = &msg.inline_action
+                            && compact_button(ui, btn_label)
+                                .on_hover_text(&msg.tooltip)
+                                .clicked()
+                        {
+                            emitted_action = Some(*action);
+                        }
                     });
                 })
                 .response
@@ -271,5 +404,5 @@ pub(crate) fn show_provenance_pill(
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(width_mem_id, rect.width()));
-    Some(rect)
+    (Some(rect), emitted_action)
 }

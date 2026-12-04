@@ -246,11 +246,13 @@ fn push_mask_uniforms(
     eye: DVec3,
     qa: Option<&DrawScratchMask>,
     qa_mask: DrawQaMaskConfig,
+    dilate_mask: bool,
 ) -> (Vec<Option<u32>>, bool) {
     let has_active_mask = qa.is_some_and(|m| qa_mask.enabled && !m.warp.is_empty());
     let mask_offsets = if has_active_mask && let Some(qa) = qa {
         let has_nodata = u32::from(qa.nodata_value.is_some());
         let nodata_value = qa.nodata_value.unwrap_or(0);
+        let dilate = u32::from(dilate_mask);
         stage_patch_uniforms(
             meshes,
             arena,
@@ -264,7 +266,7 @@ fn push_mask_uniforms(
                 qa_mask_bits: qa_mask.mask_bits,
                 has_nodata,
                 nodata_value,
-                _pad0: 0,
+                dilate_mask: dilate,
             },
         )
     } else {
@@ -273,6 +275,10 @@ fn push_mask_uniforms(
     (mask_offsets, has_active_mask)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundles per-epoch band/mask uniform staging inputs"
+)]
 pub(super) fn push_band_epoch_uniforms(
     meshes: &OverlayMeshPool,
     arena: &mut DynamicUniformArena,
@@ -281,6 +287,7 @@ pub(super) fn push_band_epoch_uniforms(
     qa: Option<&DrawScratchMask>,
     qa_mask: DrawQaMaskConfig,
     use_mrt: bool,
+    dilate_mask: bool,
 ) -> PreparedBandEpoch {
     let (mrt_patch_offsets, per_band_offsets) =
         if use_mrt && bands.len() >= 2 && bands.iter().all(|b| b.single_piece().is_some()) {
@@ -291,7 +298,8 @@ pub(super) fn push_band_epoch_uniforms(
         } else {
             (None, push_per_band_uniforms(meshes, arena, eye, bands))
         };
-    let (mask_offsets, has_active_mask) = push_mask_uniforms(meshes, arena, eye, qa, qa_mask);
+    let (mask_offsets, has_active_mask) =
+        push_mask_uniforms(meshes, arena, eye, qa, qa_mask, dilate_mask);
     PreparedBandEpoch {
         mrt_patch_offsets,
         per_band_offsets,

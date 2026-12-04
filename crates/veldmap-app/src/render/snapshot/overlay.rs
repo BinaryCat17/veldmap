@@ -439,6 +439,11 @@ pub struct DrawBandMathLayer {
     pub rgb_min: [f32; 3],
     pub rgb_max: [f32; 3],
     pub rgb_gamma: f32,
+    /// When `true` in `DrawBandMathMode::Rgb`, input bands are display-encoded
+    /// sRGB (e.g. unscaled `U8` imagery) and require sRGB->linear decoding
+    /// before writing to the `Rgba8UnormSrgb` target. When `false`, input bands
+    /// are linear physical reflectance written directly into `Rgba8UnormSrgb`.
+    pub rgb_input_is_srgb: bool,
     pub qa_mask: DrawQaMaskConfig,
     pub epochs: Vec<DrawBandEpoch>,
 }
@@ -530,6 +535,7 @@ pub enum DrawTemporalCrossFadeSource {
         rgb_min: [f32; 3],
         rgb_max: [f32; 3],
         rgb_gamma: f32,
+        rgb_input_is_srgb: bool,
         qa_mask: DrawQaMaskConfig,
         epoch_a: Vec<DrawBandEpoch>,
         epoch_b: Vec<DrawBandEpoch>,

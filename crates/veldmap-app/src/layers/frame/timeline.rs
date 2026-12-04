@@ -19,8 +19,8 @@ use super::super::timeline::{
 };
 use super::{
     BandEpochSource, LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, PreparedLayerPlan,
-    build_band_math_draw_layer, build_direct_draw_layer, finish_band_epoch, finish_single_asset,
-    prepare_scene_content,
+    band_source_is_srgb_u8, build_band_math_draw_layer, build_direct_draw_layer, finish_band_epoch,
+    finish_single_asset, prepare_scene_content,
 };
 
 pub(super) fn prepare_timeline_layer(
@@ -123,15 +123,12 @@ fn finish_single_epoch_draw<'layers>(
             PreparedEpochPlan::BandMath { bands: bp, qa: qp },
         ) => {
             let style = bm_style?;
-            let (epoch, all_ready) = finish_band_epoch(
-                BandEpochSource::Assets(bands),
-                qa.as_deref(),
-                style,
-                bp,
-                qp,
-                ctx,
-            );
-            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, style, epoch))
+            let source = BandEpochSource::Assets(bands);
+            let rgb_input_is_srgb = band_source_is_srgb_u8(source, style);
+            let (epoch, all_ready) = finish_band_epoch(source, qa.as_deref(), style, bp, qp, ctx);
+            all_ready.then(|| {
+                build_band_math_draw_layer(layer_id, opacity, style, rgb_input_is_srgb, epoch)
+            })
         }
         _ => None,
     }
@@ -206,8 +203,14 @@ fn finish_timeline_scalar_diff<'layers>(
                 return None;
             }
             if !ready_a {
+                let rgb_input_is_srgb =
+                    band_source_is_srgb_u8(BandEpochSource::Assets(bands_b_assets), style);
                 return Some(build_band_math_draw_layer(
-                    layer_id, opacity, style, epoch_b,
+                    layer_id,
+                    opacity,
+                    style,
+                    rgb_input_is_srgb,
+                    epoch_b,
                 ));
             }
             Some(DrawOverlayLayer {
@@ -339,6 +342,9 @@ fn finish_timeline_cross_fade<'layers>(
                 qa_b,
                 ctx,
             );
+            let rgb_input_is_srgb =
+                band_source_is_srgb_u8(BandEpochSource::Assets(bands_b_assets), style)
+                    && band_source_is_srgb_u8(BandEpochSource::Assets(bands_a_assets), style);
             (ready_a || ready_b).then(|| DrawOverlayLayer {
                 layer_id,
                 opacity,
@@ -349,6 +355,7 @@ fn finish_timeline_cross_fade<'layers>(
                             rgb_min: style.rgb_min().map(|v| v as f32),
                             rgb_max: style.rgb_max().map(|v| v as f32),
                             rgb_gamma: style.rgb_gamma(),
+                            rgb_input_is_srgb,
                             qa_mask: style.draw_qa_mask(),
                             epoch_a: vec![epoch_a],
                             epoch_b: vec![epoch_b],

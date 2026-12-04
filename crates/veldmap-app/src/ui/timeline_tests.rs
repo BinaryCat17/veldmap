@@ -7,14 +7,18 @@ use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use crate::colormap::ColormapId;
 use crate::layers::{
     BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
-    CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary, TrackKind,
+    CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary,
+    TimelineCompareMode, TrackKind,
 };
 use crate::storage::settings::BasemapSelection;
-use crate::ui::hud::provenance::{format_provenance_pill, show_provenance_pill};
+use crate::ui::hud::provenance::{
+    ProvenancePillAction, format_provenance_pill, show_provenance_pill,
+};
+use crate::ui::layers::catalog_mosaic::format_catalog_mosaic_status;
 use crate::ui::shell::SafeViewportInsets;
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    base_layer_summary, base_single_raster_summary, find_text_rect, output_contains_text,
+    base_layer_summary, base_single_raster_summary, output_contains_text,
 };
 
 use super::*;
@@ -45,9 +49,10 @@ fn sample_catalog_layer(
                 active_stream_kind: (!too_coarse)
                     .then(|| CatalogStreamKind::BandMath("ndvi".to_owned())),
                 too_coarse,
+                viewport_mpp: if too_coarse { 400.0 } else { 20.0 },
                 required_mpp: 150.0,
                 visible_mgrs_count: 1,
-                max_tiles: 6,
+                max_tiles: 9,
                 visible_open_scenes: usize::from(!too_coarse),
                 loading_scenes: 0,
                 discovering_pages: 0,
@@ -61,6 +66,7 @@ fn sample_catalog_layer(
                 temporal_mode: SceneTemporalMode::SinglePass,
                 discovered_ticks: vec![(d1, Some(4.0)), (d2, Some(28.0)), (d3, Some(72.0))],
                 winning_center_date: Some(d2),
+                no_clear_imagery: false,
                 band_math: BandMathSummary {
                     width: 0,
                     height: 0,
@@ -139,7 +145,7 @@ fn timeline_visibility_is_strictly_contextual_to_temporal_layers_or_gibs_viirs()
 }
 
 #[test]
-fn provenance_pill_hidden_on_static_basemap_and_handles_coarse_normal_submetre() {
+fn provenance_pill_handles_coarse_tile_limit_cloud_free_no_clear_and_submetre() {
     assert!(
         format_provenance_pill(100.0, &[]).is_none(),
         "provenance pill must stay hidden on static basemaps"
@@ -147,6 +153,7 @@ fn provenance_pill_hidden_on_static_basemap_and_handles_coarse_normal_submetre()
 
     let cm_id = LayerId::from_raw_for_test(1);
 
+    // 1. GSD-limited too_coarse emits accurate message + [Zoom in] CTA.
     let coarse = vec![sample_catalog_layer(
         cm_id,
         CatalogMosaicLens::analytical("ndvi"),
@@ -156,10 +163,42 @@ fn provenance_pill_hidden_on_static_basemap_and_handles_coarse_normal_submetre()
         CatalogMosaicCompareMode::Single,
     )];
     let msg_coarse = format_provenance_pill(400.0, &coarse).expect("coarse pill");
-    assert_eq!(msg_coarse.primary, "Zoom in to stream 10 m NDVI");
+    assert_eq!(
+        msg_coarse.primary,
+        "Zoom in closer to stream 10 m Sentinel-2"
+    );
     assert!(msg_coarse.is_warn);
-    assert!(msg_coarse.scale_hint.is_none());
+    assert_eq!(
+        msg_coarse.inline_action,
+        Some((
+            "Zoom in".to_owned(),
+            ProvenancePillAction::ZoomInToLayer(cm_id)
+        ))
+    );
 
+    // 2. Tile-count-limited too_coarse (viewport_mpp already <= required_mpp!)
+    //    must state "(too many tiles in view)" without contradicting GSD.
+    let mut tile_limited = coarse.clone();
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut tile_limited[0].kind {
+        cm.viewport_mpp = 34.0;
+        cm.visible_mgrs_count = 12;
+        cm.max_tiles = 9;
+    }
+    let msg_tiles = format_provenance_pill(34.0, &tile_limited).expect("tile-limited pill");
+    assert_eq!(
+        msg_tiles.primary,
+        "Zoom in closer to load 10 m Sentinel-2 (too many tiles in view)"
+    );
+    assert!(!msg_tiles.tooltip.contains("Zoom in to ≤150"));
+    assert_eq!(
+        msg_tiles.inline_action,
+        Some((
+            "Zoom in".to_owned(),
+            ProvenancePillAction::ZoomInToLayer(cm_id)
+        ))
+    );
+
+    // 3. Normal SinglePass & CloudFreeComposite formatting.
     let active = vec![sample_catalog_layer(
         cm_id,
         CatalogMosaicLens::analytical("ndvi"),
@@ -174,6 +213,33 @@ fn provenance_pill_hidden_on_static_basemap_and_handles_coarse_normal_submetre()
     assert!(msg_normal.scale_hint.is_none());
     assert!(!msg_normal.is_warn);
 
+    let mut composite = active.clone();
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut composite[0].kind {
+        cm.temporal_mode = SceneTemporalMode::cloud_free_composite(14);
+        cm.winning_center_date = UtcDate::new(2024, 7, 12);
+    }
+    let msg_cf = format_provenance_pill(10.0, &composite).expect("cloud-free pill");
+    assert_eq!(msg_cf.primary, "Cloud-Free 14d · latest 2024-07-12");
+
+    // 4. No clear imagery on selected date offers [Nearest clear pass].
+    let mut no_clear = active.clone();
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut no_clear[0].kind {
+        cm.no_clear_imagery = true;
+        cm.winning_center_date = None;
+        cm.epoch_b_date = "2024-07-25".to_owned();
+    }
+    let msg_nc = format_provenance_pill(10.0, &no_clear).expect("no-clear pill");
+    assert_eq!(msg_nc.primary, "No clear imagery on this date");
+    assert!(msg_nc.is_warn);
+    assert_eq!(
+        msg_nc.inline_action,
+        Some((
+            "Nearest clear pass".to_owned(),
+            ProvenancePillAction::JumpToDate(UtcDate::new(2024, 7, 15).expect("nearest clear"))
+        ))
+    );
+
+    // 5. Sub-metre scale hint and local ortho precedence.
     let msg_mismatch = format_provenance_pill(0.4, &active).expect("mismatch pill");
     assert_eq!(msg_mismatch.primary, "10 m Sentinel-2 · 2024-07-15");
     assert!(msg_mismatch.scale_hint.is_some());
@@ -185,6 +251,15 @@ fn provenance_pill_hidden_on_static_basemap_and_handles_coarse_normal_submetre()
     assert!(!msg_local.is_warn);
     assert!(msg_local.scale_hint.is_none());
     assert!(msg_local.primary.contains("drone_5cm.tif"));
+
+    // 6. `format_catalog_mosaic_status` uses clean human labels (never raw Rust Debug `BandMath("...")`).
+    if let LayerSummaryKind::CatalogMosaic(mut cm) = coarse[0].kind.clone() {
+        cm.too_coarse = false;
+        cm.active_stream_kind = Some(CatalogStreamKind::BandMath("true_color".to_owned()));
+        let status = format_catalog_mosaic_status(&cm);
+        assert!(status.contains("True Color"), "got {status}");
+        assert!(!status.contains("BandMath"), "raw Debug leaked: {status}");
+    }
 }
 
 #[test]
@@ -192,6 +267,10 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
     let d1 = UtcDate::new(2024, 7, 5).expect("d1");
     let d2 = UtcDate::new(2024, 7, 15).expect("d2");
     let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let archive_bounds = (
+        SENTINEL2_ARCHIVE_MIN,
+        UtcDate::new(2026, 12, 1).expect("max"),
+    );
     let cm_id = LayerId::from_raw_for_test(5);
     let nbr_layers = vec![sample_catalog_layer(
         cm_id,
@@ -201,10 +280,16 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
         true,
         CatalogMosaicCompareMode::EpochSwipe,
     )];
+    let single_layers = vec![sample_catalog_layer(
+        cm_id,
+        CatalogMosaicLens::analytical("nbr"),
+        false,
+        DiffSign::PreMinusPost,
+        false,
+        CatalogMosaicCompareMode::Single,
+    )];
     let ctx_proj = project_timeline_context(&nbr_layers);
     assert_eq!(ctx_proj.ticks.len(), 3);
-    assert_eq!(ctx_proj.diff_sign, DiffSign::PreMinusPost);
-    assert_eq!(ctx_proj.diff_label, "dNBR (A−B)");
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
@@ -227,6 +312,7 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
                 safe,
                 TimelineInputs {
                     clock,
+                    archive_bounds,
                     date_range: (d1, d3),
                     context: &ctx_proj,
                 },
@@ -236,14 +322,15 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
         assert!(settled.value.0.is_empty());
         assert_finite_panel_rect(settled.value.1, viewport);
 
-        // Clicking Single Pass pill switches to Cloud-Free 14d.
-        let mode_act = harness.click_text("Single Pass · 2024-07-15", |ui| {
+        // Clicking explicit `Cloud-Free 14d ▾` button switches from SinglePass to CloudFreeComposite(14).
+        let mode_act = harness.click_text("Cloud-Free 14d ▾", |ui| {
             show_timeline(
                 ui.ctx(),
                 vp_rect,
                 safe,
                 TimelineInputs {
                     clock,
+                    archive_bounds,
                     date_range: (d1, d3),
                     context: &ctx_proj,
                 },
@@ -260,14 +347,15 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
             ))
         );
 
-        // Clicking Compare A↔B emits ToggleCompare.
-        let cmp_act = harness.click_text("Compare A↔B", |ui| {
+        // Clicking Compare emits ToggleCompare.
+        let cmp_act = harness.click_text("Compare", |ui| {
             show_timeline(
                 ui.ctx(),
                 vp_rect,
                 safe,
                 TimelineInputs {
                     clock,
+                    archive_bounds,
                     date_range: (d1, d3),
                     context: &ctx_proj,
                 },
@@ -279,33 +367,14 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
         });
         assert_eq!(cmp_act, Some(TimelineAction::ToggleCompare));
 
-        // With pinned A↔B comparison on NBR (PreMinusPost), clicking "dNBR (A−B)" emits ScalarDiff.
-        let mut cmp_clock = clock;
-        cmp_clock.pin_comparison(SceneEpochComparison::from_dates(d1, d2));
-        let diff_act = harness.click_text("dNBR (A−B)", |ui| {
-            show_timeline(
-                ui.ctx(),
-                vp_rect,
-                safe,
-                TimelineInputs {
-                    clock: cmp_clock,
-                    date_range: (d1, d3),
-                    context: &ctx_proj,
-                },
-                &mut state,
-            )
-            .0
-            .into_iter()
-            .next()
-        });
-        assert_eq!(
-            diff_act,
-            Some(TimelineAction::SetCompareChoice(
-                TimelineCompareChoice::ScalarDiff
-            ))
+        // Provenance pill hides cleanly while Compare Mode is active so it never
+        // collides with the Compare Bar or L/R swipe curtain badges.
+        assert!(
+            format_provenance_pill(10.0, &nbr_layers).is_none(),
+            "provenance pill must hide while Compare Mode is active"
         );
 
-        // Provenance pill shifts below an encroaching Mode Pill.
+        // When NOT comparing, provenance pill shifts below an encroaching Mode Pill.
         let encroaching_mode_pill =
             egui::Rect::from_min_max(egui::pos2(80.0, 54.0), egui::pos2(520.0, 88.0));
         let prov = harness.run_two_frames(|ui| {
@@ -315,19 +384,19 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
                 safe,
                 Some(encroaching_mode_pill),
                 10.0,
-                &nbr_layers,
+                &single_layers,
             )
         });
-        let prov_rect = prov.value.expect("provenance pill must render for S2");
+        let prov_rect = prov.value.0.expect("provenance pill must render for S2");
         assert!(
             prov_rect.top() >= encroaching_mode_pill.bottom() + 5.0,
             "provenance pill ({prov_rect:?}) must shift below encroaching mode pill ({encroaching_mode_pill:?})"
         );
-        let cmp_prov = format_provenance_pill(10.0, &nbr_layers).expect("compare provenance");
-        assert_eq!(cmp_prov.primary, "Compare A↔B · 2024-07-05 vs 2024-07-15");
 
-        // When Compare A↔B is active on clock, Timeline Row 1 shows "Compare A↔B"
-        // instead of contradictory "Single Pass · YYYY-MM-DD".
+        // When Compare is active on clock, Row 2 focuses strictly on Date A / Date B
+        // chips + labeled A/B track handles without duplicating Swipe / Fade / Δ mode toggles.
+        let mut cmp_clock = clock;
+        cmp_clock.pin_comparison(SceneEpochComparison::from_dates(d1, d2));
         let cmp_settled = harness.run_two_frames(|ui| {
             show_timeline(
                 ui.ctx(),
@@ -335,17 +404,166 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
                 safe,
                 TimelineInputs {
                     clock: cmp_clock,
+                    archive_bounds,
                     date_range: (d1, d3),
                     context: &ctx_proj,
                 },
                 &mut state,
             )
         });
+        assert!(output_contains_text(
+            &cmp_settled.output.shapes,
+            "2024-07-15 ▾"
+        ));
+        assert!(output_contains_text(
+            &cmp_settled.output.shapes,
+            "A: 2024-07-05"
+        ));
+        assert!(output_contains_text(
+            &cmp_settled.output.shapes,
+            "B: 2024-07-15"
+        ));
+        assert!(!output_contains_text(&cmp_settled.output.shapes, "Swipe"));
+        assert!(!output_contains_text(&cmp_settled.output.shapes, "Fade"));
         assert!(!output_contains_text(
             &cmp_settled.output.shapes,
-            "Single Pass ·"
+            "dNBR (A−B)"
+        ));
+        assert!(!output_contains_text(
+            &cmp_settled.output.shapes,
+            "Compare A↔B"
         ));
     }
+}
+
+#[test]
+fn timeline_browse_state_decouples_window_and_supports_shifting_and_recentering() {
+    let min_d = SENTINEL2_ARCHIVE_MIN;
+    let max_d = UtcDate::new(2026, 12, 3).expect("max");
+    let active = UtcDate::new(2026, 12, 1).expect("active");
+    let mut browse = TimelineBrowseState::default();
+
+    // Default 3M (90-day) window ends at max_d (today) and starts 90 days earlier.
+    let (lo, hi) = browse.resolve_window(active, min_d, max_d, None);
+    assert_eq!(hi, max_d);
+    assert_eq!(hi.days_since(lo), 90);
+
+    // Shifting backward via `«` moves the browse window while keeping `active` unchanged.
+    browse.shift_window(-1, active, min_d, max_d);
+    let (shifted_lo, shifted_hi) = browse.resolve_window(active, min_d, max_d, None);
+    assert!(shifted_hi < hi);
+    assert_eq!(shifted_hi, lo);
+    assert_eq!(shifted_hi.days_since(shifted_lo), 90);
+
+    // Changing `active_date` outside the shifted window auto-recenters around the new active date.
+    let jumped = UtcDate::new(2022, 6, 15).expect("jumped");
+    let (rec_lo, rec_hi) = browse.resolve_window(jumped, min_d, max_d, None);
+    assert!(rec_lo <= jumped && jumped <= rec_hi);
+    assert_eq!(rec_hi.days_since(rec_lo), 90);
+
+    // Switching to 1Y span updates window width to 365 days.
+    browse.set_span_days(365, jumped, min_d, max_d);
+    let (y_lo, y_hi) = browse.resolve_window(jumped, min_d, max_d, None);
+    assert_eq!(y_hi.days_since(y_lo), 365);
+    assert!(y_lo <= jumped && jumped <= y_hi);
+}
+
+#[test]
+fn timeline_source_adaptive_modes_and_too_coarse_track_hint() {
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let archive_bounds = (
+        GIBS_VIIRS_ARCHIVE_MIN,
+        UtcDate::new(2026, 12, 3).expect("max"),
+    );
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let safe = SafeViewportInsets {
+        left: 0.0,
+        right: 58.0,
+        top: 54.0,
+        bottom: 0.0,
+    }
+    .safe_rect(vp_rect);
+    let mut harness = HeadlessUiHarness::desktop();
+
+    // 1. NASA GIBS VIIRS only: hides Single/Cloud-Free, Clouds, and Compare.
+    let gibs_ctx = project_timeline_context(&[]);
+    assert_eq!(gibs_ctx.source_kind, TimelineSourceKind::GibsViirsOnly);
+    let mut gibs_state = TimelineState::default();
+    let gibs_settled = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock: SceneClock::from_utc_date(d2),
+                archive_bounds,
+                date_range: (d1, d3),
+                context: &gibs_ctx,
+            },
+            &mut gibs_state,
+        )
+    });
+    assert!(output_contains_text(
+        &gibs_settled.output.shapes,
+        "2024-07-15 ▾"
+    ));
+    assert!(output_contains_text(
+        &gibs_settled.output.shapes,
+        "NASA GIBS VIIRS"
+    ));
+    assert!(!output_contains_text(
+        &gibs_settled.output.shapes,
+        "Cloud-Free"
+    ));
+    assert!(!output_contains_text(
+        &gibs_settled.output.shapes,
+        "Compare"
+    ));
+    assert!(!output_contains_text(&gibs_settled.output.shapes, "Clouds"));
+
+    // 2. CatalogMosaic `too_coarse`: suppresses stale ticks and shows "Zoom in to view acquisitions here" + [Zoom in].
+    let cm_id = LayerId::from_raw_for_test(99);
+    let coarse_layers = vec![sample_catalog_layer(
+        cm_id,
+        CatalogMosaicLens::TrueColor,
+        true,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::Single,
+    )];
+    let coarse_ctx = project_timeline_context(&coarse_layers);
+    assert!(coarse_ctx.too_coarse);
+    assert!(
+        coarse_ctx.ticks.is_empty(),
+        "too_coarse catalog mosaic must not project stale ticks"
+    );
+    let mut coarse_state = TimelineState::default();
+    let zoom_act = harness.click_text("Zoom in", |ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock: SceneClock::from_utc_date(d2),
+                archive_bounds: (
+                    SENTINEL2_ARCHIVE_MIN,
+                    UtcDate::new(2026, 12, 3).expect("max"),
+                ),
+                date_range: (d1, d3),
+                context: &coarse_ctx,
+            },
+            &mut coarse_state,
+        )
+        .0
+        .into_iter()
+        .next()
+    });
+    assert_eq!(
+        zoom_act,
+        Some(TimelineAction::ZoomToStreamingAltitude(cm_id))
+    );
 }
 
 #[test]
@@ -418,9 +636,10 @@ fn visible_timeline_takes_precedence_over_hidden_catalog_mosaic_and_zero_day_tra
         )
     };
     let projected = project_timeline_context(&[visible_timeline, hidden_catalog]);
+    assert_eq!(projected.source_kind, TimelineSourceKind::LocalTimeline);
     assert_eq!(projected.active_temporal_layer, Some((tl_id, false)));
-    assert_eq!(projected.compare_choice, TimelineCompareChoice::EpochSwipe);
     assert_eq!(projected.winning_center_date, None);
+    assert_eq!(projected.local_date_bounds, Some((d1, d2)));
 
     let rect = egui::Rect::from_min_max(egui::pos2(10.0, 0.0), egui::pos2(210.0, 18.0));
     assert!((date_to_track_x(d1, d1, 0, rect) - rect.center().x).abs() < 1e-4);
@@ -433,10 +652,13 @@ fn visible_timeline_takes_precedence_over_hidden_catalog_mosaic_and_zero_day_tra
 }
 
 #[test]
-fn timeline_pre_post_focus_and_cloud_free_iso_date_with_no_stray_separator() {
+fn timeline_pre_post_focus_steps_epoch_a_and_clouds_shelf_shows_clean_status() {
     let d1 = UtcDate::new(2024, 7, 5).expect("d1");
-    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
     let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let archive_bounds = (
+        SENTINEL2_ARCHIVE_MIN,
+        UtcDate::new(2026, 12, 3).expect("max"),
+    );
     let lid = LayerId::from_raw_for_test(14);
     let mut clock = SceneClock::from_utc_date(d3);
     clock.pin_comparison(SceneEpochComparison::from_dates(d1, d3));
@@ -459,14 +681,18 @@ fn timeline_pre_post_focus_and_cloud_free_iso_date_with_no_stray_separator() {
     .safe_rect(vp_rect);
 
     let mut harness = HeadlessUiHarness::desktop();
-    let mut state = TimelineState::default();
-    let _ = harness.click_text("Pre (A) 2024-07-05", |ui| {
+    let mut state = TimelineState {
+        clouds_and_scenes_open: true,
+        ..TimelineState::default()
+    };
+    let _ = harness.click_text("A: 2024-07-05", |ui| {
         let _ = show_timeline(
             ui.ctx(),
             vp_rect,
             safe,
             TimelineInputs {
                 clock,
+                archive_bounds,
                 date_range: (d1, d3),
                 context: &ctx_proj,
             },
@@ -483,6 +709,7 @@ fn timeline_pre_post_focus_and_cloud_free_iso_date_with_no_stray_separator() {
             safe,
             TimelineInputs {
                 clock,
+                archive_bounds,
                 date_range: (d1, d3),
                 context: &ctx_proj,
             },
@@ -494,48 +721,277 @@ fn timeline_pre_post_focus_and_cloud_free_iso_date_with_no_stray_separator() {
     });
     assert_eq!(step_act, Some(TimelineAction::StepEpochAAcquisition(1)));
 
-    // Cloud-Free mode displays active ISO date and expanded shelf has no stray leading separator.
-    let mut cf_clock = SceneClock::from_utc_date(d2);
-    cf_clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
-    let empty_ctx = project_timeline_context(&[]);
-    let mut cf_state = TimelineState {
-        clouds_and_scenes_open: true,
-        ..TimelineState::default()
-    };
     let settled = harness.run_two_frames(|ui| {
         show_timeline(
             ui.ctx(),
             vp_rect,
             safe,
             TimelineInputs {
-                clock: cf_clock,
+                clock,
+                archive_bounds,
                 date_range: (d1, d3),
-                context: &empty_ctx,
+                context: &ctx_proj,
             },
-            &mut cf_state,
+            &mut state,
         )
         .1
     });
     assert_finite_panel_rect(settled.value, VIEWPORT_DESKTOP);
-    assert!(
-        output_contains_text(&settled.output.shapes, "Cloud-Free (14d) · 2024-07-15"),
-        "Cloud-Free provenance pill must display active ISO date"
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "3 acquisitions"
+    ));
+    assert!(!output_contains_text(&settled.output.shapes, "BandMath("));
+}
+
+#[test]
+fn provenance_nearest_clear_tick_respects_strict_max_cloud_cover_threshold() {
+    let cm_id = LayerId::from_raw_for_test(42);
+    let d_clear_5pct = UtcDate::new(2024, 7, 5).expect("5% tick");
+    let d_cloudy_25pct = UtcDate::new(2024, 7, 20).expect("25% tick");
+    let d_target = UtcDate::new(2024, 7, 25).expect("target date");
+
+    let mut layers = vec![sample_catalog_layer(
+        cm_id,
+        CatalogMosaicLens::analytical("ndvi"),
+        false,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::Single,
+    )];
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut layers[0].kind {
+        cm.max_cloud_cover = 15.0;
+        cm.no_clear_imagery = true;
+        cm.winning_center_date = None;
+        cm.epoch_b_date = d_target.format_iso();
+        // 25% tick is much closer (5 days) than 5% tick (20 days), but exceeds max_cloud_cover=15%.
+        cm.discovered_ticks = vec![
+            (d_clear_5pct, Some(5.0)),
+            (d_cloudy_25pct, Some(25.0)),
+            (d_target, Some(90.0)),
+        ];
+    }
+
+    let msg = format_provenance_pill(10.0, &layers).expect("provenance pill");
+    assert_eq!(
+        msg.inline_action,
+        Some((
+            "Nearest clear pass".to_owned(),
+            ProvenancePillAction::JumpToDate(d_clear_5pct),
+        )),
+        "strict max_cloud_cover=15% must jump to 5% tick rather than closer 25% tick"
     );
-    let window_rect =
-        find_text_rect(&settled.output.shapes, "Window").expect("Window label in expanded shelf");
-    let has_leading_sep = settled.output.shapes.iter().any(|cs| {
-        if let egui::Shape::LineSegment { points, .. } = cs.shape {
-            let is_vertical =
-                (points[0].x - points[1].x).abs() < 1.0 && (points[0].y - points[1].y).abs() >= 6.0;
-            let same_row = points[0].y.min(points[1].y) <= window_rect.center().y
-                && points[0].y.max(points[1].y) >= window_rect.center().y;
-            is_vertical && same_row && points[0].x < window_rect.left()
-        } else {
-            false
-        }
+}
+
+#[test]
+fn date_period_popover_rejects_inverted_custom_range_without_updating() {
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let archive_bounds = (
+        SENTINEL2_ARCHIVE_MIN,
+        UtcDate::new(2026, 12, 3).expect("max"),
+    );
+    let cm_id = LayerId::from_raw_for_test(43);
+    let layers = vec![sample_catalog_layer(
+        cm_id,
+        CatalogMosaicLens::TrueColor,
+        false,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::Single,
+    )];
+    let ctx_proj = project_timeline_context(&layers);
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let safe = SafeViewportInsets {
+        left: 0.0,
+        right: 58.0,
+        top: 54.0,
+        bottom: 0.0,
+    }
+    .safe_rect(vp_rect);
+    let clock = SceneClock::from_utc_date(d2);
+    let mut state = TimelineState::default();
+    let mut harness = HeadlessUiHarness::desktop();
+
+    // Popover must start closed before clicking the date anchor.
+    let initial = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock,
+                archive_bounds,
+                date_range: (d1, d3),
+                context: &ctx_proj,
+            },
+            &mut state,
+        )
     });
     assert!(
-        !has_leading_sep,
-        "expanded Clouds & Scenes shelf must not paint a stray leading separator before Window"
+        !output_contains_text(&initial.output.shapes, "DATE & PERIOD"),
+        "date & period popover must start closed"
     );
+
+    // Open the Date & Period popover via the date anchor button.
+    let _ = harness.click_text("2024-07-15 ▾", |ui| {
+        let _ = show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock,
+                archive_bounds,
+                date_range: (d1, d3),
+                context: &ctx_proj,
+            },
+            &mut state,
+        );
+        Some(())
+    });
+    let opened = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock,
+                archive_bounds,
+                date_range: (d1, d3),
+                context: &ctx_proj,
+            },
+            &mut state,
+        )
+    });
+    assert!(
+        output_contains_text(&opened.output.shapes, "DATE & PERIOD"),
+        "date & period popover must be open"
+    );
+
+    // Enter an inverted Start > End range outside the active focus date and click Apply.
+    state.custom_start_input = "2024-08-10".to_owned();
+    state.custom_end_input = "2024-08-01".to_owned();
+    let browse_before = state.browse.clone();
+
+    let emitted = harness.click_text("Apply", |ui| {
+        Some(
+            show_timeline(
+                ui.ctx(),
+                vp_rect,
+                safe,
+                TimelineInputs {
+                    clock,
+                    archive_bounds,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+            .0,
+        )
+    });
+    assert_eq!(
+        emitted,
+        Some(Vec::new()),
+        "inverted custom range must not emit a date/range update action"
+    );
+    assert_eq!(
+        state.browse, browse_before,
+        "inverted custom range must not mutate browse state"
+    );
+    assert_eq!(
+        state.custom_range_error.as_deref(),
+        Some("Start date must be on or before end date.")
+    );
+
+    let after = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock,
+                archive_bounds,
+                date_range: (d1, d3),
+                context: &ctx_proj,
+            },
+            &mut state,
+        )
+    });
+    assert!(
+        output_contains_text(
+            &after.output.shapes,
+            "Start date must be on or before end date."
+        ),
+        "popover must remain open and display the inline validation error"
+    );
+}
+
+#[test]
+fn timeline_narrow_safe_width_400_keeps_header_controls_strictly_non_overlapping() {
+    use crate::ui::test_harness::find_text_rect;
+
+    let d1 = UtcDate::new(2024, 7, 1).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 30).expect("d3");
+    let layer = sample_catalog_layer(
+        LayerId::from_raw_for_test(44),
+        CatalogMosaicLens::TrueColor,
+        false,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::Single,
+    );
+    let ctx_proj = project_timeline_context(std::slice::from_ref(&layer));
+
+    let mut clock = SceneClock::from_utc_date(d2);
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+
+    let narrow_vp = egui::vec2(720.0, 800.0);
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, narrow_vp);
+    let safe_rect = egui::Rect::from_min_size(egui::pos2(280.0, 54.0), egui::vec2(400.0, 710.0));
+    let mut harness = HeadlessUiHarness::new(narrow_vp);
+    let mut state = TimelineState::default();
+
+    let settled = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe_rect,
+            TimelineInputs {
+                clock,
+                archive_bounds: (SENTINEL2_ARCHIVE_MIN, d3),
+                date_range: (d1, d3),
+                context: &ctx_proj,
+            },
+            &mut state,
+        )
+    });
+
+    let r_date = find_text_rect(&settled.output.shapes, "2024-07-15 ▾").expect("date button");
+    let r_single = find_text_rect(&settled.output.shapes, "Single").expect("Single button");
+    let r_cf = find_text_rect(&settled.output.shapes, "Cloud-Free 14d ▾")
+        .or_else(|| find_text_rect(&settled.output.shapes, "CF 14d ▾"))
+        .expect("Cloud-Free button");
+    let r_compare = find_text_rect(&settled.output.shapes, "Compare").expect("Compare button");
+    let r_clouds = find_text_rect(&settled.output.shapes, "▸ Clouds").expect("Clouds button");
+
+    let rects = [
+        ("Date", r_date),
+        ("Single", r_single),
+        ("Cloud-Free", r_cf),
+        ("Compare", r_compare),
+        ("Clouds", r_clouds),
+    ];
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (la, ra) = rects[i];
+            let (lb, rb) = rects[j];
+            assert!(
+                !ra.intersects(rb),
+                "Timeline narrow-width controls '{la}' ({ra:?}) and '{lb}' ({rb:?}) must NOT overlap!"
+            );
+        }
+    }
 }

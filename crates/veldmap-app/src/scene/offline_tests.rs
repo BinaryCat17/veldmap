@@ -466,7 +466,6 @@ fn scene_clock_syncs_nasa_gibs_local_dated_timeline_and_pause_metered_gate() {
     let paths = StoragePaths::with_root(dir.path());
     let mut initial = AppSettings::default();
     initial.active_basemap = BasemapSelection::NasaGibsViirs;
-    initial.gibs_date = "2024-06-01".to_owned();
     initial.save_for_test(&paths).expect("save settings");
 
     let wakeup: Wakeup = Arc::new(|| {});
@@ -484,6 +483,8 @@ fn scene_clock_syncs_nasa_gibs_local_dated_timeline_and_pause_metered_gate() {
     )
     .expect("scene init");
 
+    let june1 = UtcDate::new(2024, 6, 1).expect("june 1");
+    assert!(scene.set_scene_clock_date(june1));
     assert_eq!(scene.scene_clock().active_date_iso(), "2024-06-01");
     let src_june1 = scene.basemap.active_source();
     assert!(

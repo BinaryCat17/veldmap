@@ -121,6 +121,12 @@ impl UtcDate {
         Some(Self { year, month, day })
     }
 
+    /// Return today's UTC calendar date derived from [`current_unix_secs`].
+    #[must_use]
+    pub fn today_utc() -> Self {
+        Self::from_unix_secs(current_unix_secs())
+    }
+
     /// Return the 4-digit year (`1970..=2100`).
     #[must_use]
     pub const fn year(self) -> i32 {
@@ -369,6 +375,30 @@ impl SceneClock {
     #[must_use]
     pub fn from_iso_date(date: &str) -> Option<Self> {
         UtcDate::parse_iso(date).map(Self::from_utc_date)
+    }
+
+    /// Construct a fresh interactive [`SceneClock`] anchored two UTC days
+    /// behind today (`today - 2d`, safe for NASA GIBS VIIRS and Sentinel-2 L2A
+    /// ingestion latency) with a 14-day [`SceneTemporalMode::CloudFreeComposite`]
+    /// so brand-new users immediately see continuous cloud-free satellite
+    /// imagery.
+    #[must_use]
+    pub fn recent_live() -> Self {
+        Self::recent_live_from_unix_secs(current_unix_secs())
+    }
+
+    /// Deterministic constructor backing [`Self::recent_live`] for testing.
+    #[must_use]
+    pub const fn recent_live_from_unix_secs(now_unix_secs: i64) -> Self {
+        let date = UtcDate::from_unix_secs(now_unix_secs).add_days(-2);
+        Self {
+            active_unix_secs: date.to_unix_secs_noon(),
+            mode: SceneTemporalMode::CloudFreeComposite {
+                window_days: DEFAULT_COMPOSITE_WINDOW_DAYS,
+            },
+            comparison: None,
+            auto_stream_paused: false,
+        }
     }
 
     /// Active UTC timestamp in seconds since `1970-01-01T00:00:00Z`.

@@ -182,6 +182,19 @@ impl LocalLensState {
             band_assets.push(sibling);
         }
 
+        let make_default_style = || {
+            let mut s = BandMathStyle::from_recipe(&recipe, None, false);
+            if !recipe.is_scalar()
+                && !band_assets.is_empty()
+                && band_assets
+                    .iter()
+                    .all(RasterAsset::is_unscaled_u8_srgb_band)
+            {
+                s.set_default_rgb_range([0.0; 3], [255.0; 3]);
+            }
+            s
+        };
+
         let style = if let Some(saved_style) = spec.style.as_ref() {
             let candidate = BandMathStyle::from_spec(saved_style, false);
             let recipe_matches = candidate
@@ -193,10 +206,10 @@ impl LocalLensState {
             {
                 candidate
             } else {
-                BandMathStyle::from_recipe(&recipe, None, false)
+                make_default_style()
             }
         } else {
-            BandMathStyle::from_recipe(&recipe, None, false)
+            make_default_style()
         };
 
         Ok(Self {

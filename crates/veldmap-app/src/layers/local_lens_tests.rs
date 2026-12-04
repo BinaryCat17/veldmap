@@ -435,6 +435,7 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
         .map(|(_, e)| e)
         .expect("persisted local raster");
     let SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
+        id: _,
         path,
         visible,
         opacity,
@@ -650,6 +651,46 @@ fn terrain_drape_modifier_toggles_lazily_and_exposes_is_terrain_drape_entry() {
     assert_eq!(id_edit, Some(drape_id));
     assert!(mut_edit.changed);
     assert_eq!(mgr.layer_list_entries().len(), 1);
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+    pool.shutdown();
+}
+
+#[test]
+fn local_lens_true_color_defaults_stretch_to_0_255_for_unscaled_u8_bands() {
+    use veldmap_raster::test_support::write_tiled_geotiff_cog;
+
+    let tmp = TestTempDir::new("veldmap-local-lens-u8-rgb");
+    let tif_path = tmp.path().join("u8_rgb.tif");
+    write_tiled_geotiff_cog(&tif_path, 32, 32, [120, 180, 60]).expect("write u8 rgb cog");
+
+    let (mut mgr, pool, _pending, shutdown) = make_overlay_manager();
+    mgr.begin_open_file(OpenOverlayRequest {
+        path: &tif_path,
+        fly_to: false,
+        visible: true,
+        opacity: 1.0,
+        crs_override: None,
+        style: None,
+        local_lens: None,
+        restore_id: None,
+    })
+    .expect("queue open");
+    let lid = wait_for_opened(&mut mgr);
+
+    let asset = mgr
+        .stack_for_test()
+        .get(lid)
+        .expect("layer")
+        .single_asset()
+        .expect("single asset");
+    assert!(asset.is_unscaled_u8_srgb_band());
+    let lens = LocalLensState::from_asset(asset, LocalLensSpec::for_recipe("true_color"))
+        .expect("true_color local lens");
+    assert_eq!(lens.style.rgb_min(), [0.0, 0.0, 0.0]);
+    assert_eq!(lens.style.rgb_max(), [255.0, 255.0, 255.0]);
 
     shutdown.cancel();
     mgr.begin_shutdown();

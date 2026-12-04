@@ -14,8 +14,11 @@ use crate::ui::theme;
 use crate::ui::widgets::paint_colormap_ramp;
 
 pub(crate) use labels::{paint_edit_handles, paint_vector_labels};
-pub(crate) use provenance::show_provenance_pill;
-pub(crate) use swipe::{SwipeHudAction, SwipeHudMode, paint_swipe_curtain};
+pub(crate) use provenance::{ProvenancePillAction, show_provenance_pill};
+pub(crate) use swipe::{
+    CompareBarMode, CompareDatesChoice, CompareDatesMode, SwipeHudAction, SwipeHudMode,
+    paint_swipe_curtain,
+};
 
 const SCALE_BAR_MARGIN_X_PT: f32 = 10.0;
 const SCALE_BAR_MARGIN_BOTTOM_PT: f32 = 10.0;

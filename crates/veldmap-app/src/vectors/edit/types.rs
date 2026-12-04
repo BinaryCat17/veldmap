@@ -14,6 +14,10 @@ pub(crate) const MAX_EDIT_UNDO_DEPTH: usize = 64;
 /// handles during `ViewportToolMode::EditVector`.
 pub(crate) const EDIT_HANDLE_HIT_RADIUS_PT: f32 = 10.0;
 
+/// Snap-to-close radius in logical screen points for clicking the first vertex
+/// (`draft_points[0]`) to finish a drawn polygon with `>= 3` vertices.
+pub(crate) const EDIT_SNAP_CLOSE_RADIUS_PT: f32 = 12.0;
+
 /// Active sub-tool inside the Boundary Editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum VectorEditTool {
@@ -78,8 +82,15 @@ pub(crate) struct EditAttributeField {
 /// Kind of interactive screen-space handle projected over the globe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditHandleKind {
-    Vertex { vertex_index: usize },
-    Midpoint { insert_after: usize },
+    Vertex {
+        vertex_index: usize,
+    },
+    Midpoint {
+        insert_after: usize,
+    },
+    /// First vertex of an in-progress `DrawPolygon` draft with `>= 3` vertices
+    /// enabling click-to-close snapping within [`EDIT_SNAP_CLOSE_RADIUS_PT`].
+    DraftCloseAnchor,
 }
 
 /// Projected screen-space vertex or midpoint handle painted by presentation-only

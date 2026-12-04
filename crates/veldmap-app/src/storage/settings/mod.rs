@@ -1,7 +1,7 @@
-//! Persistent user application settings (active basemap, NASA GIBS date,
-//! Custom XYZ/TMS template & API key, disk/GPU cache budgets, graticule toggle,
-//! and named Custom STAC profiles & auth credentials) stored via
-//! `veldmap-storage`'s durable private atomic JSON I/O.
+//! Persistent user application settings (active basemap, Custom XYZ/TMS
+//! template & API key, disk/GPU cache budgets, graticule toggle, and named
+//! Custom STAC profiles & auth credentials) stored via `veldmap-storage`'s
+//! durable private atomic JSON I/O.
 //!
 //! Kept in `veldmap-app` rather than `veldmap-storage` so the low-level
 //! persistence crate stays free of UI and basemap domain schemas while
@@ -24,10 +24,9 @@ use crate::layers::default_true;
 
 use super::session::deserialize_v1_version;
 
-use basemap::DEFAULT_GIBS_DATE;
 pub(crate) use basemap::{
     BasemapConfigView, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, XyzProfile, XyzSettings,
-    resolve_xyz_overlay_api_key, sanitize_imported_xyz_overlay_profile, validate_gibs_date,
+    resolve_xyz_overlay_api_key, sanitize_imported_xyz_overlay_profile,
 };
 pub(crate) use geocoder::GeocoderSettings;
 pub(crate) use stac::{StacAuthKind, StacProfile, StacSettings};
@@ -213,7 +212,6 @@ const SETTINGS_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppSettingsDraft {
     pub(crate) active_basemap: BasemapSelection,
-    pub(crate) gibs_date: String,
     pub(crate) xyz: XyzSettings,
     pub(crate) disk_cache_max_mb: u64,
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
@@ -227,7 +225,6 @@ impl AppSettingsDraft {
     pub(crate) fn from_settings(settings: &AppSettings) -> Self {
         Self {
             active_basemap: settings.active_basemap,
-            gibs_date: settings.gibs_date.clone(),
             xyz: settings.xyz.clone(),
             disk_cache_max_mb: settings.disk_cache_max_mb,
             gpu_tile_cache_max_mb: settings.gpu_tile_cache_max_mb,
@@ -244,13 +241,6 @@ impl AppSettingsDraft {
 
     pub(crate) fn apply_into(&self, target: &mut AppSettings) {
         target.active_basemap = self.active_basemap;
-        // Never overwrite a valid persisted GIBS date with a half-typed invalid
-        // string when saving unrelated settings (e.g. disk cache cap or Custom XYZ).
-        if validate_gibs_date(&self.gibs_date)
-            || self.active_basemap == BasemapSelection::NasaGibsViirs
-        {
-            target.gibs_date = self.gibs_date.clone();
-        }
         // Never overwrite valid persisted BYOK XYZ profiles with half-typed
         // invalid URL templates when saving unrelated settings.
         if self.xyz.validation_error().is_none() {
@@ -276,10 +266,6 @@ impl AppSettingsDraft {
     }
 }
 
-fn default_gibs_date() -> String {
-    DEFAULT_GIBS_DATE.to_owned()
-}
-
 const fn default_disk_cache_max_mb() -> u64 {
     DEFAULT_DISK_CACHE_MAX_MB
 }
@@ -291,8 +277,6 @@ pub(crate) struct AppSettings {
     pub(super) version: u32,
     #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
     pub(crate) active_basemap: BasemapSelection,
-    #[serde(default = "default_gibs_date")]
-    pub(crate) gibs_date: String,
     #[serde(default)]
     pub(crate) xyz: XyzSettings,
     #[serde(default = "default_disk_cache_max_mb")]
@@ -321,7 +305,6 @@ impl Default for AppSettings {
         Self {
             version: SETTINGS_SCHEMA_VERSION,
             active_basemap: BasemapSelection::BundledBlueMarble,
-            gibs_date: DEFAULT_GIBS_DATE.to_owned(),
             xyz: XyzSettings::default(),
             disk_cache_max_mb: DEFAULT_DISK_CACHE_MAX_MB,
             gpu_tile_cache_max_mb: None,
@@ -339,7 +322,6 @@ impl AppSettings {
     pub(crate) fn basemap_config(&self) -> BasemapConfigView<'_> {
         BasemapConfigView {
             active_basemap: self.active_basemap,
-            gibs_date: &self.gibs_date,
             xyz: &self.xyz,
         }
     }
@@ -354,12 +336,6 @@ impl AppSettings {
         self.gpu_tile_cache_max_mb = self
             .gpu_tile_cache_max_mb
             .map(|mb| mb.clamp(MIN_GPU_CACHE_MAX_MB, MAX_GPU_CACHE_MAX_MB));
-        let trimmed = self.gibs_date.trim();
-        if trimmed.is_empty() {
-            self.gibs_date = DEFAULT_GIBS_DATE.to_owned();
-        } else if trimmed.len() != self.gibs_date.len() {
-            self.gibs_date = trimmed.to_owned();
-        }
         self.stac.normalize();
         self.geocoder.normalize();
         self.fallback_font_path = self.fallback_font_path.take().and_then(|p| {

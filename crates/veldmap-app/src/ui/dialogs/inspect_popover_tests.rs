@@ -227,3 +227,68 @@ fn inspect_popover_formats_timestamps_sampling_state_and_clears_bottom_left_colo
         "Point Readout ({sampling_rect:?}) must lift cleanly above bottom-left Colorbar ({colorbar_rect:?})"
     );
 }
+
+#[test]
+fn inspect_popover_renders_human_readable_scl_qa_mask_reason() {
+    use crate::layers::{BandChannelSample, BandMathReadout};
+
+    let pt = GeoPoint::new(42.036, -93.628);
+    let mut masked_entry = sample_layer_entry(LayerId::from_raw_for_test(19), true);
+    masked_entry.readout.value = CursorReadoutValue::BandMath(BandMathReadout {
+        formula_label: "NDVI".to_owned(),
+        is_scalar: true,
+        computed: None,
+        channels: vec![
+            ("NIR".to_owned(), BandChannelSample::Value(0.12)),
+            ("Red".to_owned(), BandChannelSample::Value(0.09)),
+        ],
+        qa_value: Some(3),
+        qa_label: Some("Cloud Shadows".to_owned()),
+        qa_masked: true,
+        has_unavailable: false,
+    });
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let safe_rect = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
+    let settled = harness.run_two_frames(|ui| {
+        show_inspect_popover(
+            ui.ctx(),
+            InspectPopoverView {
+                point: pt,
+                layers: std::slice::from_ref(&masked_entry),
+                vectors: &[],
+                selected_feature: None,
+                safe_rect,
+                avoid_bottom_left_rect: None,
+                anchor_pos: None,
+            },
+        )
+    });
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "QA masked: Cloud shadow (SCL 3)"
+    ));
+}
+
+#[test]
+fn format_compact_utc_timestamp_handles_multibyte_utf8_without_panicking() {
+    // Byte index 5 in `time_part` falls inside multi-byte UTF-8 codepoints
+    // (`'é'` = 2 bytes at 4..6, `'€'` = 3 bytes at 3..6, `'—'` = 3 bytes at 3..6).
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-15T12:3éZ"),
+        "2024-07-15T12:3éZ"
+    );
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-15T12:€Z"),
+        "2024-07-15T12:€Z"
+    );
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-15T—:00Z"),
+        "2024-07-15T—:00Z"
+    );
+    // Standard RFC 3339 timestamps still format compactly.
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-15T17:19:01.123456Z"),
+        "2024-07-15 17:19 UTC"
+    );
+}

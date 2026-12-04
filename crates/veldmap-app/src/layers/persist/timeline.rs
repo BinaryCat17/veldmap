@@ -93,6 +93,8 @@ pub(crate) struct SavedTimelineEpoch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedTimelineEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
     pub(crate) title: String,
     #[serde(default = "default_true")]
     pub(crate) visible: bool,
@@ -118,6 +120,7 @@ pub(crate) struct SavedTimelineEntry {
 impl Default for SavedTimelineEntry {
     fn default() -> Self {
         Self {
+            id: None,
             title: String::new(),
             visible: true,
             opacity: 1.0,

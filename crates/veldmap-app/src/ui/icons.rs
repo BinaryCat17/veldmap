@@ -39,6 +39,8 @@ pub(crate) enum IconKind {
     File,
     Undo,
     Redo,
+    Star,
+    More,
 }
 
 /// Paint a crisp monochrome geometric icon centered inside `rect` on `painter`.
@@ -141,27 +143,27 @@ pub(crate) fn paint_icon(
             painter.line_segment([pt(12.0, 8.0), pt(14.2, 8.0)], thin);
         }
         IconKind::Edit => {
-            // Angled pencil + nib.
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    pt(3.2, 12.8),
-                    pt(4.2, 9.4),
-                    pt(10.8, 2.8),
-                    pt(13.2, 5.2),
-                    pt(6.6, 11.8),
-                ],
-                stroke,
-            ));
-            painter.line_segment([pt(9.4, 4.2), pt(11.8, 6.6)], thin);
+            // Polygon boundary with distinct corner vertex handles.
+            let v0 = pt(3.2, 5.2);
+            let v1 = pt(11.6, 3.0);
+            let v2 = pt(13.2, 11.4);
+            let v3 = pt(4.6, 13.0);
+            painter.add(egui::Shape::closed_line(vec![v0, v1, v2, v3], thin));
+            for v in [v0, v1, v2, v3] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(v, egui::vec2(3.0 * u, 3.0 * u)),
+                    0.5 * u,
+                    color,
+                );
+            }
         }
         IconKind::Measure => {
-            // Angled ruler with tick marks.
-            painter.add(egui::Shape::closed_line(
-                vec![pt(2.4, 10.6), pt(10.6, 2.4), pt(13.6, 5.4), pt(5.4, 13.6)],
-                stroke,
-            ));
-            painter.line_segment([pt(6.0, 7.0), pt(7.4, 8.4)], thin);
-            painter.line_segment([pt(8.4, 4.6), pt(9.8, 6.0)], thin);
+            // Crisp horizontal ruler with alternating graduation tick marks.
+            let body = egui::Rect::from_min_max(pt(1.6, 5.2), pt(14.4, 11.2));
+            painter.rect_stroke(body, 1.0 * u, stroke, egui::StrokeKind::Inside);
+            for (x, tick_len) in [(4.0, 2.8), (6.0, 1.8), (8.0, 3.0), (10.0, 1.8), (12.0, 2.8)] {
+                painter.line_segment([pt(x, 5.4), pt(x, 5.4 + tick_len)], thin);
+            }
         }
         IconKind::Swipe => {
             // Vertical split curtain with opposing left/right chevrons.
@@ -351,6 +353,24 @@ pub(crate) fn paint_icon(
                 stroke,
             ));
         }
+        IconKind::Star => {
+            // Crisp 5-point bookmark star outline.
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
+                let r = if i % 2 == 0 { 6.0 } else { 2.6 };
+                let (s, cs) = angle.sin_cos();
+                pts.push(pt(8.0 + cs * r, 8.2 + s * r));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        IconKind::More => {
+            // Three horizontal ellipsis dots for card overflow menus.
+            for x in [4.0, 8.0, 12.0] {
+                painter.circle_filled(pt(x, 8.0), 1.3 * u, color);
+            }
+        }
     }
 }
 
@@ -390,6 +410,8 @@ mod tests {
             IconKind::File,
             IconKind::Undo,
             IconKind::Redo,
+            IconKind::Star,
+            IconKind::More,
         ];
         let mut harness = HeadlessUiHarness::desktop();
         let frame = harness.run_frame(Vec::new(), |ui| {

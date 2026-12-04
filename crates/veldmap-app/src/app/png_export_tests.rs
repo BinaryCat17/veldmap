@@ -137,6 +137,7 @@ fn sample_catalog_mosaic(
             lens: CatalogMosaicLens::analytical("ndvi"),
             active_stream_kind: Some(CatalogStreamKind::BandMath("ndvi".to_owned())),
             too_coarse,
+            viewport_mpp: if too_coarse { 400.0 } else { 20.0 },
             required_mpp: 120.0,
             visible_mgrs_count: 1,
             max_tiles: 6,
@@ -153,6 +154,7 @@ fn sample_catalog_mosaic(
             temporal_mode,
             discovered_ticks: Vec::new(),
             winning_center_date: UtcDate::new(2024, 7, 14),
+            no_clear_imagery: false,
             band_math: sample_band_math_summary(diff_sign),
             diff_colormap: ColormapId::RdBu,
             diff_invert_colormap: false,
@@ -365,7 +367,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &layers,
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         None,
     );
     assert!(cap.contains("Sentinel-2 L2A"), "got {cap}");
@@ -388,7 +389,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &coarse_layers,
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         None,
     );
     assert!(coarse_cap.contains("Cloud-Free (14d)"), "got {coarse_cap}");
@@ -412,7 +412,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &diff_layers,
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         None,
     );
     assert!(
@@ -425,7 +424,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &diff_layers,
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         Some(AppSwipeTarget::IntraLayerEpochs {
             layer_id: LayerId::from_raw_for_test(1),
             swapped: false,
@@ -497,7 +495,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &[tl_layer],
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         None,
     );
     assert!(
@@ -505,12 +502,11 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         "got {tl_cap}"
     );
 
-    // `gibs_date` is emitted STRICTLY when `active_basemap == BasemapSelection::NasaGibsViirs`.
+    // `SceneClock` UTC date is emitted STRICTLY when `active_basemap == BasemapSelection::NasaGibsViirs`.
     let (bm_blue, _) = build_default_export_caption_and_provenance(
         &[sample_dem_drape(2, true)],
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "2024-07-01",
         None,
     );
     assert_eq!(bm_blue, "VeldMap");
@@ -519,14 +515,13 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &[sample_dem_drape(2, true)],
         &clock,
         BasemapSelection::NasaGibsViirs,
-        "2024-07-01",
         None,
     );
-    assert!(bm_viirs.contains("2024-07-01"), "got {bm_viirs}");
+    assert!(bm_viirs.contains("2024-07-15"), "got {bm_viirs}");
     assert!(
         prov_viirs
             .as_deref()
-            .is_some_and(|p| p.contains("2024-07-01 UTC"))
+            .is_some_and(|p| p.contains("2024-07-15 UTC"))
     );
 
     // `SingleRaster` provenance must distinguish Remote COGs from Local Rasters.
@@ -583,7 +578,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &[make_single(true, None)],
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "",
         None,
     );
     assert!(
@@ -596,7 +590,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &[make_single(true, Some("NDVI"))],
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "",
         None,
     );
     assert!(
@@ -609,7 +602,6 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
         &[make_single(false, None)],
         &clock,
         BasemapSelection::BundledBlueMarble,
-        "",
         None,
     );
     assert!(

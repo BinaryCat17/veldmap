@@ -11,6 +11,10 @@ fn qa_mask_schema_class_index_and_bitfield_semantics() {
     assert!(scl.is_value_masked(0, bits));
     assert!(scl.covers_nodata(0, bits));
     assert!(scl.is_value_masked(9, bits));
+    // Class 10 ("Thin Cirrus") and Class 11 ("Snow / Ice") are opt-in, NOT masked by default.
+    assert_eq!(bits & (1 << 10), 0);
+    assert!(!scl.is_value_masked(10, bits));
+    assert!(!scl.is_value_masked(11, bits));
     assert!(!scl.is_value_masked(4, bits));
     assert!(!scl.is_value_masked(255, bits));
     assert_eq!(scl.describe_value(9).as_deref(), Some("Cloud High Prob."));

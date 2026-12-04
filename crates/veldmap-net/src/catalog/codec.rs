@@ -7,10 +7,9 @@ use super::types::{CatalogTickItem, CatalogTickPage};
 
 /// Current wire version for cached [`CatalogTickPage`] JSON blobs.
 ///
-/// Bumped to `2` so warm v1 Tier-1 pages cached prior to explicit
-/// `fields.include` (which may lack `eo:cloud_cover` and other `properties.*`)
-/// automatically invalidate on upgrade.
-const TICK_PAGE_WIRE_VERSION: u64 = 2;
+/// Bumped to `3` so warm v1/v2 Tier-1 pages cached prior to parsing
+/// `s2:nodata_pixel_percentage` automatically invalidate and re-fetch on upgrade.
+const TICK_PAGE_WIRE_VERSION: u64 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct TickItemWire {
@@ -21,6 +20,8 @@ struct TickItemWire {
     datetime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_cover: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nodata_percentage: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +50,7 @@ pub(super) fn encode_tick_page(page: &CatalogTickPage) -> Result<Vec<u8>, serde_
                 collection: item.collection.clone(),
                 datetime: item.datetime.clone(),
                 cloud_cover: item.cloud_cover.filter(|v| v.is_finite()),
+                nodata_percentage: item.nodata_percentage.filter(|v| v.is_finite()),
                 platform: item.platform.clone(),
                 mgrs_tile: item.mgrs_tile.clone(),
                 processing_level: item.processing_level.clone(),
@@ -78,6 +80,7 @@ pub(super) fn decode_tick_page(
             collection: item.collection,
             datetime: item.datetime,
             cloud_cover: item.cloud_cover.filter(|v| v.is_finite()),
+            nodata_percentage: item.nodata_percentage.filter(|v| v.is_finite()),
             platform: item.platform,
             mgrs_tile: item.mgrs_tile,
             processing_level: item.processing_level,
@@ -102,6 +105,7 @@ mod tests {
                 collection: Some("sentinel-2-l2a".to_owned()),
                 datetime: Some("2025-07-12T10:20:31Z".to_owned()),
                 cloud_cover: Some(4.5),
+                nodata_percentage: Some(12.25),
                 platform: Some("sentinel-2a".to_owned()),
                 mgrs_tile: Some("MGRS-32TLS".to_owned()),
                 processing_level: Some("L2A (BOA)".to_owned()),
@@ -115,11 +119,18 @@ mod tests {
         let decoded = decode_tick_page(&encoded, page.fetched_at_unix_secs).expect("decode");
         assert_eq!(decoded, page);
 
-        // Legacy v1 cached pages (which may lack `eo:cloud_cover` from pre-`fields.include`
-        // Earth Search responses) must be rejected so they automatically refetch.
+        // Legacy v1/v2 cached pages (lacking `eo:cloud_cover` or `s2:nodata_pixel_percentage`)
+        // must be rejected so they automatically re-fetch.
         assert!(
             decode_tick_page(
                 br#"{"v":1,"items":[{"id":"S2A_32TLS_20250712_0_L2A","datetime":"2025-07-12T10:20:31Z"}]}"#,
+                0
+            )
+            .is_none()
+        );
+        assert!(
+            decode_tick_page(
+                br#"{"v":2,"items":[{"id":"S2A_32TLS_20250712_0_L2A","datetime":"2025-07-12T10:20:31Z","cloud_cover":4.5}]}"#,
                 0
             )
             .is_none()

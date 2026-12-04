@@ -194,10 +194,14 @@ impl EvalRuntimeCtx {
         self.runtime.net()
     }
 
-    /// Optional shared [`CatalogProvider`] for bounded seasonal multi-epoch
-    /// discovery in live `CatalogTemporalMosaic` analytics.
-    pub(crate) fn catalog_provider(&self) -> Option<Arc<dyn CatalogProvider>> {
-        self.runtime.catalog_provider()
+    /// Resolve the registered [`CatalogProvider`] for `sensor_profile_id`
+    /// (falling back to the default provider when `None`) for bounded seasonal
+    /// multi-epoch discovery in live `CatalogTemporalMosaic` analytics.
+    pub(crate) fn catalog_provider(
+        &self,
+        sensor_profile_id: Option<&str>,
+    ) -> Option<Arc<dyn CatalogProvider>> {
+        self.runtime.resolve_catalog_provider(sensor_profile_id)
     }
 }
 
@@ -316,7 +320,7 @@ impl GeoTiffExportKind {
                 };
                 format!("{} delta ({pair})", epoch_b.formula_or_band_label())
             }
-            Self::DemMosaic(dm) => dm.preset.default_title().to_owned(),
+            Self::DemMosaic(dm) => format!("Elevation · {}", dm.preset.default_title()),
             Self::StitchedDemMosaic { description, .. } => description.clone(),
             Self::CatalogMosaic(cm) => {
                 if cm.is_scalar_diff

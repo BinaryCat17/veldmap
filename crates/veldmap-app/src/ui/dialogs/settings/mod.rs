@@ -1,25 +1,32 @@
-//! Centered unified 3-tab Settings modal (`Basemap`, `Cache & GPU`, and
-//! `STAC / Cloud`).
+//! Fixed-height, top-anchored centered 4-tab Settings modal:
+//! 1. `General & Network`
+//! 2. `Basemaps & Tiles`
+//! 3. `STAC Catalogs`
+//! 4. `Performance & Cache`
 //!
 //! Strictly action-only: emits [`SettingsAction`] values back to `VeldmapApp`
-//! without mutating storage, managers, or GPU caches directly.
+//! without mutating storage, managers, GPU caches, or calling OS file dialogs.
 
 mod basemap_tab;
 mod cache_tab;
+mod general_tab;
 mod stac_tab;
 
 use eframe::egui;
 
 use crate::storage::DiskCacheStatus;
-use crate::storage::settings::{
-    AppSettings, AppSettingsDraft, BasemapSelection, XyzProfile, validate_gibs_date,
-};
-use crate::ui::widgets::primary_button;
+use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection, XyzProfile};
+use crate::ui::icons::IconKind;
+use crate::ui::widgets::{icon_button_sized, primary_button};
 use crate::ui::{ERROR_TEXT_COLOR, theme};
 
 use basemap_tab::show_basemap_tab;
 use cache_tab::show_cache_tab;
+use general_tab::show_general_tab;
 use stac_tab::show_stac_tab;
+
+const SETTINGS_WINDOW_WIDTH_PT: f32 = 560.0;
+const SETTINGS_BODY_HEIGHT_PT: f32 = 348.0;
 
 /// Action emitted by the shared named-profile selector bar in Settings tabs.
 pub(super) enum ProfileBarAction {
@@ -29,7 +36,7 @@ pub(super) enum ProfileBarAction {
 }
 
 /// Render the shared `Profile: [ComboBox] [+ Add] [Delete]` toolbar used by
-/// the Basemap (Custom Tile Layer XYZ) and STAC / Cloud Settings tabs.
+/// the Basemaps & Tiles and STAC Catalogs Settings tabs.
 pub(super) fn show_profile_selector_bar<T>(
     ui: &mut egui::Ui,
     combo_id: &str,
@@ -50,7 +57,7 @@ pub(super) fn show_profile_selector_bar<T>(
             let selected_label = name_of(&profiles[active_idx]);
             egui::ComboBox::from_id_salt(combo_id)
                 .selected_text(selected_label)
-                .width(175.0)
+                .width(190.0)
                 .show_ui(ui, |ui| {
                     for (idx, p) in profiles.iter().enumerate() {
                         ui.selectable_value(active_profile, idx, name_of(p));
@@ -72,19 +79,20 @@ pub(super) fn show_profile_selector_bar<T>(
     action
 }
 
-/// Active tab inside the unified Settings modal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Active tab inside the unified 4-tab Settings modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsTab {
     #[default]
-    Basemap,
-    CacheGpu,
-    StacCloud,
+    GeneralNetwork,
+    BasemapsTiles,
+    StacCatalogs,
+    PerformanceCache,
 }
 
 /// User intent emitted by the Settings modal and applied by `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum SettingsAction {
-    /// Commit edited basemap, cache/GPU, and STAC settings from the Settings window.
+    /// Commit edited settings from the Settings window.
     ///
     /// When `apply_basemap_selection` is `true`, persists `draft.active_basemap`
     /// and clears any ephemeral workspace basemap override; when `false`,
@@ -92,11 +100,15 @@ pub(crate) enum SettingsAction {
     ApplyDraft {
         draft: Box<AppSettingsDraft>,
         apply_basemap_selection: bool,
+        close_after_save: bool,
     },
     /// Save the current draft (preserving the active basemap and any workspace
     /// override) and add the active Custom Tile Layer (XYZ) profile as a
     /// transparent Map Overlay.
     AddActiveXyzAsOverlay(Box<AppSettingsDraft>),
+    /// Open a native OS file picker (handled in `DialogHost`) to choose a local
+    /// `.ttf` / `.otf` / `.ttc` fallback font file.
+    BrowseFallbackFont,
     /// Request an asynchronous SQLite disk cache clear off the UI thread.
     ClearDiskCache,
 }
@@ -108,22 +120,25 @@ pub(crate) struct SettingsWindowState {
     active_tab: SettingsTab,
     draft: AppSettingsDraft,
     /// `true` when the user explicitly chose a basemap for this draft
-    /// (e.g. via `Configure Custom Tile Layer...`) so clicking `Apply & Save`
-    /// clears any active workspace basemap override even if the selection
-    /// matches persisted `settings.active_basemap`.
+    /// (e.g. via `Configure Custom Tile Layer...` or the Default Basemap combo)
+    /// so clicking `Save & Close` clears any active workspace basemap override
+    /// even if the selection matches persisted `settings.active_basemap`.
     basemap_selected: bool,
     /// Validation / load error for `fallback_font_path`, populated outside `ui/`.
     fallback_font_error: Option<String>,
+    /// Inline confirmation step before clearing the SQLite disk cache.
+    confirm_clear_cache: bool,
 }
 
 impl SettingsWindowState {
     pub(crate) fn new(initial: &AppSettings) -> Self {
         Self {
             open: false,
-            active_tab: SettingsTab::Basemap,
+            active_tab: SettingsTab::GeneralNetwork,
             draft: AppSettingsDraft::from_settings(initial),
             basemap_selected: false,
             fallback_font_error: None,
+            confirm_clear_cache: false,
         }
     }
 
@@ -131,6 +146,12 @@ impl SettingsWindowState {
     /// Settings modal (`None` when unloaded or loaded cleanly).
     pub(crate) fn set_fallback_font_error(&mut self, error: Option<String>) {
         self.fallback_font_error = error;
+    }
+
+    /// Populate the draft fallback font path from a native file picker result.
+    pub(crate) fn set_draft_fallback_font_path(&mut self, path: String) {
+        self.draft.fallback_font_path = path;
+        self.fallback_font_error = None;
     }
 
     /// Whether the Settings modal is currently open.
@@ -151,11 +172,13 @@ impl SettingsWindowState {
             self.open = true;
         }
         self.active_tab = tab;
+        self.confirm_clear_cache = false;
     }
 
     /// Close the Settings modal.
     pub(crate) fn close(&mut self) {
         self.open = false;
+        self.confirm_clear_cache = false;
     }
 
     /// Mirror an already-applied `active_basemap` into the draft (preserving
@@ -170,7 +193,7 @@ impl SettingsWindowState {
     }
 
     /// Stage an explicit user basemap choice in the Settings draft so clicking
-    /// `Apply & Save` commits it and clears any ephemeral workspace basemap
+    /// `Save & Close` commits it and clears any ephemeral workspace basemap
     /// override.
     pub(crate) fn stage_basemap_selection(&mut self, selection: BasemapSelection) {
         self.set_draft_active_basemap(selection);
@@ -183,12 +206,6 @@ impl SettingsWindowState {
         self.draft.offline_mode = offline;
     }
 
-    /// Update only the draft's `gibs_date` (preserving unsaved edits in an open
-    /// Settings window when the user scrubs `SceneClock` or a dated timeline).
-    pub(crate) fn set_draft_gibs_date(&mut self, date: String) {
-        self.draft.gibs_date = date;
-    }
-
     #[cfg(test)]
     pub(crate) fn draft_offline_mode(&self) -> bool {
         self.draft.offline_mode
@@ -198,6 +215,7 @@ impl SettingsWindowState {
     pub(crate) fn sync_from_settings(&mut self, settings: &AppSettings) {
         self.draft = AppSettingsDraft::from_settings(settings);
         self.basemap_selected = false;
+        self.confirm_clear_cache = false;
     }
 
     /// Validate all configured Custom Tile Layer (XYZ) profiles and (when
@@ -220,8 +238,8 @@ impl SettingsWindowState {
     }
 }
 
-/// Render the centered unified Settings modal when open, returning any user
-/// actions to apply in `VeldmapApp`.
+/// Render the fixed-height, top-anchored centered Settings modal when open,
+/// returning any user actions to apply in `VeldmapApp`.
 pub(crate) fn show_settings_window(
     ctx: &egui::Context,
     settings: &AppSettings,
@@ -233,17 +251,23 @@ pub(crate) fn show_settings_window(
         return Vec::new();
     }
 
+    let screen = ctx.content_rect();
+    let win_w = SETTINGS_WINDOW_WIDTH_PT.min((screen.width() - 32.0).max(360.0));
+    let body_h = (screen.height() - 200.0).clamp(220.0, SETTINGS_BODY_HEIGHT_PT);
+    let est_total_h = body_h + 116.0;
+    let top_y = ((screen.height() - est_total_h) * 0.42).clamp(56.0, 128.0);
+
     let mut actions = Vec::new();
-    let mut open = state.open;
+    let mut cancel_clicked = false;
 
     egui::Window::new("Settings")
         .id(egui::Id::unique("veldmap_settings_modal"))
         .order(egui::Order::Middle)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .default_width(476.0)
+        .fixed_size(egui::vec2(win_w, est_total_h))
         .frame(
             egui::Frame::NONE
                 .fill(theme::POPUP_MENU_BG)
@@ -252,129 +276,163 @@ pub(crate) fn show_settings_window(
                 .inner_margin(egui::Margin::same(12)),
         )
         .show(ctx, |ui| {
+            ui.set_width(win_w);
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new("Settings")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                },
+                |ui| {
+                    if icon_button_sized(
+                        ui,
+                        IconKind::Close,
+                        22.0,
+                        false,
+                        true,
+                        "Close Settings (Esc)",
+                    )
+                    .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                },
+            );
+            ui.add_space(4.0);
+
+            let prev_tab = state.active_tab;
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.active_tab, SettingsTab::Basemap, "Basemap");
-                ui.selectable_value(&mut state.active_tab, SettingsTab::CacheGpu, "Cache & GPU");
                 ui.selectable_value(
                     &mut state.active_tab,
-                    SettingsTab::StacCloud,
-                    "STAC / Cloud",
+                    SettingsTab::GeneralNetwork,
+                    "General & Network",
+                );
+                ui.selectable_value(
+                    &mut state.active_tab,
+                    SettingsTab::BasemapsTiles,
+                    "Basemaps & Tiles",
+                );
+                ui.selectable_value(
+                    &mut state.active_tab,
+                    SettingsTab::StacCatalogs,
+                    "STAC Catalogs",
+                );
+                ui.selectable_value(
+                    &mut state.active_tab,
+                    SettingsTab::PerformanceCache,
+                    "Performance & Cache",
                 );
             });
+            if state.active_tab != prev_tab {
+                state.confirm_clear_cache = false;
+            }
             ui.separator();
 
-            let (date_valid, custom_valid, active_custom_ready, stac_valid) = match state.active_tab
-            {
-                SettingsTab::Basemap => {
-                    let v = show_basemap_tab(ui, settings, offline_locked, state);
-                    (
-                        v.date_valid,
-                        v.custom_valid,
-                        v.active_custom_configured,
-                        state.draft.stac.validation_error().is_none()
-                            && state.draft.geocoder.validation_error().is_none(),
-                    )
-                }
-                SettingsTab::CacheGpu => {
-                    show_cache_tab(
-                        ui,
-                        disk_status,
-                        &mut state.draft.disk_cache_max_mb,
-                        &mut state.draft.gpu_tile_cache_max_mb,
-                        &mut state.draft.fallback_font_path,
-                        state.fallback_font_error.as_deref(),
-                        &mut actions,
-                    );
-                    (
-                        validate_gibs_date(&state.draft.gibs_date),
-                        state.custom_validation().is_ok(),
-                        false,
-                        state.draft.stac.validation_error().is_none()
-                            && state.draft.geocoder.validation_error().is_none(),
-                    )
-                }
-                SettingsTab::StacCloud => {
-                    let stac_valid =
-                        show_stac_tab(ui, &mut state.draft.stac, &mut state.draft.geocoder);
-                    (
-                        validate_gibs_date(&state.draft.gibs_date),
-                        state.custom_validation().is_ok(),
-                        false,
-                        stac_valid,
-                    )
-                }
-            };
+            let mut basemap_valid = state.custom_validation().is_ok();
+            let mut stac_valid = state.draft.stac.validation_error().is_none();
+            let mut geocoder_valid = state.draft.geocoder.validation_error().is_none();
 
-            let basemap_valid = (state.draft.active_basemap != BasemapSelection::NasaGibsViirs
-                || date_valid)
-                && custom_valid;
-            let can_apply = basemap_valid && stac_valid;
+            egui::ScrollArea::vertical()
+                .id_salt(("settings_tab_body_scroll", state.active_tab))
+                .max_height(body_h)
+                .min_scrolled_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_height(body_h);
+                    match state.active_tab {
+                        SettingsTab::GeneralNetwork => {
+                            geocoder_valid = show_general_tab(
+                                ui,
+                                offline_locked,
+                                &mut state.draft.offline_mode,
+                                &mut state.draft.geocoder,
+                                &mut state.draft.fallback_font_path,
+                                state.fallback_font_error.as_deref(),
+                                &mut actions,
+                            );
+                        }
+                        SettingsTab::BasemapsTiles => {
+                            let v = show_basemap_tab(
+                                ui,
+                                settings,
+                                stac_valid && geocoder_valid,
+                                state,
+                                &mut actions,
+                            );
+                            basemap_valid = v.custom_valid;
+                        }
+                        SettingsTab::StacCatalogs => {
+                            stac_valid = show_stac_tab(ui, &mut state.draft.stac);
+                        }
+                        SettingsTab::PerformanceCache => {
+                            show_cache_tab(
+                                ui,
+                                disk_status,
+                                &mut state.draft.disk_cache_max_mb,
+                                &mut state.draft.gpu_tile_cache_max_mb,
+                                &mut state.confirm_clear_cache,
+                                &mut actions,
+                            );
+                        }
+                    }
+                });
+
+            let can_apply = basemap_valid && stac_valid && geocoder_valid;
 
             ui.separator();
-            ui.horizontal(|ui| {
-                let apply_clicked = ui
-                    .add_enabled_ui(can_apply, |ui| primary_button(ui, "Apply & Save"))
-                    .inner
-                    .clicked();
-                if apply_clicked {
-                    actions.push(SettingsAction::ApplyDraft {
-                        draft: Box::new(state.draft.clone()),
-                        apply_basemap_selection: state.basemap_selected,
-                    });
-                }
-                if state.active_tab == SettingsTab::Basemap
-                    && ui
-                        .add_enabled(
-                            active_custom_ready && stac_valid,
-                            egui::Button::new("Use Custom Tile Layer"),
-                        )
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    if !geocoder_valid && state.active_tab != SettingsTab::GeneralNetwork {
+                        ui.colored_label(
+                            ERROR_TEXT_COLOR,
+                            egui::RichText::new("Fix invalid General & Network settings.").small(),
+                        );
+                    } else if !basemap_valid && state.active_tab != SettingsTab::BasemapsTiles {
+                        ui.colored_label(
+                            ERROR_TEXT_COLOR,
+                            egui::RichText::new("Fix invalid Basemaps & Tiles settings.").small(),
+                        );
+                    } else if !stac_valid && state.active_tab != SettingsTab::StacCatalogs {
+                        ui.colored_label(
+                            ERROR_TEXT_COLOR,
+                            egui::RichText::new("Fix invalid STAC Catalogs settings.").small(),
+                        );
+                    }
+                },
+                |ui| {
+                    if ui
+                        .add_enabled_ui(can_apply, |ui| primary_button(ui, "Save & Close"))
+                        .inner
                         .clicked()
-                {
-                    let mut next = state.draft.clone();
-                    next.active_basemap = BasemapSelection::CustomXyz;
-                    actions.push(SettingsAction::ApplyDraft {
-                        draft: Box::new(next),
-                        apply_basemap_selection: true,
-                    });
-                }
-                if state.active_tab == SettingsTab::Basemap
-                    && state.draft.xyz.active_profile().is_some()
-                    && ui
-                        .add_enabled(
-                            active_custom_ready && stac_valid,
-                            egui::Button::new("+ Add as Map Overlay"),
-                        )
-                        .on_hover_text(
-                            "Save Custom Tile Layer profiles and add this profile as a transparent Map Overlay",
-                        )
-                        .clicked()
-                {
-                    actions.push(SettingsAction::AddActiveXyzAsOverlay(Box::new(
-                        state.draft.clone(),
-                    )));
-                }
-                if !basemap_valid && state.active_tab != SettingsTab::Basemap {
-                    ui.colored_label(
-                        ERROR_TEXT_COLOR,
-                        egui::RichText::new("Fix invalid Basemap settings before saving.").small(),
-                    );
-                } else if !stac_valid && state.active_tab != SettingsTab::StacCloud {
-                    ui.colored_label(
-                        ERROR_TEXT_COLOR,
-                        egui::RichText::new("Fix invalid STAC / Cloud settings before saving.")
-                            .small(),
-                    );
-                }
-            });
+                    {
+                        actions.push(SettingsAction::ApplyDraft {
+                            draft: Box::new(state.draft.clone()),
+                            apply_basemap_selection: state.basemap_selected,
+                            close_after_save: true,
+                        });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                },
+            );
         });
 
-    state.open = open;
+    if cancel_clicked {
+        state.sync_from_settings(settings);
+        state.open = false;
+    }
     actions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_harness::{HeadlessUiHarness, output_contains_text};
 
     #[test]
     fn custom_validation_checks_profiles_and_active_custom_basemap() {
@@ -390,9 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn use_custom_tile_layer_button_emits_apply_draft_with_basemap_selection() {
-        use crate::ui::test_harness::HeadlessUiHarness;
-
+    fn use_custom_tile_layer_and_save_and_close_emit_expected_apply_draft_flags() {
         let mut settings = AppSettings::default();
         settings.active_basemap = BasemapSelection::CustomXyz;
         settings.xyz.add_profile();
@@ -400,7 +456,7 @@ mod tests {
             "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
         let disk_status = DiskCacheStatus::default();
         let mut state = SettingsWindowState::new(&settings);
-        state.open_tab(&settings, SettingsTab::Basemap);
+        state.open_tab(&settings, SettingsTab::BasemapsTiles);
 
         let mut harness = HeadlessUiHarness::desktop();
         let emitted = harness.click_text("Use Custom Tile Layer", |ui| {
@@ -414,12 +470,13 @@ mod tests {
                 Some(SettingsAction::ApplyDraft {
                     draft,
                     apply_basemap_selection: true,
+                    close_after_save: false,
                 }) if draft.active_basemap == BasemapSelection::CustomXyz
             ),
             "clicking 'Use Custom Tile Layer' must emit ApplyDraft with apply_basemap_selection=true"
         );
 
-        let normal_apply = harness.click_text("Apply & Save", |ui| {
+        let normal_apply = harness.click_text("Save & Close", |ui| {
             show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
                 .into_iter()
                 .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
@@ -429,14 +486,15 @@ mod tests {
                 normal_apply,
                 Some(SettingsAction::ApplyDraft {
                     apply_basemap_selection: false,
+                    close_after_save: true,
                     ..
                 })
             ),
-            "normal Apply & Save must emit apply_basemap_selection=false"
+            "normal Save & Close must emit apply_basemap_selection=false, close_after_save=true"
         );
 
         state.stage_basemap_selection(BasemapSelection::CustomXyz);
-        let staged_apply = harness.click_text("Apply & Save", |ui| {
+        let staged_apply = harness.click_text("Save & Close", |ui| {
             show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
                 .into_iter()
                 .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
@@ -447,13 +505,14 @@ mod tests {
                 Some(SettingsAction::ApplyDraft {
                     draft,
                     apply_basemap_selection: true,
+                    close_after_save: true,
                 }) if draft.active_basemap == BasemapSelection::CustomXyz
             ),
-            "staged Apply & Save must emit apply_basemap_selection=true"
+            "staged Save & Close must emit apply_basemap_selection=true"
         );
 
         state.set_draft_active_basemap(BasemapSelection::CustomXyz);
-        let mirrored_apply = harness.click_text("Apply & Save", |ui| {
+        let mirrored_apply = harness.click_text("Save & Close", |ui| {
             show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
                 .into_iter()
                 .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
@@ -468,5 +527,141 @@ mod tests {
             ),
             "set_draft_active_basemap must clear basemap_selected"
         );
+    }
+
+    #[test]
+    fn settings_four_tabs_keep_fixed_height_browse_font_and_confirm_clear_cache() {
+        let settings = AppSettings::default();
+        let disk_status = DiskCacheStatus {
+            available: true,
+            ..DiskCacheStatus::default()
+        };
+        let mut state = SettingsWindowState::new(&settings);
+        state.open_tab(&settings, SettingsTab::GeneralNetwork);
+        let mut harness = HeadlessUiHarness::desktop();
+
+        // Browse… in General & Network emits SettingsAction::BrowseFallbackFont.
+        let browse = harness.click_text("Browse…", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::BrowseFallbackFont))
+        });
+        assert!(matches!(browse, Some(SettingsAction::BrowseFallbackFont)));
+
+        // Switching to Performance & Cache requires confirmation before ClearDiskCache.
+        state.open_tab(&settings, SettingsTab::PerformanceCache);
+        let first_click = harness.click_text("Clear Disk Cache…", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::ClearDiskCache))
+        });
+        assert!(
+            first_click.is_none(),
+            "first Clear Disk Cache click must ask for confirmation"
+        );
+        let confirm_frame = harness.run_two_frames(|ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+        });
+        assert!(output_contains_text(
+            &confirm_frame.output.shapes,
+            "Confirm Clear"
+        ));
+        let confirmed = harness.click_text("Confirm Clear", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::ClearDiskCache))
+        });
+        assert!(matches!(confirmed, Some(SettingsAction::ClearDiskCache)));
+
+        // Cancel discards unsaved edits and closes modal.
+        state.draft.offline_mode = true;
+        let _ = harness.click_text("Cancel", |ui| {
+            let _ = show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state);
+            Option::<()>::None
+        });
+        assert!(!state.is_open());
+        assert!(!state.draft_offline_mode());
+    }
+
+    #[test]
+    fn settings_header_close_aligns_flush_right_with_footer_across_all_tabs() {
+        let settings = AppSettings::default();
+        let disk_status = DiskCacheStatus::default();
+        let mut state = SettingsWindowState::new(&settings);
+        let mut harness = HeadlessUiHarness::desktop();
+
+        for tab in [
+            SettingsTab::GeneralNetwork,
+            SettingsTab::BasemapsTiles,
+            SettingsTab::StacCatalogs,
+            SettingsTab::PerformanceCache,
+        ] {
+            state.open_tab(&settings, tab);
+            let settled = harness.run_two_frames(|ui| {
+                show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+            });
+
+            let title_rect =
+                crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Settings")
+                    .expect("Settings title must render");
+            let save_rect =
+                crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Save & Close")
+                    .expect("Save & Close button must render");
+            let last_tab_rect = crate::ui::test_harness::find_text_rect(
+                &settled.output.shapes,
+                "Performance & Cache",
+            )
+            .expect("4th tab must render");
+
+            // The 4-tab row must fit comfortably within the modal width without
+            // pushing the footer wider than the header.
+            assert!(
+                last_tab_rect.right() <= save_rect.right() + 12.0,
+                "tab {tab:?}: 4-tab bar right ({:.1}) exceeded footer right ({:.1})",
+                last_tab_rect.right(),
+                save_rect.right()
+            );
+
+            // Locate the rightmost painted stroke/rect in the header band (the `x` close button).
+            let mut close_max_x = f32::NEG_INFINITY;
+            fn visit_header_bounds(shape: &egui::Shape, y_min: f32, y_max: f32, out: &mut f32) {
+                match shape {
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            visit_header_bounds(child, y_min, y_max, out);
+                        }
+                    }
+                    egui::Shape::LineSegment { points, .. } => {
+                        for p in points {
+                            if p.y >= y_min && p.y <= y_max {
+                                *out = out.max(p.x);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &settled.output.shapes {
+                visit_header_bounds(
+                    &clipped.shape,
+                    title_rect.top() - 8.0,
+                    title_rect.bottom() + 8.0,
+                    &mut close_max_x,
+                );
+            }
+            assert!(
+                close_max_x.is_finite(),
+                "tab {tab:?}: close icon strokes must render in header row"
+            );
+            // `Save & Close` text sits ~8 pt inside the button's right border, and
+            // the `x` glyph sits ~6 pt inside its 22 pt button; their right edges
+            // should align within a few points (not ~55 pt inset).
+            let delta = (save_rect.right() - close_max_x).abs();
+            assert!(
+                delta <= 16.0,
+                "tab {tab:?}: header close icon ({close_max_x:.1}) misaligned from footer Save & Close ({:.1}), delta={delta:.1}",
+                save_rect.right()
+            );
+        }
     }
 }

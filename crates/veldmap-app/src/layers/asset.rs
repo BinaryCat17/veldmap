@@ -496,6 +496,18 @@ impl RasterAsset {
             .map_or((1.0, 0.0), |b| (b.scale, b.offset))
     }
 
+    /// Return whether this asset's active band is an unscaled 8-bit integer
+    /// display band (`SampleType::U8` with identity scale/offset), indicating
+    /// display-encoded sRGB input rather than physical linear reflectance.
+    pub(super) fn is_unscaled_u8_srgb_band(&self) -> bool {
+        self.source
+            .description()
+            .band_info(self.meta().spec.band)
+            .is_some_and(|info| {
+                !has_affine_scaling(info) && info.sample_type == veldmap_raster::SampleType::U8
+            })
+    }
+
     pub(super) fn band_units(&self) -> Option<String> {
         self.source
             .description()

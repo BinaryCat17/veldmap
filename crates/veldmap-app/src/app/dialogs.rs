@@ -79,6 +79,7 @@ pub(super) enum FileDialogEvent {
         result: Result<(), String>,
     },
     VectorLayerSaveCancelled,
+    FallbackFontPicked(PathBuf),
 }
 
 /// Normalize a user-picked save path to end with `.veldmap.json` without
@@ -314,6 +315,25 @@ impl DialogHost {
                 let handles = fut.await?;
                 let paths: Vec<PathBuf> = handles.into_iter().map(PathBuf::from).collect();
                 (!paths.is_empty()).then_some(FileDialogEvent::OpenFiles(paths))
+            }
+        })
+    }
+
+    /// Spawn a non-blocking native file picker for an optional local fallback
+    /// font (`.ttf`, `.otf`, `.ttc`), parented to `frame`.
+    pub(super) fn spawn_pick_fallback_font(
+        &self,
+        frame: &eframe::Frame,
+    ) -> Result<(), DialogSpawnError> {
+        self.run_exclusive_dialog("veldmap-font-dialog", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Choose Fallback Font")
+                .add_filter("Font Files (.ttf, .otf, .ttc)", &["ttf", "otf", "ttc"])
+                .pick_file();
+            async move {
+                let handle = fut.await?;
+                Some(FileDialogEvent::FallbackFontPicked(PathBuf::from(handle)))
             }
         })
     }

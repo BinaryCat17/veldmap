@@ -19,6 +19,8 @@ use veldmap_storage::{LocalFingerprintCache, TileDiskCache};
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadSender};
 use crate::tile_writer::TileWriteHandle;
 
+use super::catalog_registry::CatalogProviderRegistry;
+
 /// Backoff window applied when a decode lane queue is saturated (`SubmitError::Full`)
 /// so the UI retries cleanly without spinning at 100% CPU.
 const SUBMIT_BACKOFF_DELAY: Duration = Duration::from_millis(50);
@@ -79,7 +81,7 @@ pub(super) struct OverlayRuntime {
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
     net: Option<Arc<NetContext>>,
-    catalog_provider: Mutex<Option<Arc<dyn CatalogProvider>>>,
+    catalog_providers: Mutex<CatalogProviderRegistry>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
     pub(super) remote_pool: DecodePoolHandle,
@@ -123,7 +125,7 @@ impl OverlayRuntime {
             disk_cache,
             tile_writer,
             net,
-            catalog_provider: Mutex::new(None),
+            catalog_providers: Mutex::new(CatalogProviderRegistry::new()),
             fast_pool,
             bulk_pool,
             remote_pool,
@@ -171,16 +173,23 @@ impl OverlayRuntime {
         self.net.clone()
     }
 
-    /// Clone the currently attached [`CatalogProvider`], if configured.
-    pub(super) fn catalog_provider(&self) -> Option<Arc<dyn CatalogProvider>> {
-        lock_unpoisoned(&self.catalog_provider).clone()
+    /// Resolve the [`CatalogProvider`] registered for `sensor_profile_id`
+    /// (falling back to the default provider when `None`).
+    pub(super) fn resolve_catalog_provider(
+        &self,
+        sensor_profile_id: Option<&str>,
+    ) -> Option<Arc<dyn CatalogProvider>> {
+        lock_unpoisoned(&self.catalog_providers).resolve(sensor_profile_id)
     }
 
-    /// Attach or replace the active [`CatalogProvider`] (used at startup and
-    /// when transitioning from Offline Mode to Online Mode) and trigger a
-    /// reschedule.
-    pub(super) fn attach_catalog_provider(&self, provider: Arc<dyn CatalogProvider>) {
-        *lock_unpoisoned(&self.catalog_provider) = Some(provider);
+    /// Register (or replace) a [`CatalogProvider`] under explicit sensor profile
+    /// identifier `id` and trigger a reschedule.
+    pub(super) fn register_catalog_provider(
+        &self,
+        id: impl Into<String>,
+        provider: Arc<dyn CatalogProvider>,
+    ) {
+        lock_unpoisoned(&self.catalog_providers).register(id, provider);
         self.request_reschedule();
     }
 

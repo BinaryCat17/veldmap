@@ -18,6 +18,7 @@ impl TimelineLayerData {
         opacity: f32,
     ) -> SavedLayerEntry {
         SavedLayerEntry::Timeline(Box::new(SavedTimelineEntry {
+            id: None,
             title,
             visible,
             opacity,

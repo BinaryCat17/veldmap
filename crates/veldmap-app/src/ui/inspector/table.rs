@@ -11,7 +11,6 @@ use veldmap_core::geo::PlanarAreaWarning;
 
 use crate::format;
 use crate::ui::layers::LayerUiAction;
-use crate::ui::layers::vector_style::show_style_and_label_controls;
 use crate::ui::theme;
 use crate::ui::widgets::{
     WEB_MERCATOR_AREA_WARNING, elevated_card_frame, show_web_mercator_area_warning,
@@ -22,19 +21,91 @@ use crate::vectors::FeatureRef;
 use super::{InspectorAction, InspectorInputs, InspectorState};
 
 pub(super) const TABLE_COL_GAP_PT: f32 = 6.0;
+pub(super) const TABLE_ZOOM_COL_W_PT: f32 = 24.0;
 pub(super) const TABLE_SCROLLBAR_RESERVE_PT: f32 = 12.0;
+const PLANAR_CRS_TOOLTIP: &str = "Planar area requires a projected CRS (e.g., UTM)";
 
-/// Compute deterministic `(feature, geodesic, planar, attributes)` column
-/// widths so even at the `300 pt` minimum Inspector width (`inner_w = 280 pt`),
-/// all four columns + inter-column gaps + scrollbar fit strictly `<= 280 pt`.
-pub(super) fn compute_table_column_widths(available_width: f32) -> [f32; 4] {
+/// Deterministic column widths shared identically between the sticky header
+/// row and every virtualized table row (`planar` is `None` for geographic CRS
+/// layers so `Feature` and `Attributes` receive the freed horizontal budget).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TableColumnWidths {
+    pub(super) feature: f32,
+    pub(super) zoom: f32,
+    pub(super) geodesic: f32,
+    pub(super) planar: Option<f32>,
+    pub(super) attributes: f32,
+}
+
+impl TableColumnWidths {
+    #[cfg(test)]
+    pub(super) fn total_with_gaps_and_scrollbar(self) -> f32 {
+        let gap_count = if self.planar.is_some() { 4.0 } else { 3.0 };
+        self.feature
+            + self.zoom
+            + self.geodesic
+            + self.planar.unwrap_or(0.0)
+            + self.attributes
+            + TABLE_COL_GAP_PT * gap_count
+            + TABLE_SCROLLBAR_RESERVE_PT
+    }
+}
+
+/// Compute deterministic column widths tailored to whether the active table
+/// has a projected planar CRS (`has_projected_crs`): when geographic
+/// (`EPSG:4326`), hide the `Planar` column completely so `Feature` (e.g.
+/// `Boundary #1`) and `Attributes` display cleanly without needless truncation.
+pub(super) fn compute_table_column_widths_for_crs(
+    available_width: f32,
+    has_projected_crs: bool,
+) -> TableColumnWidths {
     let avail_w = (available_width - TABLE_SCROLLBAR_RESERVE_PT).max(240.0);
-    let col_feature_w = (avail_w * 0.28).clamp(72.0, 140.0);
-    let col_geo_w = (avail_w * 0.22).clamp(56.0, 96.0);
-    let col_planar_w = (avail_w * 0.22).clamp(56.0, 104.0);
-    let col_attr_w =
-        (avail_w - col_feature_w - col_geo_w - col_planar_w - TABLE_COL_GAP_PT * 3.0).max(44.0);
-    [col_feature_w, col_geo_w, col_planar_w, col_attr_w]
+    let zoom = TABLE_ZOOM_COL_W_PT;
+    if has_projected_crs {
+        let geodesic = (avail_w * 0.20).clamp(56.0, 76.0);
+        let planar = (avail_w * 0.20).clamp(52.0, 76.0);
+        let remaining = (avail_w - zoom - geodesic - planar - TABLE_COL_GAP_PT * 4.0).max(96.0);
+        let feature = (remaining * 0.54).clamp(64.0, 160.0);
+        let attributes = (remaining - feature).max(36.0);
+        TableColumnWidths {
+            feature,
+            zoom,
+            geodesic,
+            planar: Some(planar),
+            attributes,
+        }
+    } else {
+        let geodesic = (avail_w * 0.23).clamp(64.0, 84.0);
+        let remaining = (avail_w - zoom - geodesic - TABLE_COL_GAP_PT * 3.0).max(120.0);
+        let feature = (remaining * 0.52).clamp(96.0, 176.0);
+        let attributes = (remaining - feature).max(52.0);
+        TableColumnWidths {
+            feature,
+            zoom,
+            geodesic,
+            planar: None,
+            attributes,
+        }
+    }
+}
+
+/// Fixed-width table cell forcing parent horizontal layout to advance by the
+/// exact column width `width` regardless of shorter inner label text.
+fn table_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(width, height));
+            ui.set_max_size(egui::vec2(width, height));
+            add_contents(ui);
+        },
+    );
 }
 
 pub(super) fn show_table_tab(
@@ -134,32 +205,6 @@ pub(super) fn show_table_tab(
         show_web_mercator_area_warning(ui);
     }
 
-    // Collapsible `▸ Style & Labels` sharing `ui/layers/vector_style.rs`.
-    let style_chevron = if state.table_style_open {
-        "▾ Style & Labels"
-    } else {
-        "▸ Style & Labels"
-    };
-    if ui
-        .selectable_label(
-            state.table_style_open,
-            egui::RichText::new(style_chevron).small().strong(),
-        )
-        .clicked()
-    {
-        state.table_style_open = !state.table_style_open;
-    }
-    if state.table_style_open {
-        let mut layer_actions: Vec<LayerUiAction> = Vec::new();
-        elevated_card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            show_style_and_label_controls(ui, summary, &mut layer_actions);
-        });
-        for act in layer_actions {
-            actions.push(InspectorAction::Layer(Box::new(act)));
-        }
-    }
-
     ui.separator();
 
     let Some(table) = inputs.parcel_table.filter(|t| t.layer_id == summary.id) else {
@@ -221,48 +266,70 @@ pub(super) fn show_table_tab(
         .as_ref()
         .map_or(table.total_feature_count, Vec::len);
 
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "Showing {visible_count} of {} features",
-                table.total_feature_count
-            ))
-            .small()
-            .color(theme::TEXT_MUTED),
-        );
-    });
+    let sample_limit = table.total_feature_count.min(64);
+    let any_geo_area =
+        (0..sample_limit).any(|i| table.row(i).is_some_and(|r| r.geodesic_area_m2.is_some()));
+    let any_planar_area =
+        (0..sample_limit).any(|i| table.row(i).is_some_and(|r| r.planar_area_m2.is_some()));
+    let has_projected_crs = table.source_crs_label.is_some() && (!any_geo_area || any_planar_area);
+
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Showing {visible_count} of {} features",
+                    table.total_feature_count
+                ))
+                .small()
+                .color(theme::TEXT_MUTED),
+            );
+        },
+        |ui| {
+            if !has_projected_crs {
+                ui.label(
+                    egui::RichText::new("Geographic CRS (geodesic area)")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                )
+                .on_hover_text(PLANAR_CRS_TOOLTIP);
+            }
+        },
+    );
 
     let planar_header = match table.source_crs_label.as_deref() {
         Some(crs) => format!("Planar ({crs})"),
         None => "Planar".to_owned(),
     };
 
-    // Deterministic column widths shared between the sticky header row and each
-    // virtualized row so columns stay aligned while scrolling 100k+ rows.
+    // Deterministic column widths shared identically between the sticky header
+    // row and each virtualized row so columns stay pixel-aligned while scrolling.
     const ROW_HEIGHT: f32 = 22.0;
+    const HEADER_HEIGHT: f32 = 16.0;
     const COL_GAP: f32 = TABLE_COL_GAP_PT;
-    let [col_feature_w, col_geo_w, col_planar_w, col_attr_w] =
-        compute_table_column_widths(ui.available_width());
+    let cols = compute_table_column_widths_for_crs(ui.available_width(), has_projected_crs);
 
     // Sticky column header outside the virtualized ScrollArea.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = COL_GAP;
-        for (width, label) in [
-            (col_feature_w, "Feature"),
-            (col_geo_w, "Geodesic"),
-            (col_planar_w, planar_header.as_str()),
-            (col_attr_w, "Attributes"),
-        ] {
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(label).small().strong()).truncate(),
-                    );
-                },
-            );
+        table_cell(ui, cols.feature, HEADER_HEIGHT, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new("Feature").small().strong()).truncate());
+        });
+        table_cell(ui, cols.zoom, HEADER_HEIGHT, |_ui| {});
+        table_cell(ui, cols.geodesic, HEADER_HEIGHT, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new("Geodesic").small().strong()).truncate());
+        });
+        if let Some(col_planar_w) = cols.planar {
+            table_cell(ui, col_planar_w, HEADER_HEIGHT, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(planar_header.as_str()).small().strong())
+                        .truncate(),
+                );
+            });
         }
+        table_cell(ui, cols.attributes, HEADER_HEIGHT, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new("Attributes").small().strong()).truncate());
+        });
     });
     ui.separator();
 
@@ -302,65 +369,56 @@ pub(super) fn show_table_tab(
                         }
                         ui.spacing_mut().item_spacing.x = COL_GAP;
 
-                        // 1. Feature title + ◎ Zoom button.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col_feature_w, ROW_HEIGHT),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let title_w = if row.bounds.is_some() {
-                                    (col_feature_w - 22.0).max(36.0)
-                                } else {
-                                    col_feature_w
-                                };
-                                let resp = ui.add_sized(
-                                    [title_w, ROW_HEIGHT - 2.0],
-                                    egui::Button::selectable(
-                                        is_sel,
-                                        egui::RichText::new(row.display_title()).small(),
+                        // 1. Feature title.
+                        table_cell(ui, cols.feature, ROW_HEIGHT, |ui| {
+                            let resp = ui.add_sized(
+                                [cols.feature, ROW_HEIGHT - 2.0],
+                                egui::Button::selectable(
+                                    is_sel,
+                                    egui::RichText::new(row.display_title()).small(),
+                                )
+                                .truncate(),
+                            );
+                            if resp.clicked() {
+                                let next = if is_sel { None } else { Some(fref) };
+                                actions.push(InspectorAction::SelectFeature(next));
+                            }
+                        });
+
+                        // 2. Dedicated 24 pt Zoom button column.
+                        table_cell(ui, cols.zoom, ROW_HEIGHT, |ui| {
+                            if row.bounds.is_some()
+                                && ui
+                                    .add_sized(
+                                        [cols.zoom - 2.0, ROW_HEIGHT - 2.0],
+                                        egui::Button::new(egui::RichText::new("◎").small()).small(),
+                                    )
+                                    .on_hover_text("Select and zoom to feature")
+                                    .clicked()
+                            {
+                                actions.push(InspectorAction::ZoomToFeature(fref));
+                            }
+                        });
+
+                        // 3. Geodesic Area.
+                        table_cell(ui, cols.geodesic, ROW_HEIGHT, |ui| {
+                            if let Some(geo_m2) = row.geodesic_area_m2 {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format::format_area_m2(geo_m2))
+                                            .monospace()
+                                            .small(),
                                     )
                                     .truncate(),
                                 );
-                                if resp.clicked() {
-                                    let next = if is_sel { None } else { Some(fref) };
-                                    actions.push(InspectorAction::SelectFeature(next));
-                                }
-                                if row.bounds.is_some()
-                                    && ui
-                                        .small_button("◎")
-                                        .on_hover_text("Select and zoom to feature")
-                                        .clicked()
-                                {
-                                    actions.push(InspectorAction::ZoomToFeature(fref));
-                                }
-                            },
-                        );
+                            } else {
+                                ui.weak(egui::RichText::new("—").small());
+                            }
+                        });
 
-                        // 2. Geodesic Area.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col_geo_w, ROW_HEIGHT),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if let Some(geo_m2) = row.geodesic_area_m2 {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format::format_area_m2(geo_m2))
-                                                .monospace()
-                                                .small(),
-                                        )
-                                        .truncate(),
-                                    );
-                                } else {
-                                    ui.weak(egui::RichText::new("—").small());
-                                }
-                            },
-                        );
-
-                        // 3. Planar CRS Area.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col_planar_w, ROW_HEIGHT),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
+                        // 4. Optional Planar CRS Area (only shown for projected CRS layers).
+                        if let Some(col_planar_w) = cols.planar {
+                            table_cell(ui, col_planar_w, ROW_HEIGHT, |ui| {
                                 if let Some(planar_m2) = row.planar_area_m2 {
                                     let txt = format::format_area_m2(planar_m2);
                                     if row.planar_warning
@@ -385,42 +443,37 @@ pub(super) fn show_table_tab(
                                         );
                                     }
                                 } else {
-                                    ui.weak(egui::RichText::new("—").small());
+                                    ui.weak(egui::RichText::new("—").small())
+                                        .on_hover_text(PLANAR_CRS_TOOLTIP);
                                 }
-                            },
-                        );
+                            });
+                        }
 
-                        // 4. Attributes summary with full hover tooltip.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(col_attr_w, ROW_HEIGHT),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let attr_summary = row
-                                    .attributes
-                                    .iter()
-                                    .take(3)
-                                    .map(|(k, v)| format!("{k}={v}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" · ");
-                                if attr_summary.is_empty() {
-                                    ui.weak(egui::RichText::new(row.geometry_kind).small());
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&attr_summary).small(),
-                                        )
+                        // 5. Attributes summary with full hover tooltip.
+                        table_cell(ui, cols.attributes, ROW_HEIGHT, |ui| {
+                            let attr_summary = row
+                                .attributes
+                                .iter()
+                                .take(3)
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            if attr_summary.is_empty() {
+                                ui.weak(egui::RichText::new(row.geometry_kind).small());
+                            } else {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&attr_summary).small())
                                         .truncate(),
-                                    )
-                                    .on_hover_text(
-                                        row.attributes
-                                            .iter()
-                                            .map(|(k, v)| format!("{k}: {v}"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    );
-                                }
-                            },
-                        );
+                                )
+                                .on_hover_text(
+                                    row.attributes
+                                        .iter()
+                                        .map(|(k, v)| format!("{k}: {v}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                );
+                            }
+                        });
                     },
                 );
                 let _ = row_resp;

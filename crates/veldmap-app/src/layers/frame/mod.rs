@@ -392,6 +392,12 @@ pub(super) fn finish_band_epoch<'layers>(
     } else {
         None
     };
+    // QA mask readiness gate: never render an unmasked cloudy scene over a
+    // clean fallback scene while its attached QA mask (`SCL.tif` / `QA_PIXEL`)
+    // has not yet uploaded at least one coarse carrier tile.
+    if qa.is_some() && style.qa_mask_enabled() && draw_qa.is_none() {
+        all_have_patches = false;
+    }
     (
         DrawBandEpoch {
             bands: draw_bands,
@@ -399,6 +405,27 @@ pub(super) fn finish_band_epoch<'layers>(
         },
         all_have_patches,
     )
+}
+
+pub(super) fn band_source_is_srgb_u8(source: BandEpochSource<'_>, style: &BandMathStyle) -> bool {
+    if style.is_scalar() {
+        return false;
+    }
+    match source {
+        BandEpochSource::Assets(assets) => {
+            assets.len() >= 3
+                && assets[..3]
+                    .iter()
+                    .all(RasterAsset::is_unscaled_u8_srgb_band)
+        }
+        BandEpochSource::Operands(operands) => {
+            operands.len() >= 3
+                && operands[..3].iter().all(|b| {
+                    b.as_asset()
+                        .is_some_and(RasterAsset::is_unscaled_u8_srgb_band)
+                })
+        }
+    }
 }
 
 pub(super) fn build_direct_draw_layer(
@@ -424,7 +451,11 @@ pub(super) fn build_direct_draw_layer(
     })
 }
 
-fn build_band_math_layer(style: &BandMathStyle, epochs: Vec<DrawBandEpoch>) -> DrawBandMathLayer {
+fn build_band_math_layer(
+    style: &BandMathStyle,
+    rgb_input_is_srgb: bool,
+    epochs: Vec<DrawBandEpoch>,
+) -> DrawBandMathLayer {
     DrawBandMathLayer {
         mode: style.draw_mode(),
         colormap: style.colormap(),
@@ -434,6 +465,7 @@ fn build_band_math_layer(style: &BandMathStyle, epochs: Vec<DrawBandEpoch>) -> D
         rgb_min: style.rgb_min().map(|v| v as f32),
         rgb_max: style.rgb_max().map(|v| v as f32),
         rgb_gamma: style.rgb_gamma(),
+        rgb_input_is_srgb,
         qa_mask: style.draw_qa_mask(),
         epochs,
     }
@@ -441,22 +473,33 @@ fn build_band_math_layer(style: &BandMathStyle, epochs: Vec<DrawBandEpoch>) -> D
 
 pub(super) fn build_band_math_content(
     style: &BandMathStyle,
+    rgb_input_is_srgb: bool,
     epochs: Vec<DrawBandEpoch>,
 ) -> Option<DrawOverlayContent> {
-    (!epochs.is_empty())
-        .then(|| DrawOverlayContent::BandMath(Box::new(build_band_math_layer(style, epochs))))
+    (!epochs.is_empty()).then(|| {
+        DrawOverlayContent::BandMath(Box::new(build_band_math_layer(
+            style,
+            rgb_input_is_srgb,
+            epochs,
+        )))
+    })
 }
 
 pub(super) fn build_band_math_draw_layer(
     layer_id: u64,
     opacity: f32,
     style: &BandMathStyle,
+    rgb_input_is_srgb: bool,
     epoch: DrawBandEpoch,
 ) -> DrawOverlayLayer {
     DrawOverlayLayer {
         layer_id,
         opacity,
-        content: DrawOverlayContent::BandMath(Box::new(build_band_math_layer(style, vec![epoch]))),
+        content: DrawOverlayContent::BandMath(Box::new(build_band_math_layer(
+            style,
+            rgb_input_is_srgb,
+            vec![epoch],
+        ))),
     }
 }
 
@@ -561,32 +604,33 @@ pub(super) fn finish_scheduled_layer<'layers>(
             },
             PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, qa }),
         ) => {
-            let (epoch, all_ready) = finish_band_epoch(
-                BandEpochSource::Assets(lens.band_assets()),
-                None,
-                lens.style(),
-                bands,
-                qa,
-                ctx,
-            );
-            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, lens.style(), epoch))
+            let source = BandEpochSource::Assets(lens.band_assets());
+            let rgb_input_is_srgb = band_source_is_srgb_u8(source, lens.style());
+            let (epoch, all_ready) = finish_band_epoch(source, None, lens.style(), bands, qa, ctx);
+            all_ready.then(|| {
+                build_band_math_draw_layer(
+                    layer_id,
+                    opacity,
+                    lens.style(),
+                    rgb_input_is_srgb,
+                    epoch,
+                )
+            })
         }
         (
             LayerKind::BandMath(bm),
             PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, qa }),
         ) => {
-            let (epoch, all_ready) = finish_band_epoch(
-                BandEpochSource::Operands(&bm.bands),
-                bm.qa.as_ref(),
-                &bm.style,
-                bands,
-                qa,
-                ctx,
-            );
+            let source = BandEpochSource::Operands(&bm.bands);
+            let rgb_input_is_srgb = band_source_is_srgb_u8(source, &bm.style);
+            let (epoch, all_ready) =
+                finish_band_epoch(source, bm.qa.as_ref(), &bm.style, bands, qa, ctx);
             // Only emit a BandMath draw once every required input band has at
             // least one cached carrier tile so we avoid allocating scratch
             // targets for all-NaN frames while bands are still opening/streaming.
-            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, &bm.style, epoch))
+            all_ready.then(|| {
+                build_band_math_draw_layer(layer_id, opacity, &bm.style, rgb_input_is_srgb, epoch)
+            })
         }
         (
             LayerKind::Timeline(tl),

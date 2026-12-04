@@ -7,7 +7,8 @@ use eframe::egui;
 use veldmap_core::geo::{Camera, GeoPoint, ZOOM_PER_CLICK};
 
 use crate::vectors::{
-    EDIT_HANDLE_HIT_RADIUS_PT, EditHandleKind, ProjectedEditHandle, VectorEditSession,
+    EDIT_HANDLE_HIT_RADIUS_PT, EDIT_SNAP_CLOSE_RADIUS_PT, EditHandleKind, ProjectedEditHandle,
+    VectorEditSession,
 };
 
 use super::viewport_geo::{aoi_drag_bbox, compute_viewport_bbox};
@@ -64,7 +65,9 @@ pub(crate) enum ViewportEvent {
         point: GeoPoint,
         screen_pos: egui::Pos2,
     },
-    EditVectorFinishDraft,
+    EditVectorFinishDraft {
+        final_point: Option<GeoPoint>,
+    },
     EditVertexDrag {
         vertex_index: usize,
         point: GeoPoint,
@@ -100,6 +103,21 @@ pub(crate) struct ViewportInputCtx<'a> {
 /// hover highlighting, resize cursor, and drag capture.
 const SWIPE_HIT_HALF_PT: f32 = 14.0;
 
+/// Primary-pointer drag deadzone (logical points) in `EditVector` mode before
+/// camera orbit engages, so hand micro-jitter during a double-click never
+/// orbits the globe or cancels `double_clicked_by(Primary)`.
+const EDIT_ORBIT_DRAG_DEADZONE_PT: f32 = 5.0;
+
+/// Maximum screen distance (logical points) between Click 1 and Click 2 of a
+/// vector-drafting double-click (tolerates slight hand jitter without adding a
+/// duplicate micro-offset vertex).
+const EDIT_DOUBLE_CLICK_RADIUS_PT: f32 = 8.0;
+
+/// Maximum interval (seconds) between two clicks at the same screen position to
+/// treat Click 2 as a double-click finish even if a frame stall exceeds egui's
+/// shorter built-in 300 ms threshold.
+const EDIT_DOUBLE_CLICK_MAX_SECS: f64 = 0.55;
+
 /// Hit-test bounding rectangles for every floating dark-glass `Area` and
 /// painted HUD card overlaid on the full-bleed globe viewport so pointer
 /// clicks, drags, hovers, and scroll gestures never bleed through onto the globe.
@@ -133,6 +151,8 @@ pub(crate) struct ViewportInteraction {
     aoi_drag_start: Option<(f64, f64)>,
     swipe_dragging: bool,
     edit_handle_dragging: Option<usize>,
+    edit_orbit_dragging: bool,
+    last_edit_click: Option<(egui::Pos2, f64)>,
     last_viewport_rect: Option<egui::Rect>,
     last_safe_rect: Option<egui::Rect>,
     last_mode_pill_rect: Option<egui::Rect>,
@@ -151,6 +171,8 @@ impl Default for ViewportInteraction {
             aoi_drag_start: None,
             swipe_dragging: false,
             edit_handle_dragging: None,
+            edit_orbit_dragging: false,
+            last_edit_click: None,
             last_viewport_rect: None,
             last_safe_rect: None,
             last_mode_pill_rect: None,
@@ -225,6 +247,8 @@ impl ViewportInteraction {
         self.hud_bounds.clear();
         self.swipe_dragging = false;
         self.edit_handle_dragging = None;
+        self.edit_orbit_dragging = false;
+        self.last_edit_click = None;
     }
 
     pub(crate) fn clear_hud_rects(&mut self) {
@@ -245,6 +269,8 @@ impl ViewportInteraction {
 
     pub(super) fn cancel_edit_drag(&mut self) {
         self.edit_handle_dragging = None;
+        self.edit_orbit_dragging = false;
+        self.last_edit_click = None;
     }
 
     pub(super) fn is_over_hud(&self, pos: egui::Pos2) -> bool {
@@ -570,16 +596,18 @@ impl ViewportInteraction {
     }
 
     fn handle_camera_gestures(
-        &self,
+        &mut self,
         camera: &mut Camera,
         input: ViewportInputCtx<'_>,
         height_pt: f64,
         rotating: bool,
     ) {
-        let drag_origin = input
-            .ctx
-            .input(|i| i.pointer.press_origin())
-            .or_else(|| input.response.interact_pointer_pos());
+        let press_origin = input.ctx.input(|i| i.pointer.press_origin());
+        let primary_down = input.ctx.input(|i| i.pointer.primary_down());
+        if input.tool_mode != ViewportToolMode::EditVector || !primary_down {
+            self.edit_orbit_dragging = false;
+        }
+        let drag_origin = press_origin.or_else(|| input.response.interact_pointer_pos());
         let drag_origin_unobstructed =
             drag_origin.is_some_and(|pos| self.is_unobstructed_globe_pos(input.ctx, pos));
 
@@ -602,6 +630,19 @@ impl ViewportInteraction {
                 if !drag_origin_unobstructed {
                     return;
                 }
+                if input.tool_mode == ViewportToolMode::EditVector && !self.edit_orbit_dragging {
+                    let cur_pos = input
+                        .response
+                        .interact_pointer_pos()
+                        .or_else(|| input.ctx.input(|i| i.pointer.latest_pos()));
+                    let moved = press_origin
+                        .zip(cur_pos)
+                        .map_or(0.0, |(origin, cur)| origin.distance(cur));
+                    if moved < EDIT_ORBIT_DRAG_DEADZONE_PT {
+                        return;
+                    }
+                    self.edit_orbit_dragging = true;
+                }
                 input.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 let delta = input.response.drag_delta();
                 if delta != egui::Vec2::ZERO {
@@ -619,19 +660,22 @@ impl ViewportInteraction {
                         .swipe_divider_x
                         .is_some_and(|div_x| self.is_hovering_swipe_divider(input.response, div_x));
                 let over_edit_handle = input.tool_mode == ViewportToolMode::EditVector
-                    && VectorEditSession::hit_test_handle(
+                    && (VectorEditSession::hit_test_handle(
                         input.edit_handles,
                         [hover_pos.x, hover_pos.y],
                         EDIT_HANDLE_HIT_RADIUS_PT,
                     )
-                    .is_some();
+                    .is_some()
+                        || VectorEditSession::hit_test_snap_close(
+                            input.edit_handles,
+                            [hover_pos.x, hover_pos.y],
+                            EDIT_SNAP_CLOSE_RADIUS_PT,
+                        ));
                 input.ctx.set_cursor_icon(if over_swipe_handle {
                     egui::CursorIcon::ResizeHorizontal
                 } else if over_edit_handle {
                     egui::CursorIcon::PointingHand
-                } else if input.tool_mode == ViewportToolMode::Measure
-                    || (input.tool_mode == ViewportToolMode::EditVector
-                        && input.edit_draw_crosshair)
+                } else if input.tool_mode == ViewportToolMode::Measure || input.edit_draw_crosshair
                 {
                     egui::CursorIcon::Crosshair
                 } else {
@@ -700,21 +744,84 @@ impl ViewportInteraction {
         self.handle_camera_gestures(camera, input, height_pt, rotating);
         self.handle_scroll_zoom(camera, input, height_pt);
 
+        if input.tool_mode != ViewportToolMode::EditVector {
+            self.last_edit_click = None;
+        }
+
         if captured_event.is_some() {
             return captured_event;
         }
 
-        // Double-click finishes an in-progress polygon or line draft cleanly
-        // without duplicating the final vertex.
+        let now_s = input.ctx.input(|i| i.time);
+
+        // Double-click finishes an in-progress polygon or line draft cleanly.
+        // If Click 1 already added a vertex at this location (within 8 pt),
+        // finish without duplicating it; if the double-click arrived on a
+        // brand-new vertex not yet added by Click 1 (e.g., batched input),
+        // carry that final vertex so it is appended before committing.
         if input.tool_mode == ViewportToolMode::EditVector
             && !shift_held
-            && input
+            && let Some(pos) = input
                 .response
-                .double_clicked_by(egui::PointerButton::Primary)
-            && let Some(pos) = input.response.interact_pointer_pos()
+                .interact_pointer_pos()
+                .or_else(|| input.ctx.input(|i| i.pointer.latest_pos()))
+            && input.rect.contains(pos)
             && self.is_unobstructed_globe_pos(input.ctx, pos)
         {
-            return Some(ViewportEvent::EditVectorFinishDraft);
+            let same_frame_double_click = input.edit_draw_crosshair
+                && input.ctx.input(|i| {
+                    let mut first_release: Option<egui::Pos2> = None;
+                    for ev in &i.events {
+                        if let egui::Event::PointerButton {
+                            pos: ev_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        } = *ev
+                        {
+                            if let Some(prev) = first_release {
+                                if prev.distance(ev_pos) <= EDIT_DOUBLE_CLICK_RADIUS_PT {
+                                    return true;
+                                }
+                            } else {
+                                first_release = Some(ev_pos);
+                            }
+                        }
+                    }
+                    false
+                });
+            let is_egui_double = input
+                .response
+                .double_clicked_by(egui::PointerButton::Primary)
+                || (input.edit_draw_crosshair
+                    && input.ctx.input(|i| {
+                        i.pointer
+                            .button_double_clicked(egui::PointerButton::Primary)
+                    }))
+                || same_frame_double_click;
+            let is_rapid_repeat = input.edit_draw_crosshair
+                && input.response.clicked_by(egui::PointerButton::Primary)
+                && self.last_edit_click.is_some_and(|(prev_pos, prev_t)| {
+                    let dt = now_s - prev_t;
+                    dt > 0.0
+                        && dt <= EDIT_DOUBLE_CLICK_MAX_SECS
+                        && prev_pos.distance(pos) <= EDIT_DOUBLE_CLICK_RADIUS_PT
+                });
+            if is_egui_double || is_rapid_repeat {
+                let already_added_here = self.last_edit_click.is_some_and(|(prev_pos, prev_t)| {
+                    let dt = now_s - prev_t;
+                    (0.0..=EDIT_DOUBLE_CLICK_MAX_SECS + 0.05).contains(&dt)
+                        && prev_pos.distance(pos) <= EDIT_DOUBLE_CLICK_RADIUS_PT
+                });
+                self.last_edit_click = None;
+                let final_point = if already_added_here {
+                    None
+                } else {
+                    self.probe_screen_pos(camera, input.rect, pos)
+                        .map(|(lat, lon)| GeoPoint::new(lat, lon))
+                };
+                return Some(ViewportEvent::EditVectorFinishDraft { final_point });
+            }
         }
 
         if input.response.clicked_by(egui::PointerButton::Primary)
@@ -728,6 +835,15 @@ impl ViewportInteraction {
                     return Some(ViewportEvent::MeasurePoint(GeoPoint::new(lat, lon)));
                 }
                 ViewportToolMode::EditVector => {
+                    if VectorEditSession::hit_test_snap_close(
+                        input.edit_handles,
+                        [pos.x, pos.y],
+                        EDIT_SNAP_CLOSE_RADIUS_PT,
+                    ) {
+                        self.last_edit_click = None;
+                        return Some(ViewportEvent::EditVectorFinishDraft { final_point: None });
+                    }
+                    self.last_edit_click = Some((pos, now_s));
                     return Some(ViewportEvent::EditVectorClick {
                         point: GeoPoint::new(lat, lon),
                         screen_pos: pos,

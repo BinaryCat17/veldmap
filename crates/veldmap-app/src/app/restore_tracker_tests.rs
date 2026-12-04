@@ -35,6 +35,7 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         Some(&custom_style),
     );
     let saved_remote = SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+        id: None,
         remote: SavedRemoteAssetRef {
             url: "https://example.org/s2/B08.tif".to_owned(),
             auth_mode: Some(StacCogAuthMode::DirectCustom),
@@ -49,6 +50,7 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         local_lens: None,
     });
     let saved_bm = SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
+        id: None,
         title: "NDVI + SCL".to_owned(),
         visible: true,
         opacity: 0.85,
@@ -309,5 +311,132 @@ fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
     assert_eq!(
         live_remapped,
         Some(SavedSwipeState::intra_layer_epochs(0.7, 1, false))
+    );
+}
+
+#[test]
+fn restore_tracker_resolves_swipe_by_stable_id_and_preserves_ids() {
+    let mut tracker = SessionRestoreTracker::default();
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/data/left.tif"), true, 1.0, None);
+    e0.set_id(Some("layer-left".to_owned()));
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
+    e1.set_id(Some("layer-right".to_owned()));
+
+    // Deliberately provide stale positional indices alongside authoritative stable IDs.
+    tracker.begin_session_restore(
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.55,
+            Some(99),
+            Some(42),
+            Some("layer-left".to_owned()),
+            Some("layer-right".to_owned()),
+        )),
+        AuthTrust::LocalSession,
+    );
+    let r0 = tracker.alloc_restore_id();
+    let r1 = tracker.alloc_restore_id();
+    tracker.push_layer(r0, Some(0), e0.clone());
+    tracker.push_layer(r1, Some(1), e1.clone());
+
+    let lid_right = LayerId::from_raw_for_test(200);
+    let _ = tracker.on_opened(
+        Some(r1),
+        Some(lid_right),
+        RestoredEntryKind::LocalRaster,
+        None,
+    );
+    // Left is still pending -> swipe must wait.
+    assert!(tracker.try_resolve_pending_swipe().is_none());
+
+    // Live entry emitted without an ID must inherit its restored stable ID.
+    let live_right_without_id =
+        SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
+    let (assembled, pending_swipe) =
+        tracker.assemble_layers_and_swipe(vec![(lid_right, live_right_without_id)], None);
+    assert_eq!(assembled.len(), 2);
+    assert_eq!(assembled[0].id(), Some("layer-left"));
+    assert_eq!(assembled[1].id(), Some("layer-right"));
+    assert_eq!(
+        pending_swipe,
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.55,
+            Some(0),
+            Some(1),
+            Some("layer-left".to_owned()),
+            Some("layer-right".to_owned()),
+        ))
+    );
+
+    // Completing left resolves swipe via stable IDs (ignoring stale 99 / 42 indices).
+    let lid_left = LayerId::from_raw_for_test(100);
+    let _ = tracker.on_opened(
+        Some(r0),
+        Some(lid_left),
+        RestoredEntryKind::LocalRaster,
+        None,
+    );
+    assert_eq!(
+        tracker.try_resolve_pending_swipe(),
+        Some((
+            0.55,
+            AppSwipeTarget::BetweenLayers {
+                left_layer: Some(lid_left),
+                right_layer: Some(lid_right),
+            }
+        ))
+    );
+}
+
+#[test]
+fn restore_tracker_normalizes_whitespace_padded_stable_ids() {
+    let mut tracker = SessionRestoreTracker::default();
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/data/left.tif"), true, 1.0, None);
+    e0.set_id(Some("  layer-left  ".to_owned()));
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
+    e1.set_id(Some("  layer-right  ".to_owned()));
+
+    tracker.begin_session_restore(
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.5,
+            Some(0),
+            Some(1),
+            Some("layer-left".to_owned()),
+            Some(" layer-right ".to_owned()),
+        )),
+        AuthTrust::LocalSession,
+    );
+    let r0 = tracker.alloc_restore_id();
+    let r1 = tracker.alloc_restore_id();
+    tracker.push_layer(r0, Some(0), e0);
+    tracker.push_layer(r1, Some(1), e1);
+
+    // Pending lookup must match trimmed stable ID and keep swipe waiting.
+    let lid_right = LayerId::from_raw_for_test(201);
+    let _ = tracker.on_opened(
+        Some(r1),
+        Some(lid_right),
+        RestoredEntryKind::LocalRaster,
+        None,
+    );
+    assert!(tracker.try_resolve_pending_swipe().is_none());
+
+    // Failure into unavailable must also keep swipe waiting and remap by trimmed ID.
+    assert!(tracker.on_failed(Some(r0), "offline"));
+    assert!(tracker.try_resolve_pending_swipe().is_none());
+
+    let mut live_right = SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
+    live_right.set_id(Some("   ".to_owned()));
+    let (assembled, swipe) = tracker.assemble_layers_and_swipe(vec![(lid_right, live_right)], None);
+    assert_eq!(assembled.len(), 2);
+    assert_eq!(assembled[1].id(), Some("layer-right"));
+    assert_eq!(
+        swipe,
+        Some(SavedSwipeState::between_layers_with_ids(
+            0.5,
+            Some(0),
+            Some(1),
+            Some("layer-left".to_owned()),
+            Some("layer-right".to_owned()),
+        ))
     );
 }

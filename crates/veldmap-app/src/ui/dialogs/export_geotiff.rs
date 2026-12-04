@@ -6,10 +6,78 @@ use crate::export::{
     GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome, GeoTiffExportPreview,
     GeoTiffExportProgress,
 };
-use crate::layers::{LayerId, LayerListEntry};
+use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
 use crate::ui::widgets::primary_button;
 use crate::ui::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, theme};
 use crate::vectors::{PolygonAoiOption, VectorLayerId};
+
+/// Format the exact exported Float32 quantity label shown in the Export GeoTIFF
+/// preview (e.g., `NDVI (Float32)`, `Elevation (m, Float32)`, `Slope (°, Float32)`).
+pub(crate) fn format_exported_quantity(description: &str, units: Option<&str>) -> String {
+    let desc = description.trim();
+    match units.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => format!("{desc} ({u}, Float32)"),
+        None => format!("{desc} (Float32)"),
+    }
+}
+
+fn is_scalar_analytical_optical(summary: &LayerSummary, entry: &LayerListEntry) -> bool {
+    if entry.is_terrain_drape {
+        return false;
+    }
+    match &summary.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => cm.lens.is_analytical() && cm.band_math.is_scalar,
+        LayerSummaryKind::BandMath(bm) => bm.is_scalar,
+        LayerSummaryKind::Timeline(tl) => tl.band_math.as_ref().is_none_or(|bm| bm.is_scalar),
+        LayerSummaryKind::SingleRaster(sr) => {
+            sr.local_lens.active_recipe_id.is_some() || sr.scientific.is_some()
+        }
+        LayerSummaryKind::DemMosaic(_) => false,
+    }
+}
+
+fn is_dem_summary(summary: &LayerSummary, entry: &LayerListEntry) -> bool {
+    entry.is_terrain_drape || matches!(summary.kind, LayerSummaryKind::DemMosaic(_))
+}
+
+/// Select the smartest default raster layer for Float32 GeoTIFF export:
+/// 1. Topmost visible analytical optical/scalar non-DEM layer (e.g. NDVI/NBR/NDWI)
+/// 2. Topmost visible non-DEM raster layer
+/// 3. Topmost visible DEM/terrain layer
+/// 4. Any non-DEM raster layer, or fallback to topmost loaded layer.
+pub(crate) fn preferred_default_geotiff_layer(
+    layer_summaries: &[LayerSummary],
+    layers: &[LayerListEntry],
+) -> Option<LayerId> {
+    let find_summary = |id: LayerId| layer_summaries.iter().find(|s| s.id == id);
+
+    layers
+        .iter()
+        .rev()
+        .find(|entry| {
+            find_summary(entry.id)
+                .is_some_and(|s| s.visible && is_scalar_analytical_optical(s, entry))
+        })
+        .or_else(|| {
+            layers.iter().rev().find(|entry| {
+                find_summary(entry.id).is_some_and(|s| s.visible && !is_dem_summary(s, entry))
+            })
+        })
+        .or_else(|| {
+            layers
+                .iter()
+                .rev()
+                .find(|entry| find_summary(entry.id).is_some_and(|s| s.visible))
+        })
+        .or_else(|| {
+            layers
+                .iter()
+                .rev()
+                .find(|entry| find_summary(entry.id).is_some_and(|s| !is_dem_summary(s, entry)))
+        })
+        .or_else(|| layers.last())
+        .map(|l| l.id)
+}
 
 /// Bounds mode radio choice inside the Export GeoTIFF modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +140,12 @@ impl ExportGeoTiffModalState {
     /// return the active [`GeoTiffExportBounds`].
     pub(crate) fn sync_and_resolve_bounds(
         &mut self,
+        layer_summaries: &[LayerSummary],
         layers: &[LayerListEntry],
         aois: &[PolygonAoiOption],
     ) -> GeoTiffExportBounds {
         if !layers.iter().any(|l| Some(l.id) == self.selected_layer) {
-            self.selected_layer = layers.last().map(|l| l.id);
+            self.selected_layer = preferred_default_geotiff_layer(layer_summaries, layers);
         }
         if !aois.iter().any(|a| Some(a.id) == self.selected_aoi) {
             self.selected_aoi = aois.first().map(|a| a.id);
@@ -266,8 +335,11 @@ pub(crate) fn show_export_geotiff_modal(
                     .num_columns(2)
                     .spacing([10.0, 3.0])
                     .show(ui, |ui| {
-                        ui.weak("Product");
-                        ui.label(&preview.description);
+                        ui.weak("Quantity");
+                        ui.strong(format_exported_quantity(
+                            &preview.description,
+                            preview.units.as_deref(),
+                        ));
                         ui.end_row();
 
                         ui.weak("CRS");
@@ -379,4 +451,75 @@ pub(crate) fn show_export_geotiff_modal(
 
     state.open = is_open;
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
+
+    use super::*;
+    use crate::layers::TrackKind;
+    use crate::ui::test_harness::{
+        base_layer_summary, base_single_raster_summary, sample_cop_dem_layer,
+    };
+
+    #[test]
+    fn preferred_default_geotiff_layer_prefers_visible_optical_index_over_topmost_dem() {
+        let opt_id = LayerId::from_raw_for_test(1);
+        let dem_id = LayerId::from_raw_for_test(2);
+        let mut opt_single = base_single_raster_summary(
+            "sentinel2_ndvi.tif",
+            TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0),
+            TrackKind::Scientific,
+        );
+        opt_single.local_lens.active_recipe_id = Some("ndvi".to_owned());
+        let opt_sum = base_layer_summary(
+            opt_id,
+            "Sentinel-2 L2A",
+            LayerSummaryKind::SingleRaster(opt_single),
+        );
+        let opt_ent = LayerListEntry {
+            id: opt_id,
+            name: "Sentinel-2 L2A".to_owned(),
+            visible: true,
+            is_terrain_drape: false,
+            supports_slope_metric: false,
+        };
+        let dem_sum = sample_cop_dem_layer(dem_id);
+        let dem_ent = LayerListEntry {
+            id: dem_id,
+            name: "COP-DEM GLO-30".to_owned(),
+            visible: true,
+            is_terrain_drape: true,
+            supports_slope_metric: true,
+        };
+
+        // Even when COP-DEM sits above Sentinel-2 in layer order, Export GeoTIFF
+        // defaults to the visible analytical optical index (NDVI).
+        assert_eq!(
+            preferred_default_geotiff_layer(
+                &[opt_sum.clone(), dem_sum.clone()],
+                &[opt_ent.clone(), dem_ent.clone()],
+            ),
+            Some(opt_id)
+        );
+        // When COP-DEM is the only visible scalar layer, it is chosen cleanly.
+        assert_eq!(
+            preferred_default_geotiff_layer(&[dem_sum], &[dem_ent]),
+            Some(dem_id)
+        );
+    }
+
+    #[test]
+    fn format_exported_quantity_labels_units_and_float32() {
+        assert_eq!(format_exported_quantity("NDVI", None), "NDVI (Float32)");
+        assert_eq!(
+            format_exported_quantity("Elevation", Some("m")),
+            "Elevation (m, Float32)"
+        );
+        assert_eq!(
+            format_exported_quantity("Slope", Some("°")),
+            "Slope (°, Float32)"
+        );
+    }
 }

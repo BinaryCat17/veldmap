@@ -21,10 +21,22 @@ use super::super::stack::OverlayLayer;
 use super::{BandMathEdit, OverlayManager, OverlayMutation, alloc_seq};
 
 impl OverlayManager {
-    /// Attach or replace the active [`CatalogProvider`] consumed by
-    /// `CatalogTemporalMosaic` layers (zero `layers -> stac` coupling).
-    pub(crate) fn attach_catalog_provider(&mut self, provider: Arc<dyn CatalogProvider>) {
-        self.runtime.attach_catalog_provider(provider);
+    /// Register (or replace) the default [`CatalogProvider`] (`"sentinel-2-l2a"`)
+    /// consumed by `CatalogTemporalMosaic` layers (zero `layers -> stac`
+    /// coupling).
+    #[cfg(test)]
+    pub(crate) fn set_catalog_provider(&mut self, provider: Arc<dyn CatalogProvider>) {
+        self.register_catalog_provider(super::super::DEFAULT_CATALOG_PROVIDER_ID, provider);
+    }
+
+    /// Register (or replace) a [`CatalogProvider`] under explicit sensor profile
+    /// identifier `id` (e.g. `"sentinel-2-l2a"`, `"landsat-c2-l2"`).
+    pub(crate) fn register_catalog_provider(
+        &mut self,
+        id: impl Into<String>,
+        provider: Arc<dyn CatalogProvider>,
+    ) {
+        self.runtime.register_catalog_provider(id, provider);
     }
 
     /// Create and insert a live Sentinel-2 L2A `CatalogTemporalMosaic` layer
@@ -63,6 +75,31 @@ impl OverlayManager {
             self.runtime.request_reschedule();
         }
         changed
+    }
+
+    /// Update the active Timeline browse window on all live
+    /// `CatalogTemporalMosaic` layers for Priority-2 background tick
+    /// enrichment.
+    pub(crate) fn sync_mosaics_browse_window(
+        &mut self,
+        window: Option<(veldmap_core::clock::UtcDate, veldmap_core::clock::UtcDate)>,
+    ) -> bool {
+        let mut affected = Vec::new();
+        for layer in self.stack.layers_mut() {
+            if let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
+                && cm.set_browse_window(window)
+            {
+                affected.push(layer.id());
+            }
+        }
+        if affected.is_empty() {
+            return false;
+        }
+        for id in affected {
+            self.sync_catalog_mosaic(id, true);
+        }
+        self.runtime.request_reschedule();
+        true
     }
 
     /// Shortest remaining pan/zoom settle debounce delay across active

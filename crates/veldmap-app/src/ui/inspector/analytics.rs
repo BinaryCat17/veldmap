@@ -20,7 +20,11 @@ use crate::analytics::{
 };
 use crate::colormap::ColormapId;
 use crate::format;
-use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
+use crate::layers::{
+    CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerListEntry, LayerSummary, LayerSummaryKind,
+    LocalLensSpec, OverlayEdit,
+};
+use crate::ui::layers::LayerUiAction;
 use crate::ui::theme;
 use crate::ui::widgets::{
     elevated_card_frame, paint_color_swatch, primary_button, segmented_control,
@@ -41,6 +45,10 @@ pub(crate) struct AnalyticsPanelState {
     pub(crate) selected_vector_id: Option<VectorLayerId>,
     pub(crate) weighting: WeightMode,
     pub(crate) metric: AnalyticsMetric,
+    /// When `true` in `AnalyticsMode::PixelSeries`, the next globe click
+    /// directly plots a 1D pixel time-series for `selected_layer` without
+    /// detouring through the Point Readout popover.
+    pub(crate) picking_pixel_point: bool,
 }
 
 fn is_dem_layer(layer_summaries: &[LayerSummary], entry: &LayerListEntry) -> bool {
@@ -70,6 +78,9 @@ impl AnalyticsPanelState {
                 .find(|l| !is_dem_layer(layer_summaries, l))
                 .or_else(|| layers.last())
                 .map(|l| l.id);
+        }
+        if self.selected_layer.is_none() {
+            self.picking_pixel_point = false;
         }
         let supports_slope = self
             .selected_layer
@@ -112,6 +123,7 @@ pub(crate) enum AnalyticsUiAction {
         layer_id: LayerId,
         metric: AnalyticsMetric,
     },
+    SetPickPoint(bool),
     Cancel,
     Workspace(WorkspaceCommand),
     ExportCsv,
@@ -161,31 +173,49 @@ fn show_progress_and_error(
     last_error: Option<&str>,
 ) {
     if running {
-        if let Some(prog) = progress {
-            ui.add(
-                egui::ProgressBar::new(prog.fraction())
-                    .desired_width(ui.available_width().max(160.0))
-                    .show_percentage(),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "Epoch {}/{} · {} (chunks {}/{})",
-                    (prog.completed_epochs + 1).min(prog.total_epochs.max(1)),
-                    prog.total_epochs.max(1),
-                    prog.current_label,
-                    prog.completed_chunks,
-                    prog.total_chunks
-                ))
-                .small()
-                .color(theme::TEXT_MUTED),
-            );
-        } else {
-            ui.label(
-                egui::RichText::new("Running analysis…")
+        elevated_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(prog) = progress {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Epoch {}/{} · {}",
+                            (prog.completed_epochs + 1).min(prog.total_epochs.max(1)),
+                            prog.total_epochs.max(1),
+                            prog.current_label,
+                        ))
+                        .small()
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::ProgressBar::new(prog.fraction())
+                        .desired_width(ui.available_width().max(140.0))
+                        .show_percentage(),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Chunks {}/{}",
+                        prog.completed_chunks, prog.total_chunks
+                    ))
                     .small()
                     .color(theme::TEXT_MUTED),
-            );
-        }
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("Running analysis…")
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+            }
+        });
     }
     if let Some(err) = last_error {
         ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
@@ -196,6 +226,7 @@ fn show_empty_hint(
     ui: &mut egui::Ui,
     mode: AnalyticsMode,
     picked_point: Option<(f64, f64)>,
+    picking_pixel_point: bool,
     has_layers: bool,
     has_aois: bool,
 ) {
@@ -212,10 +243,18 @@ fn show_empty_hint(
     }
     match mode {
         AnalyticsMode::PixelSeries => {
-            if let Some((lat, lon)) = picked_point {
+            if picking_pixel_point {
+                ui.colored_label(
+                    BADGE_CLOUD_COLOR,
+                    egui::RichText::new(
+                        "Click anywhere on the globe to plot a 1D pixel time-series (Esc to cancel).",
+                    )
+                    .small(),
+                );
+            } else if let Some((lat, lon)) = picked_point {
                 ui.label(
                     egui::RichText::new(format!(
-                        "Picked {} — click Re-run Pixel, or click the globe and choose 'Plot 1D Time-Series →'.",
+                        "Picked {} — click Re-run Pixel, or click 'Pick Point on Map' to choose another location.",
                         format::format_lat_lon(lat, lon)
                     ))
                     .small()
@@ -224,7 +263,7 @@ fn show_empty_hint(
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "Click anywhere on the globe to open Point Readout, then click 'Plot 1D Time-Series →' on any scalar layer.",
+                        "Click 'Pick Point on Map' above and click the globe to plot a 1D seasonal time-series.",
                     )
                     .small()
                     .color(theme::TEXT_MUTED),
@@ -357,6 +396,7 @@ fn show_choropleth_controls(
                             && analytics_view.ref_epoch_pos != Some(pos)
                         {
                             analytics_view.ref_epoch_pos = Some(pos);
+                            analytics_view.ref_epoch_user_overridden = true;
                             actions.push(InspectorAction::ChoroplethChanged);
                         }
                     }
@@ -372,7 +412,7 @@ fn sort_header_button<C: Copy + PartialEq>(
     default_asc: bool,
     current_col: &mut C,
     sort_asc: &mut bool,
-) {
+) -> egui::Response {
     let active = *current_col == col;
     let text = if active {
         if *sort_asc {
@@ -383,13 +423,10 @@ fn sort_header_button<C: Copy + PartialEq>(
     } else {
         label.to_owned()
     };
-    if ui
-        .add(
-            egui::Button::selectable(active, egui::RichText::new(text).small().strong())
-                .frame(false),
-        )
-        .clicked()
-    {
+    let resp = ui.add(
+        egui::Button::selectable(active, egui::RichText::new(text).small().strong()).frame(false),
+    );
+    if resp.clicked() {
         if active {
             *sort_asc = !*sort_asc;
         } else {
@@ -397,6 +434,7 @@ fn sort_header_button<C: Copy + PartialEq>(
             *sort_asc = default_asc;
         }
     }
+    resp
 }
 
 fn show_zonal_results(
@@ -501,13 +539,16 @@ fn show_zonal_results(
     let show_severity = rows.iter().any(|r| r.severity.is_some());
 
     ui.add_space(6.0);
+    let table_max_w = ui.available_width().max(200.0);
     egui::ScrollArea::both()
         .id_salt("inspector_zonal_results_scroll")
+        .max_width(table_max_w)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("inspector_zonal_results_grid")
                 .striped(true)
-                .spacing([8.0, 3.0])
+                .min_col_width(0.0)
+                .spacing([6.0, 3.0])
                 .show(ui, |ui| {
                     let sort_col = &mut analytics_view.zonal_sort_col;
                     let sort_asc = &mut analytics_view.zonal_sort_asc;
@@ -550,12 +591,13 @@ fn show_zonal_results(
                     }
                     sort_header_button(
                         ui,
-                        "QA%",
+                        "Valid%",
                         ZonalSortColumn::QaPct,
                         false,
                         sort_col,
                         sort_asc,
-                    );
+                    )
+                    .on_hover_text("Percentage of unmasked valid pixels in the AOI");
                     if show_severity {
                         sort_header_button(
                             ui,
@@ -594,9 +636,16 @@ fn show_zonal_results(
                         };
                         let name_resp = ui
                             .horizontal(|ui| {
+                                ui.set_max_width(108.0);
                                 paint_color_swatch(ui, 7.0, 1.5, series_color(row.polygon_index));
-                                ui.selectable_label(is_sel, egui::RichText::new(&row.name).small())
-                                    .on_hover_text(&row_tip)
+                                ui.add(
+                                    egui::Button::selectable(
+                                        is_sel,
+                                        egui::RichText::new(&row.name).small(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&row_tip)
                             })
                             .inner;
                         if name_resp.clicked() {
@@ -652,7 +701,16 @@ fn show_zonal_results(
                             }
                         }
 
-                        ui.monospace(egui::RichText::new(row.qa_masked.format_cell()).small());
+                        let valid_label = row.qa_masked.format_valid_cell();
+                        let valid_resp = if row.qa_masked.valid_percent() == Some(0.0) {
+                            ui.colored_label(
+                                WARN_TEXT_COLOR,
+                                egui::RichText::new(valid_label).monospace().small(),
+                            )
+                        } else {
+                            ui.monospace(egui::RichText::new(valid_label).small())
+                        };
+                        valid_resp.on_hover_text("Percentage of unmasked valid pixels in the AOI");
 
                         if show_severity {
                             if let Some(sev) = row.severity {
@@ -675,6 +733,12 @@ fn show_zonal_results(
                                     ui.colored_label(
                                         WARN_TEXT_COLOR,
                                         egui::RichText::new(msg).small().strong(),
+                                    );
+                                }
+                                FieldAlertStatus::NoData => {
+                                    ui.colored_label(
+                                        theme::TEXT_MUTED,
+                                        egui::RichText::new("No Data").small(),
                                     );
                                 }
                             }
@@ -902,7 +966,98 @@ pub(super) fn show_analytics_tab(
         });
     }
 
-    // 4. Primary action bar (`Run Analysis` / `Re-run Pixel`, `Draw AOI`, `Export CSV…`)
+    // 3b. RGB lens guidance when in 1D Pixel mode (True Color / False Color / non-scalar).
+    let selected_summary = state
+        .analytics
+        .selected_layer
+        .and_then(|id| inputs.layer_summaries.iter().find(|s| s.id == id));
+    let selected_is_rgb_lens = selected_summary.is_some_and(|s| match &s.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => !cm.lens.is_analytical() || !cm.band_math.is_scalar,
+        LayerSummaryKind::BandMath(bm) => !bm.is_scalar,
+        LayerSummaryKind::SingleRaster(sr) => {
+            sr.local_lens.active_recipe_id.is_none()
+                && sr
+                    .local_lens
+                    .available_recipe_ids
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case("ndvi"))
+        }
+        _ => false,
+    });
+    if state.analytics.mode == AnalyticsMode::PixelSeries
+        && selected_is_rgb_lens
+        && let Some(summary) = selected_summary
+    {
+        ui.add_space(4.0);
+        elevated_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    WARN_TEXT_COLOR,
+                    egui::RichText::new("Switch layer to NDVI/NDWI/NBR to plot a 1D time-series.")
+                        .small(),
+                );
+                match &summary.kind {
+                    LayerSummaryKind::CatalogMosaic(_) => {
+                        if ui
+                            .small_button("Plot NDVI")
+                            .on_hover_text("Switch this layer to NDVI and pick/plot a point")
+                            .clicked()
+                        {
+                            actions.push(InspectorAction::Layer(Box::new(
+                                LayerUiAction::edit_raster(
+                                    summary.id,
+                                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(
+                                        CatalogMosaicLens::analytical("ndvi"),
+                                    )),
+                                ),
+                            )));
+                            if inputs.picked_point.is_some() {
+                                analytics_actions.push(AnalyticsUiAction::RunPixel {
+                                    layer_id: summary.id,
+                                    metric: state.analytics.metric,
+                                });
+                            } else {
+                                analytics_actions.push(AnalyticsUiAction::SetPickPoint(true));
+                            }
+                        }
+                    }
+                    LayerSummaryKind::SingleRaster(sr) => {
+                        if let Some(ndvi_id) = sr
+                            .local_lens
+                            .available_recipe_ids
+                            .iter()
+                            .find(|r| r.eq_ignore_ascii_case("ndvi"))
+                            && ui
+                                .small_button("Plot NDVI")
+                                .on_hover_text("Switch this layer to NDVI and pick/plot a point")
+                                .clicked()
+                        {
+                            let mut spec = LocalLensSpec::for_recipe(ndvi_id);
+                            spec.role_overrides = sr.local_lens.role_overrides.clone();
+                            actions.push(InspectorAction::Layer(Box::new(
+                                LayerUiAction::SetLocalLens {
+                                    id: summary.id,
+                                    spec: Some(Box::new(spec)),
+                                },
+                            )));
+                            if inputs.picked_point.is_some() {
+                                analytics_actions.push(AnalyticsUiAction::RunPixel {
+                                    layer_id: summary.id,
+                                    metric: state.analytics.metric,
+                                });
+                            } else {
+                                analytics_actions.push(AnalyticsUiAction::SetPickPoint(true));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+    }
+
+    // 4. Primary action bar (`Run Analysis` / `Pick Point on Map` / `Re-run Pixel`, `Draw AOI`, `Export CSV…`)
     //    with uniform 24 pt height parity across primary and secondary buttons.
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -949,6 +1104,39 @@ pub(super) fn show_analytics_tab(
                     }
                 }
                 AnalyticsMode::PixelSeries => {
+                    let can_pick = state.analytics.selected_layer.is_some();
+                    let picking = state.analytics.picking_pixel_point;
+                    let pick_label = if picking {
+                        "Cancel Pick"
+                    } else {
+                        "Pick Point on Map"
+                    };
+                    let pick_btn = if picking {
+                        egui::Button::new(
+                            egui::RichText::new(pick_label)
+                                .small()
+                                .strong()
+                                .color(theme::ACCENT_PRIMARY),
+                        )
+                        .fill(theme::SURFACE_ACTIVE)
+                        .stroke(egui::Stroke::new(1.0, theme::ACTIVE_BORDER))
+                        .min_size(egui::vec2(0.0, 24.0))
+                    } else {
+                        egui::Button::new(egui::RichText::new(pick_label).small().strong())
+                            .min_size(egui::vec2(0.0, 24.0))
+                    };
+                    if ui
+                        .add_enabled(can_pick, pick_btn)
+                        .on_hover_text(if picking {
+                            "Cancel point selection on globe (Esc)"
+                        } else {
+                            "Click anywhere on the globe to directly plot a 1D time-series for this layer"
+                        })
+                        .clicked()
+                    {
+                        analytics_actions.push(AnalyticsUiAction::SetPickPoint(!picking));
+                    }
+
                     let can_rerun =
                         state.analytics.selected_layer.is_some() && inputs.picked_point.is_some();
                     let clicked = ui
@@ -1018,11 +1206,13 @@ pub(super) fn show_analytics_tab(
         (AnalyticsMode::PixelSeries, Some(AnalyticsResult::Pixel(px))) => {
             show_pixel_results(ui, px);
         }
+        _ if inputs.running => {}
         _ => {
             show_empty_hint(
                 ui,
                 state.analytics.mode,
                 inputs.picked_point,
+                state.analytics.picking_pixel_point,
                 !inputs.layers.is_empty(),
                 !inputs.aois.is_empty(),
             );
@@ -1031,5 +1221,38 @@ pub(super) fn show_analytics_tab(
 
     for act in analytics_actions {
         actions.push(InspectorAction::Analytics(act));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_layers_clears_pixel_pick_mode_when_all_rasters_removed() {
+        let layer_id = LayerId::from_raw_for_test(7);
+        let layer = LayerListEntry {
+            id: layer_id,
+            name: "Sentinel-2 L2A".to_owned(),
+            visible: true,
+            supports_slope_metric: false,
+            is_terrain_drape: false,
+        };
+        let mut state = AnalyticsPanelState {
+            mode: AnalyticsMode::PixelSeries,
+            selected_layer: Some(layer_id),
+            picking_pixel_point: true,
+            ..AnalyticsPanelState::default()
+        };
+
+        // Keeping a valid raster preserves armed pixel picking.
+        state.reconcile_layers(&[], &[layer]);
+        assert_eq!(state.selected_layer, Some(layer_id));
+        assert!(state.picking_pixel_point);
+
+        // Removing all rasters clears selected_layer AND disarms pixel picking.
+        state.reconcile_layers(&[], &[]);
+        assert_eq!(state.selected_layer, None);
+        assert!(!state.picking_pixel_point);
     }
 }

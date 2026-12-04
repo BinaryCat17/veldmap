@@ -1,8 +1,8 @@
 //! Strict non-wrapping 3-zone floating Top Bar (`38 pt` tall, `10 pt` margins,
 //! `Order::Background` + `.interactable(true)`):
-//! - Left zone: `VeldMap` | `File ▾` | `Map ▾`
-//! - Center zone: `Omnibar` (`280–360 pt`, Enter submits, NO `"Go"` button)
-//! - Right zone: `[Layers (N)]` · `[Inspector]` | `[⚙]` · `[?]`
+//! - Left zone: `VeldMap` | `File ▾`
+//! - Center zone: `Omnibar` + browser-style `☆` Camera Bookmarks button
+//! - Right zone: `[N missing]` `[Layers (N)]` · `[Inspector]` | `[⚙]` · `[?]`
 //!
 //! Strictly action-only (`ui_forbidden`-compliant).
 
@@ -13,14 +13,16 @@ use eframe::egui;
 use crate::format;
 use crate::format::display_name_from_path;
 use crate::storage::session::{CameraBookmark, MAX_BOOKMARKS};
-use crate::storage::settings::BasemapSelection;
 
 use super::icons::{IconKind, paint_icon};
 use super::omnibar::{OmnibarAction, OmnibarInputs, OmnibarUiState, show_omnibar};
 use super::shell::{SHELL_MARGIN_PT, TOP_BAR_HEIGHT_PT};
 use super::theme;
-use super::widgets::{icon_button, section_header, submitted_with_enter};
+use super::widgets::{compact_button, icon_button, section_header, submitted_with_enter};
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
+
+const BOOKMARKS_POPOVER_WIDTH_PT: f32 = 280.0;
+const BOOKMARK_BTN_WIDTH_PT: f32 = 26.0;
 
 /// User intent emitted by the floating Top Bar and applied by `VeldmapApp`.
 #[derive(Clone, Debug)]
@@ -38,9 +40,6 @@ pub(crate) enum TopBarAction {
     ToggleSettings,
     ToggleQuickHelp,
     ShowUnavailableSessionLayers,
-    SelectBasemap(BasemapSelection),
-    ConfigureCustomXyz,
-    SetGraticule(bool),
     SaveBookmark(String),
     GoToBookmark(CameraBookmark),
     DeleteBookmark(usize),
@@ -50,11 +49,9 @@ pub(crate) enum TopBarAction {
 /// Read-only inputs rendered by [`show_top_bar`].
 #[derive(Clone, Copy)]
 pub(crate) struct TopBarInputs<'a> {
-    pub(crate) active_basemap: BasemapSelection,
-    pub(crate) custom_xyz_configured: bool,
-    pub(crate) show_graticule: bool,
     pub(crate) adapter_label: &'a str,
     pub(crate) visible_source_count: usize,
+    pub(crate) total_source_count: usize,
     pub(crate) raster_layer_count: usize,
     pub(crate) unavailable_layer_count: usize,
     pub(crate) layers_open: bool,
@@ -66,6 +63,21 @@ pub(crate) struct TopBarInputs<'a> {
     pub(crate) omnibar: OmnibarInputs<'a>,
 }
 
+/// Format the Top Bar `Layers` toggle badge so hiding all layers never makes
+/// a loaded workspace look empty:
+/// - `0` loaded → `"Layers"`
+/// - all `N` visible → `"Layers (N)"`
+/// - `V` of `N` visible → `"Layers (V/N)"`
+pub(crate) fn format_layers_badge(visible: usize, total: usize) -> String {
+    if total == 0 {
+        "Layers".to_owned()
+    } else if visible >= total {
+        format!("Layers ({total})")
+    } else {
+        format!("Layers ({visible}/{total})")
+    }
+}
+
 /// Transient UI state for the floating Top Bar (Omnibar + Bookmark name input).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TopBarState {
@@ -73,6 +85,15 @@ pub(crate) struct TopBarState {
     bookmark_name: String,
     #[cfg(test)]
     pub(crate) last_omnibar_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    pub(crate) last_bookmarks_popup_rect: Option<egui::Rect>,
+}
+
+#[cfg(test)]
+impl TopBarState {
+    pub(crate) fn set_bookmark_name_for_test(&mut self, name: impl Into<String>) {
+        self.bookmark_name = name.into();
+    }
 }
 
 fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec<TopBarAction>) {
@@ -96,8 +117,8 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
             ui.close();
         }
         if ui
-            .button("Open by Path…")
-            .on_hover_text("Type or paste a local file path directly")
+            .button("Open URL or Path…")
+            .on_hover_text("Type or paste a local file path or direct HTTPS COG URL")
             .clicked()
         {
             actions.push(TopBarAction::OpenPathPrompt);
@@ -173,44 +194,98 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
     });
 }
 
-fn show_map_menu(
+fn show_bookmarks_button_and_popover(
     ui: &mut egui::Ui,
-    inputs: TopBarInputs<'_>,
+    viewport_rect: egui::Rect,
+    bookmarks: &[CameraBookmark],
     state: &mut TopBarState,
     actions: &mut Vec<TopBarAction>,
-) {
-    ui.menu_button("Map ▾", |ui| {
-        section_header(ui, "BASEMAP");
-        for option in BasemapSelection::ALL {
-            let active = option == inputs.active_basemap;
-            if ui.selectable_label(active, option.label()).clicked() && !active {
-                if option == BasemapSelection::CustomXyz && !inputs.custom_xyz_configured {
-                    actions.push(TopBarAction::ConfigureCustomXyz);
+) -> egui::Rect {
+    let popup_id = egui::Id::unique("omnibar_camera_bookmarks_popover");
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let has_saved = !bookmarks.is_empty();
+    let star_color = if is_open || has_saved {
+        theme::ACCENT_HOVER
+    } else {
+        theme::TEXT_MUTED
+    };
+    let star_glyph = if has_saved { "★" } else { "☆" };
+    let tip = if bookmarks.is_empty() {
+        "Camera Bookmarks — save current view"
+    } else {
+        "Camera Bookmarks — save current view or jump to saved views"
+    };
+    let btn_resp = ui
+        .add(
+            egui::Button::new(egui::RichText::new(star_glyph).color(star_color))
+                .fill(if is_open {
+                    theme::ACCENT_FILL_SUBTLE
                 } else {
-                    actions.push(TopBarAction::SelectBasemap(option));
-                }
-                ui.close();
-            }
-        }
+                    theme::INPUT_WELL_BG
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if is_open {
+                        theme::ACTIVE_BORDER
+                    } else {
+                        theme::HAIRLINE_BORDER_STRONG
+                    },
+                ))
+                .corner_radius(theme::RADIUS_CONTROL)
+                .min_size(egui::vec2(BOOKMARK_BTN_WIDTH_PT, 22.0)),
+        )
+        .on_hover_text(tip);
+    if btn_resp.clicked() {
+        state.omnibar.close_popup();
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
+    }
 
-        ui.separator();
-        let mut show_graticule = inputs.show_graticule;
-        if ui.checkbox(&mut show_graticule, "Graticule").changed() {
-            actions.push(TopBarAction::SetGraticule(show_graticule));
-        }
+    let right_x = btn_resp
+        .rect
+        .right()
+        .min(viewport_rect.right() - SHELL_MARGIN_PT);
+    let popup_w = BOOKMARKS_POPOVER_WIDTH_PT.min((viewport_rect.width() - 20.0).max(180.0));
+    let inner_w = (popup_w - 22.0).max(158.0);
+    let anchor_pos = egui::pos2(right_x, btn_resp.rect.bottom() + 6.0);
 
+    let popup_resp = egui::Popup::new(
+        popup_id,
+        ui.ctx().clone(),
+        egui::PopupAnchor::Position(anchor_pos),
+        btn_resp.layer_id,
+    )
+    .open_memory(None)
+    .align(egui::RectAlign::BOTTOM_END)
+    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    .frame(
+        egui::Frame::NONE
+            .fill(theme::POPUP_MENU_BG)
+            .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::same(10)),
+    )
+    .width(popup_w)
+    .show(|ui| {
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+
+        section_header(ui, "CAMERA BOOKMARKS");
         ui.separator();
-        section_header(ui, "BOOKMARKS");
-        let at_cap = inputs.bookmarks.len() >= MAX_BOOKMARKS;
+
+        let at_cap = bookmarks.len() >= MAX_BOOKMARKS;
+        let input_w = (inner_w - 58.0).clamp(110.0, 200.0);
         ui.horizontal(|ui| {
             let bm_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.bookmark_name)
-                    .desired_width(136.0)
-                    .hint_text("Bookmark current view…"),
+                    .id_salt("top_bar_bookmark_name_input")
+                    .desired_width(input_w)
+                    .clip_text(true)
+                    .hint_text("Save current view…"),
             );
             let enter = submitted_with_enter(ui, &bm_resp);
             let save_clicked = ui
-                .add_enabled(!at_cap, egui::Button::new("Save"))
+                .add_enabled(!at_cap, egui::Button::new("Save").small())
                 .on_disabled_hover_text(format!(
                     "Bookmark limit reached ({MAX_BOOKMARKS}); delete one to add more."
                 ))
@@ -222,27 +297,46 @@ fn show_map_menu(
             }
         });
 
-        if inputs.bookmarks.is_empty() {
+        ui.add_space(4.0);
+        if bookmarks.is_empty() {
             ui.label(
                 egui::RichText::new("No saved camera bookmarks")
                     .small()
                     .color(theme::TEXT_MUTED),
             );
         } else {
-            for (idx, bm) in inputs.bookmarks.iter().enumerate() {
+            let mut close_now = false;
+            let row_w = (inner_w - 30.0).max(100.0);
+            for (idx, bm) in bookmarks.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let tip = format!(
-                        "{} · Alt {} · Hdg {:.1}°",
+                        "{}\n{} · Alt {} · Hdg {:.1}°",
+                        bm.name,
                         format::format_lat_lon(bm.pose.lat_deg, bm.pose.lon_deg),
                         format::format_distance_m(bm.pose.height_m),
                         bm.pose.heading_deg
                     );
-                    if ui.button(&bm.name).on_hover_text(tip).clicked() {
+                    let row_btn = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(row_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(row_w, 22.0));
+                                ui.set_max_size(egui::vec2(row_w, 22.0));
+                                ui.add_sized(
+                                    [row_w, 22.0],
+                                    egui::Button::new(egui::RichText::new(&bm.name).small())
+                                        .truncate(),
+                                )
+                                .on_hover_text(tip)
+                            },
+                        )
+                        .inner;
+                    if row_btn.clicked() {
                         actions.push(TopBarAction::GoToBookmark(bm.clone()));
-                        ui.close();
+                        close_now = true;
                     }
-                    if ui
-                        .small_button("×")
+                    if compact_button(ui, "×")
                         .on_hover_text("Delete bookmark")
                         .clicked()
                     {
@@ -250,8 +344,20 @@ fn show_map_menu(
                     }
                 });
             }
+            if close_now {
+                ui.close();
+            }
         }
     });
+
+    #[cfg(test)]
+    {
+        state.last_bookmarks_popup_rect = popup_resp.map(|r| r.response.rect);
+    }
+    #[cfg(not(test))]
+    let _ = popup_resp;
+
+    btn_resp.rect
 }
 
 fn show_panel_toggle_chip(
@@ -354,27 +460,29 @@ pub(crate) fn show_top_bar(
                     // Single-row strictly non-wrapping 3-zone layout.
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
-                    // Compute balanced Omnibar width (up to 400 pt on viewports
-                    // >= 1200 pt so placeholder never clips, smoothly yielding
-                    // below 360 pt at 900–1024 px and when the Missing badge is
-                    // visible so Zone 3 never overlaps Omnibar).
+                    // Compute balanced Omnibar + ☆ Bookmarks width (up to 400 pt
+                    // on viewports >= 1200 pt so placeholder never clips, smoothly
+                    // yielding below 360 pt at 900–1024 px and when the Missing
+                    // badge is visible so Zone 3 never overlaps Omnibar/☆).
                     let max_omnibar_w = if viewport_rect.width() >= 1200.0 {
                         400.0
                     } else {
                         360.0
                     };
+                    let bookmark_extra_w = BOOKMARK_BTN_WIDTH_PT + 6.0;
                     let reserved_sides = if inputs.unavailable_layer_count > 0 {
-                        588.0
+                        546.0 + bookmark_extra_w
                     } else {
-                        508.0
+                        466.0 + bookmark_extra_w
                     };
                     let target_omnibar_w = (inner_w - reserved_sides).clamp(140.0, max_omnibar_w);
+                    let target_center_w = target_omnibar_w + bookmark_extra_w;
 
                     let bar_inner_rect = ui.max_rect();
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        // Zone 1 (Left): VeldMap | File ▾ | Map ▾
+                        // Zone 1 (Left): VeldMap | File ▾
                         ui.label(
                             egui::RichText::new(veldmap_core::APP_NAME)
                                 .strong()
@@ -386,31 +494,31 @@ pub(crate) fn show_top_bar(
                         ));
                         ui.separator();
                         show_file_menu(ui, inputs, &mut actions);
-                        show_map_menu(ui, inputs, state, &mut actions);
                         let left_end_x = ui.cursor().left();
 
-                        // Estimate right zone width so Center Omnibar sits centered in
-                        // the bar while never colliding with Left or Right zones.
+                        // Estimate right zone width so Center Omnibar + ☆ sits centered
+                        // in the bar while never colliding with Left or Right zones.
                         let right_est_w = if inputs.unavailable_layer_count > 0 {
-                            368.0
+                            384.0
                         } else {
-                            288.0
+                            304.0
                         };
                         let right_zone_left =
                             (bar_inner_rect.right() - right_est_w).max(left_end_x + 8.0);
-                        let desired_center_left = bar_inner_rect.center().x - target_omnibar_w * 0.5;
+                        let desired_center_left = bar_inner_rect.center().x - target_center_w * 0.5;
                         let omnibar_left = desired_center_left
                             .max(left_end_x + 8.0)
-                            .min((right_zone_left - target_omnibar_w - 8.0).max(left_end_x + 8.0));
+                            .min((right_zone_left - target_center_w - 8.0).max(left_end_x + 8.0));
                         let lead_gap = (omnibar_left - left_end_x).max(0.0);
                         if lead_gap > 0.5 {
                             ui.add_space(lead_gap);
                         }
 
-                        // Zone 2 (Center): Omnibar (Enter submits, NO Go button)
-                        let fitted_omnibar_w = (right_zone_left - ui.cursor().left() - 8.0)
-                            .min(target_omnibar_w)
-                            .max(140.0);
+                        // Zone 2 (Center): Omnibar (Enter submits, NO Go button) + ☆ Bookmarks
+                        let fitted_omnibar_w =
+                            (right_zone_left - ui.cursor().left() - bookmark_extra_w - 8.0)
+                                .min(target_omnibar_w)
+                                .max(140.0);
                         let mut omnibar_actions = Vec::new();
                         let omnibar_rect = show_omnibar(
                             ui,
@@ -419,15 +527,22 @@ pub(crate) fn show_top_bar(
                             &mut state.omnibar,
                             &mut omnibar_actions,
                         );
+                        let bookmark_rect = show_bookmarks_button_and_popover(
+                            ui,
+                            viewport_rect,
+                            inputs.bookmarks,
+                            state,
+                            &mut actions,
+                        );
                         #[cfg(test)]
                         {
-                            state.last_omnibar_rect = Some(omnibar_rect);
+                            state.last_omnibar_rect = Some(omnibar_rect.union(bookmark_rect));
                         }
                         #[cfg(not(test))]
-                        let _ = omnibar_rect;
+                        let _ = (omnibar_rect, bookmark_rect);
                         actions.extend(omnibar_actions.into_iter().map(TopBarAction::Omnibar));
 
-                        // Zone 3 (Right): [Layers (N)] · [Inspector] | [⚙] · [?]
+                        // Zone 3 (Right): [N missing] [Layers (N)] · [Inspector] | [⚙] · [?]
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -467,11 +582,10 @@ pub(crate) fn show_top_bar(
                                 actions.push(TopBarAction::ToggleInspectorPanel);
                             }
 
-                            let layers_label = if inputs.visible_source_count > 0 {
-                                format!("Layers ({})", inputs.visible_source_count)
-                            } else {
-                                "Layers".to_owned()
-                            };
+                            let layers_label = format_layers_badge(
+                                inputs.visible_source_count,
+                                inputs.total_source_count,
+                            );
                             if show_panel_toggle_chip(
                                 ui,
                                 IconKind::Layers,

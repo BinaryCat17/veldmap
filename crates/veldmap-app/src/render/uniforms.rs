@@ -80,8 +80,12 @@ impl ReliefBlendShaderMode {
 pub(super) enum BandMathCompositeMode {
     /// Bounded stack-machine scalar [`veldmap_core::expr::BandExpr`].
     ScalarExpr = 0,
-    /// 3-band physical RGB composite.
+    /// 3-band physical linear RGB composite (outputs linear light directly into
+    /// `Rgba8UnormSrgb` so hardware sRGB OETF produces natural True Color).
     RgbComposite = 1,
+    /// 3-band display-encoded sRGB input composite (converts sRGB -> linear
+    /// before writing into `Rgba8UnormSrgb` so 8-bit sRGB bands don't double-brighten).
+    RgbCompositeSrgbInput = 2,
 }
 
 impl BandMathCompositeMode {
@@ -238,7 +242,7 @@ pub(super) struct ScratchMaskPatchUniform {
     pub(super) qa_mask_bits: u32,
     pub(super) has_nodata: u32,
     pub(super) nodata_value: u32,
-    pub(super) _pad0: u32,
+    pub(super) dilate_mask: u32,
 }
 
 #[repr(C)]
@@ -543,6 +547,7 @@ define_uniforms! {
             qa_mask_bits => 32,
             has_nodata => 36,
             nodata_value => 40,
+            dilate_mask => 44,
         },
         ScratchMrt => ScratchMrtPatchUniform (
             160,

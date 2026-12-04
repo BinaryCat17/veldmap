@@ -18,7 +18,7 @@ use crate::stac::{AuthTrust, sanitize_imported_auth_mode};
 use crate::storage::project::ProjectFile;
 use crate::storage::session::{
     CameraBookmark, SavedCameraPose, SavedLayerEntry, SavedSwipeState, SavedVectorEntry,
-    WorkspaceSnapshot,
+    WorkspaceSnapshot, assign_stable_layer_ids,
 };
 use crate::storage::settings::{BasemapSelection, sanitize_imported_xyz_overlay_profile};
 use crate::ui::inspector::InspectorTab;
@@ -45,6 +45,26 @@ impl VeldmapApp {
         );
         changed |= self.sync_scene_settings();
         changed
+    }
+
+    /// Automatically align Analytics `Ref:` epoch with Timeline `Epoch A` when
+    /// Compare Mode is active (unless the user explicitly selected a different
+    /// `Ref:` for the current zonal run).
+    pub(super) fn sync_analytics_ref_epoch_with_compare(&mut self) -> bool {
+        if !self.is_compare_mode_active() {
+            return false;
+        }
+        let Some(cmp) = self.scene.scene_clock().comparison() else {
+            return false;
+        };
+        let Some(AnalyticsResult::Zonal(zonal)) = self.scene.analytics().result() else {
+            return false;
+        };
+        crate::analytics::sync_ref_epoch_with_compare_epoch_a(
+            zonal,
+            cmp.epoch_a_date(),
+            &mut self.analytics_view,
+        )
     }
 
     /// Synchronize ephemeral `< 1 ms` vector choropleth colors on the active
@@ -134,7 +154,6 @@ impl VeldmapApp {
         if let Some(clock_wire) = workspace.scene_clock {
             self.scene
                 .restore_scene_clock(SceneClock::from(&clock_wire));
-            self.clock_anchor_date = self.scene.scene_clock().active_date();
         }
         for saved_xyz in workspace.xyz_overlays {
             self.scene
@@ -180,7 +199,9 @@ impl VeldmapApp {
                         .push_layer(restore_id, layer_idx, saved);
                 }
                 Ok(OpenLayerOutcome::Opened(id)) => {
-                    let saved_slot = self.restore_tracker.record_opened_layer(layer_idx, id);
+                    let saved_slot =
+                        self.restore_tracker
+                            .record_opened_layer(layer_idx, saved.id(), id);
                     self.place_restored_layer_in_order(id, saved_slot);
                 }
                 Err(err) => {
@@ -330,9 +351,10 @@ impl VeldmapApp {
             .swipe
             .is_active()
             .then(|| (self.swipe.split_t(), self.swipe.target()));
-        let (open_layers, swipe) = self
+        let (mut open_layers, mut swipe) = self
             .restore_tracker
             .assemble_layers_and_swipe(live_entries, live_swipe);
+        assign_stable_layer_ids(&mut open_layers, swipe.as_mut());
 
         let mut open_vectors: Vec<SavedVectorEntry> = self
             .scene

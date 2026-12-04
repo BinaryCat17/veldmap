@@ -510,6 +510,7 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
             qa_mask: DrawQaMaskConfig {
                 enabled: true,
                 gpu_mode: 0,
@@ -1092,6 +1093,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
         rgb_min: [0.0; 3],
         rgb_max: [1.0; 3],
         rgb_gamma: 1.0,
+        rgb_input_is_srgb: false,
         qa_mask: DrawQaMaskConfig {
             enabled: true,
             gpu_mode: 0,
@@ -1358,6 +1360,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
                 rgb_min: [0.0; 3],
                 rgb_max: [1.0; 3],
                 rgb_gamma: 1.0,
+                rgb_input_is_srgb: false,
                 qa_mask: DrawQaMaskConfig {
                     enabled: true,
                     gpu_mode: 0,

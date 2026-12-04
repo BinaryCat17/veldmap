@@ -1,3 +1,4 @@
+use eframe::egui;
 use veldmap_core::geo::FootprintBounds;
 
 use crate::stac::{
@@ -109,14 +110,21 @@ fn stac_dialog_auto_collapses_while_drawing_box_and_restores_immediately() {
         "Fields",
     )];
 
-    // 1. Open and not drawing -> dialog renders bounded <= 460 pt, uses "From Layer ▾",
-    //    and has ZERO legacy sample scenes / Global Live Mosaics.
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    // 1. Open and not drawing -> right-docked panel renders bounded <= 420 pt,
+    //    anchored to the right slot, uses "From Layer ▾", and has ZERO legacy
+    //    sample scenes / Global Live Mosaics.
     let visible = harness.run_two_frames(|ui| {
-        show_stac_dialog(ui.ctx(), &mut open, &snap, &vectors, false, &mut state)
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &vectors, false, &mut state)
     });
-    let rect = visible.value.1.expect("STAC dialog must render when open");
+    let rect = visible.value.1.expect("STAC panel must render when open");
     assert_finite_panel_rect(rect, VIEWPORT_DESKTOP);
     assert!(rect.width() <= STAC_DIALOG_MAX_WIDTH_PT + 2.0);
+    assert!(
+        rect.right() >= vp.right() - 16.0,
+        "STAC panel must be docked on the right side, got rect={rect:?}"
+    );
     assert!(output_contains_text(&visible.output.shapes, "From Layer ▾"));
     assert!(!output_contains_text(
         &visible.output.shapes,
@@ -127,16 +135,16 @@ fn stac_dialog_auto_collapses_while_drawing_box_and_restores_immediately() {
         "Global Live Mosaics"
     ));
 
-    // 2. While draw_aoi_active == true -> dialog collapses cleanly without clearing `open`.
+    // 2. While draw_aoi_active == true -> panel collapses cleanly without clearing `open`.
     let collapsed = harness.run_two_frames(|ui| {
-        show_stac_dialog(ui.ctx(), &mut open, &snap, &vectors, true, &mut state)
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &vectors, true, &mut state)
     });
     assert!(open, "auto-collapse must preserve stac_dialog_open = true");
     assert!(collapsed.value.1.is_none());
 
-    // 3. As soon as draw_aoi_active returns to false -> dialog immediately restores.
+    // 3. As soon as draw_aoi_active returns to false -> panel immediately restores.
     let restored = harness.run_two_frames(|ui| {
-        show_stac_dialog(ui.ctx(), &mut open, &snap, &vectors, false, &mut state)
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &vectors, false, &mut state)
     });
     assert!(restored.value.1.is_some());
 }
@@ -144,6 +152,7 @@ fn stac_dialog_auto_collapses_while_drawing_box_and_restores_immediately() {
 #[test]
 fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
     let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
     let mut open = true;
     let mut state = StacUiState::default();
     let items = vec![sample_stac_item()];
@@ -152,9 +161,14 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
     assert_eq!(state.date_preset(), StacDatePreset::Days90);
 
     // Preset mode shows clean "YYYY-MM-DD → YYYY-MM-DD" summary and hides raw RFC3339 timestamps.
-    let initial_frame = harness
-        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    let initial_frame = harness.run_two_frames(|ui| {
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state)
+    });
     assert!(output_contains_text(&initial_frame.output.shapes, "→"));
+    assert!(output_contains_text(
+        &initial_frame.output.shapes,
+        "True Color"
+    ));
     assert!(
         !output_contains_text(&initial_frame.output.shapes, "T00:00:00Z"),
         "preset date summary must hide raw RFC3339 timestamps"
@@ -162,7 +176,7 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
 
     // Click Any chip -> clears datetime_input.
     let _ = harness.click_text("Any", |ui| {
-        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        let _ = show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state);
         Option::<()>::None
     });
     assert_eq!(state.date_preset(), StacDatePreset::Any);
@@ -170,7 +184,7 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
 
     // Click 30d chip -> updates preset & datetime interval.
     let _ = harness.click_text("30d", |ui| {
-        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        let _ = show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state);
         Option::<()>::None
     });
     assert_eq!(state.date_preset(), StacDatePreset::Days30);
@@ -178,21 +192,22 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
 
     // Click 1y chip -> updates preset.
     let _ = harness.click_text("1y", |ui| {
-        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        let _ = show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state);
         Option::<()>::None
     });
     assert_eq!(state.date_preset(), StacDatePreset::Year1);
 
     // Click Custom chip -> reveals editable raw interval input.
     let _ = harness.click_text("Custom", |ui| {
-        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        let _ = show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state);
         Option::<()>::None
     });
     assert_eq!(state.date_preset(), StacDatePreset::Custom);
 
     // Click `▸ Bands (3)` -> toggles to `▾ Bands (3)` and reveals `nir (10m)`.
-    let settled_before = harness
-        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    let settled_before = harness.run_two_frames(|ui| {
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state)
+    });
     assert!(output_contains_text(
         &settled_before.output.shapes,
         "▸ Bands (3)"
@@ -203,11 +218,12 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
     ));
 
     let _ = harness.click_text("▸ Bands (3)", |ui| {
-        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        let _ = show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state);
         Option::<()>::None
     });
-    let settled_after = harness
-        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    let settled_after = harness.run_two_frames(|ui| {
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state)
+    });
     assert!(output_contains_text(
         &settled_after.output.shapes,
         "▾ Bands (3)"
@@ -219,7 +235,7 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
 
     // Clicking Search with no AOI still emits StacUiAction::Search (app auto-captures viewport).
     let search_act = harness.click_text("Search", |ui| {
-        show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state)
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state)
             .0
             .into_iter()
             .find(|a| matches!(a, StacUiAction::Search(_)))
@@ -232,6 +248,7 @@ fn stac_timeline_builder_handles_empty_available_modes_without_panicking() {
     use crate::stac::StacTimelineGroupView;
 
     let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
     let mut open = true;
     let mut state = StacUiState::default();
     let items = vec![sample_stac_item()];
@@ -244,8 +261,9 @@ fn stac_timeline_builder_handles_empty_available_modes_without_panicking() {
     let mut snap = empty_stac_snapshot(&items);
     snap.timeline_groups = &empty_groups;
 
-    let settled = harness
-        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    let settled = harness.run_two_frames(|ui| {
+        show_stac_dialog(ui.ctx(), vp, &mut open, &snap, &[], false, &mut state)
+    });
     assert!(settled.value.1.is_some());
     assert!(!output_contains_text(
         &settled.output.shapes,

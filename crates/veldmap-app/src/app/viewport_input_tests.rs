@@ -318,3 +318,623 @@ fn floating_card_and_painted_hud_block_globe_scroll_drag_and_click_isolation() {
         "scrolling over unobstructed globe must zoom in"
     );
 }
+
+#[test]
+fn inspector_left_resize_handle_drag_resizes_inspector_without_orbiting_globe() {
+    use crate::analytics::AnalyticsViewConfig;
+    use crate::ui::inspector::{InspectorInputs, InspectorState, show_inspector_floating};
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let desktop = egui::vec2(1440.0, 900.0);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, desktop);
+    let mut camera = Camera::at(46.52, 7.98, 50_000.0);
+    let initial_camera = camera;
+    let mut viewport = ViewportInteraction::default();
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState::default();
+    state.open = true;
+    state.width_pt = 340.0;
+    let mut time = 1.0_f64;
+
+    let mut run_scene_frame = |events: Vec<egui::Event>,
+                               camera: &mut Camera,
+                               viewport: &mut ViewportInteraction,
+                               av: &mut AnalyticsViewConfig,
+                               state: &mut InspectorState|
+     -> egui::Rect {
+        time += 0.016;
+        let mut out_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut vp_rect = screen;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let avail = ui.available_size();
+                        let (resp, _) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
+                        vp_rect = resp.rect;
+                        let aspect =
+                            f64::from(vp_rect.width()) / f64::from(vp_rect.height()).max(1.0);
+                        viewport.record_viewport(vp_rect, vp_rect.height() as u32, aspect);
+                        let _ = viewport.handle_viewport_input(
+                            camera,
+                            ViewportInputCtx {
+                                ctx: ui.ctx(),
+                                response: &resp,
+                                rect: vp_rect,
+                                tool_mode: ViewportToolMode::Navigate,
+                                swipe_divider_x: None,
+                                edit_handles: &[],
+                                edit_draw_crosshair: false,
+                            },
+                        );
+                        viewport.clear_hud_rects();
+                    });
+                let (_, card_rect) = show_inspector_floating(
+                    ui.ctx(),
+                    vp_rect,
+                    InspectorInputs {
+                        offline_mode: false,
+                        layer_summaries: &[],
+                        layers: &[],
+                        aois: &[],
+                        vector_summaries: &[],
+                        parcel_table: None,
+                        running: false,
+                        progress: None,
+                        result: None,
+                        result_vector_id: None,
+                        last_error: None,
+                        picked_point: None,
+                        selected_feature: None,
+                        selected_polygon: None,
+                        hovered_polygon: None,
+                    },
+                    av,
+                    state,
+                );
+                let rect = card_rect.expect("open inspector rect");
+                viewport.push_hud_rect(rect);
+                out_rect = rect;
+            },
+        );
+        out.textures_delta.clear();
+        out_rect
+    };
+
+    // Settle initial geometry and HUD bounds.
+    let _ = run_scene_frame(Vec::new(), &mut camera, &mut viewport, &mut av, &mut state);
+    let card_rect = run_scene_frame(Vec::new(), &mut camera, &mut viewport, &mut av, &mut state);
+    let handle_start = egui::pos2(card_rect.left() + 2.0, card_rect.center().y);
+    let drag_end = egui::pos2(handle_start.x - 40.0, handle_start.y);
+
+    // Secondary-button drag on handle must NOT resize Inspector.
+    let _ = run_scene_frame(
+        vec![
+            egui::Event::PointerMoved(handle_start),
+            egui::Event::PointerButton {
+                pos: handle_start,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        vec![
+            egui::Event::PointerMoved(drag_end),
+            egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    assert_eq!(
+        state.width_pt, 340.0,
+        "secondary drag must not resize Inspector"
+    );
+    assert_eq!(
+        camera, initial_camera,
+        "secondary drag over Inspector handle must not rotate globe"
+    );
+
+    // Pre-hover handle before primary press so egui hit-testing arms the handle.
+    let _ = run_scene_frame(
+        vec![egui::Event::PointerMoved(handle_start)],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    // Primary-button drag left by 40 pt widens Inspector AND never orbits the globe camera.
+    let _ = run_scene_frame(
+        vec![egui::Event::PointerButton {
+            pos: handle_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        vec![egui::Event::PointerMoved(drag_end)],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        vec![egui::Event::PointerButton {
+            pos: drag_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    assert!(
+        state.width_pt >= 375.0,
+        "dragging left resize handle by -40 pt should widen Inspector from 340 pt, got {}",
+        state.width_pt
+    );
+    assert_eq!(
+        camera, initial_camera,
+        "dragging Inspector left resize handle must NEVER orbit the globe camera"
+    );
+}
+
+#[test]
+fn edit_vector_double_click_with_micro_jitter_and_first_vertex_snap_finish_draft() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let mut vp = ViewportInteraction::default();
+    let mut cam = Camera::at(46.52, 7.98, 50_000.0);
+    let initial_cam = cam;
+    let mut time = 1.0_f64;
+
+    let mut run_step = |dt: f64,
+                        events: Vec<egui::Event>,
+                        handles: &[ProjectedEditHandle],
+                        vp: &mut ViewportInteraction,
+                        cam: &mut Camera|
+     -> Option<ViewportEvent> {
+        time += dt;
+        let mut emitted = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let (resp, _) =
+                            ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+                        vp.record_viewport(resp.rect, 800, 1.6);
+                        emitted = vp.handle_viewport_input(
+                            cam,
+                            ViewportInputCtx {
+                                ctx: ui.ctx(),
+                                response: &resp,
+                                rect: resp.rect,
+                                tool_mode: ViewportToolMode::EditVector,
+                                swipe_divider_x: None,
+                                edit_handles: handles,
+                                edit_draw_crosshair: true,
+                            },
+                        );
+                        vp.clear_hud_rects();
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        emitted
+    };
+
+    // Settle layout.
+    let _ = run_step(0.04, Vec::new(), &[], &mut vp, &mut cam);
+
+    // 1. Double-click with 2.5 pt micro-jitter (below 5.0 pt deadzone):
+    //    must NOT orbit globe and MUST emit EditVectorFinishDraft on the 2nd click.
+    let p1 = egui::pos2(640.0, 400.0);
+    let p1_jitter = egui::pos2(642.5, 401.0);
+    let _ = run_step(
+        0.04,
+        vec![egui::Event::PointerMoved(p1)],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    let _ = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p1,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    let _ = run_step(
+        0.04,
+        vec![egui::Event::PointerMoved(p1_jitter)],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    let ev_first = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p1_jitter,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    assert!(
+        matches!(ev_first, Some(ViewportEvent::EditVectorClick { .. })),
+        "first click must add vertex, got {ev_first:?}"
+    );
+    assert_eq!(
+        cam, initial_cam,
+        "micro-jitter below 5 pt deadzone must not orbit globe"
+    );
+
+    let _ = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p1_jitter,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    let ev_second = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p1_jitter,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[],
+        &mut vp,
+        &mut cam,
+    );
+    assert!(
+        matches!(ev_second, Some(ViewportEvent::EditVectorFinishDraft { .. })),
+        "double-click must emit EditVectorFinishDraft, got {ev_second:?}"
+    );
+    assert_eq!(
+        cam, initial_cam,
+        "double-click with micro-jitter must never orbit globe"
+    );
+
+    // 2. First-vertex snap-to-close (<= 12.0 pt from DraftCloseAnchor):
+    //    clicking within snap radius emits EditVectorFinishDraft; clicking far emits EditVectorClick.
+    let anchor = ProjectedEditHandle {
+        kind: EditHandleKind::DraftCloseAnchor,
+        screen_pos: [500.0, 320.0],
+        selected: false,
+        dragging: false,
+    };
+    let snap_pos = egui::pos2(508.0, 325.0); // distance ~9.4 pt <= 12.0 pt
+    let _ = run_step(
+        1.0,
+        vec![
+            egui::Event::PointerMoved(snap_pos),
+            egui::Event::PointerButton {
+                pos: snap_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &[anchor],
+        &mut vp,
+        &mut cam,
+    );
+    let snap_ev = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: snap_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[anchor],
+        &mut vp,
+        &mut cam,
+    );
+    assert!(
+        matches!(
+            snap_ev,
+            Some(ViewportEvent::EditVectorFinishDraft { final_point: None })
+        ),
+        "clicking within 12 pt of DraftCloseAnchor must emit EditVectorFinishDraft, got {snap_ev:?}"
+    );
+
+    let far_pos = egui::pos2(530.0, 320.0); // distance 30 pt > 12 pt
+    let _ = run_step(
+        1.0,
+        vec![
+            egui::Event::PointerMoved(far_pos),
+            egui::Event::PointerButton {
+                pos: far_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &[anchor],
+        &mut vp,
+        &mut cam,
+    );
+    let far_ev = run_step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: far_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[anchor],
+        &mut vp,
+        &mut cam,
+    );
+    assert!(
+        matches!(far_ev, Some(ViewportEvent::EditVectorClick { .. })),
+        "clicking >12 pt away from DraftCloseAnchor must emit EditVectorClick, got {far_ev:?}"
+    );
+}
+
+#[test]
+fn edit_vector_three_clicks_and_double_click_on_new_fourth_vertex_commits_four_vertex_polygon() {
+    use crate::vectors::{VectorEditTool, VectorManager};
+    use std::sync::Arc;
+    use veldmap_core::geo::{CrsSpec, GeoJsonGeometry};
+    use veldmap_core::sync::CancelToken;
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let vp = ViewportInteraction::default();
+    let cam = Camera::at(46.52, 7.98, 50_000.0);
+    let mut vm = VectorManager::new(Arc::new(|| {}), CancelToken::new());
+    let layer_id = vm.create_editable_layer(Some("Test AOI".to_owned()), CrsSpec::wgs84());
+    let mut ed = VectorEditSession::default();
+    ed.start_editing(layer_id, &vm, VectorEditTool::DrawPolygon);
+    struct DrawHarness {
+        ctx: egui::Context,
+        screen: egui::Rect,
+        vp: ViewportInteraction,
+        cam: Camera,
+        vm: VectorManager,
+        ed: VectorEditSession,
+        time: f64,
+    }
+    impl DrawHarness {
+        fn step(&mut self, dt: f64, events: Vec<egui::Event>) {
+            self.time += dt;
+            let mut emitted = None;
+            let handles =
+                self.ed
+                    .project_handles(&self.cam, [0.0, 0.0, 1280.0, 800.0], 1.6, &self.vm);
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(self.screen),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            let (resp, _) = ui.allocate_painter(
+                                ui.available_size(),
+                                egui::Sense::click_and_drag(),
+                            );
+                            self.vp.record_viewport(resp.rect, 800, 1.6);
+                            emitted = self.vp.handle_viewport_input(
+                                &mut self.cam,
+                                ViewportInputCtx {
+                                    ctx: ui.ctx(),
+                                    response: &resp,
+                                    rect: resp.rect,
+                                    tool_mode: ViewportToolMode::EditVector,
+                                    swipe_divider_x: None,
+                                    edit_handles: &handles,
+                                    edit_draw_crosshair: self.ed.tool()
+                                        != VectorEditTool::SelectAndEdit,
+                                },
+                            );
+                            self.vp.clear_hud_rects();
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            if let Some(ev) = emitted {
+                match ev {
+                    ViewportEvent::EditVectorClick { point, screen_pos } => {
+                        let _ = self.ed.handle_map_click(
+                            point,
+                            [screen_pos.x, screen_pos.y],
+                            100.0,
+                            &handles,
+                            &mut self.vm,
+                        );
+                    }
+                    ViewportEvent::EditVectorFinishDraft { final_point } => {
+                        let _ = self.ed.finish_draft_with_point(final_point, &mut self.vm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn click(&mut self, pos: egui::Pos2) {
+            self.step(0.10, vec![egui::Event::PointerMoved(pos)]);
+            self.step(
+                0.04,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            self.step(
+                0.04,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    let mut h = DrawHarness {
+        ctx,
+        screen,
+        vp,
+        cam,
+        vm,
+        ed,
+        time: 1.0,
+    };
+
+    // Settle layout.
+    h.step(0.04, Vec::new());
+
+    // 1. Place 3 corners via single clicks.
+    h.click(egui::pos2(540.0, 320.0));
+    h.click(egui::pos2(720.0, 320.0));
+    h.click(egui::pos2(720.0, 480.0));
+    assert_eq!(h.vm.table(layer_id).map_or(0, |t| t.len()), 0);
+
+    // 2. Move to brand-new 4th corner and double-click (even with 0.36s between clicks).
+    let p4 = egui::pos2(540.0, 480.0);
+    h.click(p4);
+    h.step(
+        0.32,
+        vec![egui::Event::PointerButton {
+            pos: p4,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    h.step(
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p4,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+
+    let table = h.vm.table(layer_id).expect("edited table");
+    assert_eq!(
+        table.len(),
+        1,
+        "FIRST double-click at brand-new 4th corner must commit polygon immediately"
+    );
+    let Some(GeoJsonGeometry::Polygon(poly)) = table.geometry(0) else {
+        panic!("expected committed Polygon geometry");
+    };
+    assert_eq!(
+        poly.exterior.points.len(),
+        4,
+        "committed polygon must contain all 4 distinct vertices"
+    );
+
+    // 3. Also verify single-frame batched double-click on brand-new 4th corner adds 4th vertex and commits!
+    h.ed.set_tool(VectorEditTool::DrawPolygon, &h.vm);
+    h.click(egui::pos2(600.0, 340.0));
+    h.click(egui::pos2(680.0, 340.0));
+    h.click(egui::pos2(680.0, 420.0));
+    let p4_batched = egui::pos2(600.0, 420.0);
+    h.step(0.10, vec![egui::Event::PointerMoved(p4_batched)]);
+    h.step(
+        0.04,
+        vec![
+            egui::Event::PointerButton {
+                pos: p4_batched,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: p4_batched,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: p4_batched,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: p4_batched,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let table2 = h.vm.table(layer_id).expect("edited table");
+    assert_eq!(
+        table2.len(),
+        2,
+        "batched single-frame double-click on brand-new 4th corner must commit polygon"
+    );
+    let Some(GeoJsonGeometry::Polygon(poly2)) = table2.geometry(1) else {
+        panic!("expected 2nd committed Polygon geometry");
+    };
+    assert_eq!(
+        poly2.exterior.points.len(),
+        4,
+        "batched double-click must include the 4th corner vertex before committing"
+    );
+}

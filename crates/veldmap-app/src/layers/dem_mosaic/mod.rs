@@ -506,6 +506,7 @@ impl DemMosaicLayerData {
         opacity: f32,
     ) -> SavedDemMosaicEntry {
         SavedDemMosaicEntry {
+            id: None,
             title,
             preset: Some(self.preset),
             custom_base_url: sanitize_dem_mosaic_base_url(

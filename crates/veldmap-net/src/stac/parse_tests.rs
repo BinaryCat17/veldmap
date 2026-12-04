@@ -340,3 +340,110 @@ fn build_search_payload_emits_fields_include_and_exclude_combinations() {
         })
     );
 }
+
+#[test]
+fn earthsearch_boa_offset_applied_normalizes_optical_reflectance_only() {
+    let make_feature = |id: &str, boa_applied: Option<bool>| {
+        let mut props = serde_json::json!({
+            "datetime": "2025-07-12T10:20:31Z",
+            "eo:cloud_cover": 8.5,
+            "s2:nodata_pixel_percentage": 14.25
+        });
+        if let Some(flag) = boa_applied {
+            props["earthsearch:boa_offset_applied"] = serde_json::json!(flag);
+        }
+        serde_json::json!({
+            "type": "Feature",
+            "id": id,
+            "collection": "sentinel-2-l2a",
+            "properties": props,
+            "assets": {
+                "red": {
+                    "href": "https://example.org/B04.tif",
+                    "roles": ["data", "reflectance"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "green": {
+                    "href": "https://example.org/B03.tif",
+                    "roles": ["data", "reflectance"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "blue": {
+                    "href": "https://example.org/B02.tif",
+                    "roles": ["data", "reflectance"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "nir": {
+                    "href": "https://example.org/B08.tif",
+                    "roles": ["data", "reflectance"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "scl": {
+                    "href": "https://example.org/SCL.tif",
+                    "roles": ["data", "scl"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "aot": {
+                    "href": "https://example.org/AOT.tif",
+                    "roles": ["data"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                },
+                "wvp": {
+                    "href": "https://example.org/WVP.tif",
+                    "roles": ["data"],
+                    "raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]
+                }
+            }
+        })
+    };
+
+    let json = serde_json::json!({
+        "type": "FeatureCollection",
+        "features": [
+            make_feature("ES_APPLIED_TRUE", Some(true)),
+            make_feature("ES_APPLIED_FALSE", Some(false)),
+            make_feature("PC_ABSENT", None),
+        ]
+    });
+    let parsed = parse_search_response(&json, "https://stac.example.org/v1/search").expect("parse");
+    assert_eq!(parsed.items.len(), 3);
+
+    let asset_offset = |item: &StacItem, key: &str| {
+        item.assets
+            .iter()
+            .find(|a| a.key == key)
+            .expect(key)
+            .raster_bands[0]
+            .offset
+    };
+
+    // 1. `earthsearch:boa_offset_applied: true` zeros `-0.1` on optical bands only.
+    let applied = &parsed.items[0];
+    assert_eq!(applied.nodata_percentage, Some(14.25));
+    for key in ["red", "green", "blue", "nir"] {
+        assert_eq!(
+            asset_offset(applied, key),
+            Some(0.0),
+            "optical band {key} must have duplicate -0.1 BOA offset zeroed"
+        );
+    }
+    for key in ["scl", "aot", "wvp"] {
+        assert_eq!(
+            asset_offset(applied, key),
+            Some(-0.1),
+            "non-reflectance asset {key} must remain untouched"
+        );
+    }
+
+    // 2. `earthsearch:boa_offset_applied: false` preserves `-0.1`.
+    let not_applied = &parsed.items[1];
+    for key in ["red", "green", "blue", "nir", "scl", "aot", "wvp"] {
+        assert_eq!(asset_offset(not_applied, key), Some(-0.1));
+    }
+
+    // 3. Absent `earthsearch:boa_offset_applied` (Planetary Computer / CDSE / raw ESA) preserves `-0.1`.
+    let absent = &parsed.items[2];
+    for key in ["red", "green", "blue", "nir", "scl", "aot", "wvp"] {
+        assert_eq!(asset_offset(absent, key), Some(-0.1));
+    }
+}

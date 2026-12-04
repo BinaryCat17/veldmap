@@ -196,6 +196,7 @@ fn hovering_already_selected_item_skips_highlight_rebuild() {
         self_href: None,
         datetime: None,
         cloud_cover: None,
+        nodata_percentage: None,
         platform: None,
         mgrs_tile: None,
         processing_level: None,

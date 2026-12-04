@@ -222,6 +222,8 @@ pub struct CatalogTickItem {
     pub collection: Option<String>,
     pub datetime: Option<String>,
     pub cloud_cover: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:nodata_pixel_percentage"]` (`0..=100`).
+    pub nodata_percentage: Option<f32>,
     pub platform: Option<String>,
     pub mgrs_tile: Option<String>,
     pub processing_level: Option<String>,
@@ -236,6 +238,7 @@ impl CatalogTickItem {
             collection: item.collection,
             datetime: item.datetime,
             cloud_cover: item.cloud_cover,
+            nodata_percentage: item.nodata_percentage,
             platform: item.platform,
             mgrs_tile: item.mgrs_tile,
             processing_level: item.processing_level,

@@ -59,18 +59,73 @@ pub(super) fn show_item_card(
             }
 
             let bands_expanded = state.is_item_bands_expanded(&item.id);
+            let true_color_recipe = item.recipes.iter().find(|r| {
+                r.recipe_id.eq_ignore_ascii_case("true_color")
+                    || r.short_label.eq_ignore_ascii_case("True Color")
+            });
             ui.horizontal_wrapped(|ui| {
-                if let Some(asset) = &item.preferred_cog
-                    && compact_button(ui, format!("Stream {}", asset.key))
-                        .on_hover_text("Stream primary Cloud-Optimized GeoTIFF asset")
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(asset) = &item.preferred_cog {
+                    let primary_lbl = if asset.key.eq_ignore_ascii_case("visual")
+                        || asset.key.eq_ignore_ascii_case("true_color")
+                    {
+                        "True Color".to_owned()
+                    } else {
+                        format!("Stream {}", asset.key)
+                    };
+                    if compact_button(ui, primary_lbl)
+                        .on_hover_text(format!(
+                            "Stream primary Cloud-Optimized GeoTIFF asset ({})",
+                            asset.key
+                        ))
+                        .clicked()
+                    {
+                        actions.push(StacUiAction::StreamCog(asset.to_stream_spec(
+                            format!("{} ({})", item.id, asset.key),
+                            StacCogAuthMode::FromSearchResult,
+                            item.self_href.clone(),
+                        )));
+                    }
+                } else if let Some(recipe) = true_color_recipe
+                    && compact_button(ui, "True Color")
+                        .on_hover_text(&recipe.tooltip)
                         .clicked()
                 {
-                    actions.push(StacUiAction::StreamCog(asset.to_stream_spec(
-                        format!("{} ({})", item.id, asset.key),
-                        StacCogAuthMode::FromSearchResult,
-                        item.self_href.clone(),
-                    )));
+                    actions.push(StacUiAction::OpenRecipe {
+                        title: format!("{} · {}", item.id, recipe.short_label),
+                        recipe_id: recipe.recipe_id.clone(),
+                        qa_schema: recipe.qa_schema.clone(),
+                        auth_mode: StacCogAuthMode::FromSearchResult,
+                        bands: recipe.bands.clone(),
+                        qa: recipe.qa.clone(),
+                    });
                 }
+
+                if !item.recipes.is_empty() {
+                    ui.menu_button(egui::RichText::new("Open as ▾").small(), |ui| {
+                        ui.set_min_width(156.0);
+                        for recipe in &item.recipes {
+                            if ui
+                                .button(&recipe.button_label)
+                                .on_hover_text(&recipe.tooltip)
+                                .clicked()
+                            {
+                                actions.push(StacUiAction::OpenRecipe {
+                                    title: format!("{} · {}", item.id, recipe.short_label),
+                                    recipe_id: recipe.recipe_id.clone(),
+                                    qa_schema: recipe.qa_schema.clone(),
+                                    auth_mode: StacCogAuthMode::FromSearchResult,
+                                    bands: recipe.bands.clone(),
+                                    qa: recipe.qa.clone(),
+                                });
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Open this scene as a spectral index or false-color composite");
+                }
+
                 if let Some(bounds) = item.zoom_bounds
                     && compact_button(ui, "Zoom")
                         .on_hover_text("Fly camera to scene footprint")
@@ -93,27 +148,6 @@ pub(super) fn show_item_card(
                     }
                 }
             });
-
-            if !item.recipes.is_empty() {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    for recipe in &item.recipes {
-                        if compact_button(ui, &recipe.button_label)
-                            .on_hover_text(&recipe.tooltip)
-                            .clicked()
-                        {
-                            actions.push(StacUiAction::OpenRecipe {
-                                title: format!("{} · {}", item.id, recipe.short_label),
-                                recipe_id: recipe.recipe_id.clone(),
-                                qa_schema: recipe.qa_schema.clone(),
-                                auth_mode: StacCogAuthMode::FromSearchResult,
-                                bands: recipe.bands.clone(),
-                                qa: recipe.qa.clone(),
-                            });
-                        }
-                    }
-                });
-            }
 
             if bands_expanded && !item.cog_assets.is_empty() {
                 ui.separator();

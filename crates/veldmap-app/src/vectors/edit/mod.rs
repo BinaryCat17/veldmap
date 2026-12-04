@@ -37,8 +37,9 @@ use self::persistence::evaluate_save_policy;
 
 pub(crate) use self::persistence::write_table_to_path;
 pub(crate) use self::types::{
-    EDIT_HANDLE_HIT_RADIUS_PT, EditAttributeField, EditGeometryMetrics, EditHandleKind,
-    EditSavePolicy, MAX_EDIT_UNDO_DEPTH, ProjectedEditHandle, VectorEditTool, VectorEditorSummary,
+    EDIT_HANDLE_HIT_RADIUS_PT, EDIT_SNAP_CLOSE_RADIUS_PT, EditAttributeField, EditGeometryMetrics,
+    EditHandleKind, EditSavePolicy, MAX_EDIT_UNDO_DEPTH, ProjectedEditHandle, VectorEditTool,
+    VectorEditorSummary,
 };
 
 #[derive(Clone, Debug)]
@@ -288,6 +289,12 @@ impl VectorEditSession {
                 false
             }
             VectorEditTool::DrawPolygon | VectorEditTool::DrawLine => {
+                if self.tool == VectorEditTool::DrawPolygon
+                    && self.draft_points.len() >= 3
+                    && Self::hit_test_snap_close(handles, screen_pos, EDIT_SNAP_CLOSE_RADIUS_PT)
+                {
+                    return self.finish_draft(vectors).is_ok();
+                }
                 if self.draft_points.last().is_some_and(|prev| {
                     (prev.lat - point.lat).abs() < 1e-12 && (prev.lon - point.lon).abs() < 1e-12
                 }) {
@@ -310,6 +317,7 @@ impl VectorEditSession {
                         EditHandleKind::Midpoint { insert_after } => {
                             return self.insert_midpoint(insert_after, vectors);
                         }
+                        EditHandleKind::DraftCloseAnchor => {}
                     }
                 }
                 // Otherwise select a feature inside the edited layer using `rstar`.
@@ -320,6 +328,32 @@ impl VectorEditSession {
                 true
             }
         }
+    }
+
+    /// Commit the active polygon or polyline draft as a new feature in the
+    /// edited layer, optionally appending `final_point` first when a
+    /// double-click landed on a brand-new final vertex not yet added by the
+    /// first click.
+    pub(crate) fn finish_draft_with_point(
+        &mut self,
+        final_point: Option<GeoPoint>,
+        vectors: &mut VectorManager,
+    ) -> Result<Option<usize>, String> {
+        if self.target_layer_id.is_none() {
+            return Ok(None);
+        }
+        if matches!(
+            self.tool,
+            VectorEditTool::DrawPolygon | VectorEditTool::DrawLine
+        ) && let Some(pt) = final_point
+            && pt.is_finite()
+            && !self.draft_points.last().is_some_and(|prev| {
+                (prev.lat - pt.lat).abs() < 1e-12 && (prev.lon - pt.lon).abs() < 1e-12
+            })
+        {
+            self.draft_points.push(pt);
+        }
+        self.finish_draft(vectors)
     }
 
     /// Commit the active polygon or polyline draft as a new feature in the
@@ -372,7 +406,9 @@ impl VectorEditSession {
     }
 
     /// Project interactive vertex and edge-midpoint handles of the active
-    /// feature onto logical viewport screen coordinates `[x_pt, y_pt]`.
+    /// feature (or the first-vertex snap-to-close anchor while drafting a
+    /// polygon with `>= 3` vertices) onto logical viewport screen coordinates
+    /// `[x_pt, y_pt]`.
     pub(crate) fn project_handles(
         &self,
         camera: &Camera,
@@ -380,19 +416,9 @@ impl VectorEditSession {
         aspect: f64,
         vectors: &VectorManager,
     ) -> Vec<ProjectedEditHandle> {
-        if !self.active || self.tool != VectorEditTool::SelectAndEdit {
+        if !self.active {
             return Vec::new();
         }
-        let Some(geom) = self.active_feature_geometry(vectors) else {
-            return Vec::new();
-        };
-        let Some((ring_pts, is_closed)) = geometry_primary_points(&geom) else {
-            return Vec::new();
-        };
-        if ring_pts.is_empty() {
-            return Vec::new();
-        }
-
         let [_, _, rect_w, rect_h] = viewport_rect;
         if !rect_w.is_finite()
             || !rect_h.is_finite()
@@ -406,6 +432,35 @@ impl VectorEditSession {
 
         let vp = camera.view_projection(aspect);
         let eye = camera.eye_ecef();
+
+        if self.tool == VectorEditTool::DrawPolygon {
+            if self.draft_points.len() >= 3
+                && let Some(first_pt) = self.draft_points.first().copied()
+                && let Some(pos) = project_geo_to_screen(first_pt, &vp, eye, viewport_rect)
+            {
+                return vec![ProjectedEditHandle {
+                    kind: EditHandleKind::DraftCloseAnchor,
+                    screen_pos: pos,
+                    selected: false,
+                    dragging: false,
+                }];
+            }
+            return Vec::new();
+        }
+
+        if self.tool != VectorEditTool::SelectAndEdit {
+            return Vec::new();
+        }
+        let Some(geom) = self.active_feature_geometry(vectors) else {
+            return Vec::new();
+        };
+        let Some((ring_pts, is_closed)) = geometry_primary_points(&geom) else {
+            return Vec::new();
+        };
+        if ring_pts.is_empty() {
+            return Vec::new();
+        }
+
         let dragging_vtx = self.active_drag.as_ref().map(|d| d.vertex_index);
 
         let mut handles = Vec::with_capacity(ring_pts.len() * 2);
@@ -473,9 +528,28 @@ impl VectorEditSession {
                         best_mid = Some((d2, h.kind));
                     }
                 }
+                EditHandleKind::DraftCloseAnchor => {}
             }
         }
         best_vertex.or(best_mid).map(|(_, kind)| kind)
+    }
+
+    /// Return `true` when `screen_pos` lies within `radius_pt` logical points
+    /// of a projected [`EditHandleKind::DraftCloseAnchor`] handle.
+    pub(crate) fn hit_test_snap_close(
+        handles: &[ProjectedEditHandle],
+        screen_pos: [f32; 2],
+        radius_pt: f32,
+    ) -> bool {
+        let r2 = radius_pt * radius_pt;
+        handles.iter().any(|h| {
+            if h.kind != EditHandleKind::DraftCloseAnchor {
+                return false;
+            }
+            let dx = h.screen_pos[0] - screen_pos[0];
+            let dy = h.screen_pos[1] - screen_pos[1];
+            dx * dx + dy * dy <= r2
+        })
     }
 
     /// Begin a handle-scoped vertex drag (does NOT mutate `FeatureTable` until

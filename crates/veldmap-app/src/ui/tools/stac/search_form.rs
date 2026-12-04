@@ -99,7 +99,7 @@ pub(super) fn show_search_form(
             .clicked()
         {
             actions.push(StacUiAction::Workspace(WorkspaceCommand::OpenSettings(
-                SettingsTab::StacCloud,
+                SettingsTab::StacCatalogs,
             )));
         }
     });
@@ -114,7 +114,7 @@ pub(super) fn show_search_form(
     if state.preset.is_custom() && !custom_ready {
         ui.colored_label(
             WARN_TEXT_COLOR,
-            egui::RichText::new("Configure a Custom STAC profile in Settings → STAC / Cloud.")
+            egui::RichText::new("Configure a Custom STAC profile in Settings → STAC Catalogs.")
                 .small(),
         );
     }

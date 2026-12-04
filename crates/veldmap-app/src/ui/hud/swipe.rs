@@ -4,24 +4,99 @@
 //! (`ui/shell.rs`) so there is never a duplicate floating bar + pill.
 
 use eframe::egui;
+use veldmap_core::expr::DiffSign;
 
+use crate::colormap::ColormapId;
 use crate::layers::{LayerId, LayerListEntry};
 use crate::ui::theme;
 
 use super::paint_hud_card;
 
-/// User action emitted by the unified Swipe Mode Pill.
+/// Sub-mode selectable in `Dates` Compare Mode on the unified Top-Center
+/// Compare Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompareDatesChoice {
+    Swipe,
+    Fade,
+    ScalarDiff,
+}
+
+/// Active `Dates` comparison sub-mode payload rendered inline on the Top-Center
+/// Compare Bar.
+#[derive(Clone, Debug)]
+pub(crate) enum CompareDatesMode {
+    Swipe {
+        left_label: String,
+        right_label: String,
+    },
+    Fade {
+        blend_t: f32,
+        date_a: String,
+        date_b: String,
+    },
+    ScalarDiff {
+        diff_sign: DiffSign,
+        colormap: ColormapId,
+        invert_colormap: bool,
+    },
+}
+
+impl CompareDatesMode {
+    pub(crate) const fn choice(&self) -> CompareDatesChoice {
+        match self {
+            Self::Swipe { .. } => CompareDatesChoice::Swipe,
+            Self::Fade { .. } => CompareDatesChoice::Fade,
+            Self::ScalarDiff { .. } => CompareDatesChoice::ScalarDiff,
+        }
+    }
+}
+
+/// Presentation-only payload rendered by the unified Top-Center Compare Bar
+/// (stays open across `Layers` Swipe, `Dates` Swipe, `Dates` Fade, and `Dates`
+/// Δ Diff so `Done` always exits Compare cleanly).
+#[derive(Clone, Debug)]
+pub(crate) enum CompareBarMode {
+    Layers {
+        left: Option<LayerId>,
+        right: Option<LayerId>,
+    },
+    Dates {
+        layer_id: LayerId,
+        is_catalog: bool,
+        supports_scalar_diff: bool,
+        supports_cross_fade: bool,
+        mode: CompareDatesMode,
+    },
+}
+
+/// User action emitted by the unified Top-Center Compare Bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SwipeHudAction {
     SetLeft(Option<LayerId>),
     SetRight(Option<LayerId>),
     SwitchToBetweenLayers,
     SwitchToIntraLayerEpochs(LayerId),
+    SetDatesMode {
+        layer_id: LayerId,
+        choice: CompareDatesChoice,
+    },
+    SetCrossFadeBlend {
+        layer_id: LayerId,
+        is_catalog: bool,
+        blend_t: f32,
+        commit: bool,
+    },
+    SetDiffColormap {
+        layer_id: LayerId,
+        is_catalog: bool,
+        colormap: ColormapId,
+        invert: bool,
+    },
     Swap,
     Close,
 }
 
-/// Presentation-only mode for the Swipe curtain badges and unified Mode Pill.
+/// Presentation-only mode for the split-screen Swipe curtain badges and PNG export.
 #[derive(Clone, Debug)]
 pub(crate) enum SwipeHudMode {
     BetweenLayers {
@@ -29,7 +104,6 @@ pub(crate) enum SwipeHudMode {
         right: Option<LayerId>,
     },
     IntraLayerEpochs {
-        layer_name: String,
         left_label: String,
         right_label: String,
     },

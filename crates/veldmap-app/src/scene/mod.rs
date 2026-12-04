@@ -37,9 +37,9 @@ use crate::export::{
 };
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadChannelClosed};
 use crate::layers::{
-    CrsOverride, CursorReadout, LayerId, LocalBandMathSpec, OpenOverlayRequest, OverlayEdit,
-    OverlayIoEvent, OverlayManager, OverlayManagerDeps, OverlayMutation, RemoteBandMathRequest,
-    RemoteCogRequest,
+    CatalogProviderRegistry, CrsOverride, CursorReadout, DEFAULT_CATALOG_PROVIDER_ID, LayerId,
+    LocalBandMathSpec, OpenOverlayRequest, OverlayEdit, OverlayIoEvent, OverlayManager,
+    OverlayManagerDeps, OverlayMutation, RemoteBandMathRequest, RemoteCogRequest,
 };
 use crate::measure::MeasureSession;
 use crate::omnibar::GeocoderController;
@@ -143,7 +143,7 @@ pub(crate) struct SceneState {
     decode_shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
     net: Option<Arc<NetContext>>,
-    catalog_provider: Option<Arc<dyn CatalogProvider>>,
+    catalog_providers: CatalogProviderRegistry,
     basemap: TileStreamManager,
     overlays: OverlayManager,
     tile_writer: Option<TileWriteWorker>,
@@ -218,8 +218,11 @@ impl SceneState {
             None => (None, None),
         };
 
+        let scene_clock = SceneClock::default();
+        let initial_gibs_date = scene_clock.active_date_iso();
         let basemap = TileStreamManager::new(TileStreamManagerDeps {
             config: basemap_config,
+            gibs_date: &initial_gibs_date,
             disk_cache: disk_cache.clone(),
             tile_writer: tile_write_handle.clone(),
             net: net.clone(),
@@ -235,7 +238,7 @@ impl SceneState {
         let analytics = AnalyticsController::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let geotiff_export =
             GeoTiffExportController::new(Arc::clone(&wakeup), decode_shutdown.clone());
-        let mut overlays = OverlayManager::new(OverlayManagerDeps {
+        let overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
             tile_writer: tile_write_handle,
@@ -258,20 +261,16 @@ impl SceneState {
         // Always construct `EarthSearchCatalogProvider` (with `client: None`
         // under `--offline` air-gap mode) so warm `catalog.sqlite3` pages
         // remain readable offline.
-        let catalog_provider: Option<Arc<dyn CatalogProvider>> =
-            Some(Arc::new(EarthSearchCatalogProvider::new(
+        let default_catalog_provider: Arc<dyn CatalogProvider> =
+            Arc::new(EarthSearchCatalogProvider::new(
                 net.as_ref().map(|ctx| StacClient::new(Arc::clone(ctx))),
                 EarthSearchCatalogConfig::default(),
                 catalog_cache_store.clone(),
-            )));
-        if let Some(ref provider) = catalog_provider {
-            overlays.attach_catalog_provider(Arc::clone(provider));
-        }
+            ));
 
-        let scene_clock = SceneClock::from_iso_date(basemap_config.gibs_date).unwrap_or_default();
         let vram_budget =
             VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
-        let scene = Self {
+        let mut scene = Self {
             offline_locked,
             offline_mode,
             scene_clock,
@@ -281,7 +280,7 @@ impl SceneState {
             decode_shutdown,
             decode_pool: Some(decode_pool),
             net,
-            catalog_provider,
+            catalog_providers: CatalogProviderRegistry::new(),
             basemap,
             overlays,
             tile_writer,
@@ -297,6 +296,7 @@ impl SceneState {
             scene_generation: 1,
             active_frame: None,
         };
+        scene.set_catalog_provider(default_catalog_provider);
         scene.sync_pinned_root_streams();
         Ok(scene)
     }
@@ -343,6 +343,30 @@ impl SceneState {
         }
         if outcome.evict_polar_revs {
             self.purge_stale_polar_caches();
+        }
+        if outcome.changed {
+            // Drop cached snapshot & old `carrier_keys` immediately so stale
+            // Pass-1 tiles from the previous basemap/scheme are never retained
+            // in `protected` during the next frame's `drain_tile_uploads`.
+            self.cached_snapshot = None;
+            // Purge non-polar bundled fallback tiles belonging to the inactive
+            // planetary scheme (e.g. WebMercator bundled fallback left over
+            // after switching from EOX to Geodetic BundledBlueMarble).
+            let stale_bundled_scheme = match self.basemap.quadtree_config().scheme {
+                veldmap_core::tile::GlobeScheme::Geodetic => {
+                    veldmap_core::tile::TileScheme::WebMercator
+                }
+                veldmap_core::tile::GlobeScheme::WebMercator => {
+                    veldmap_core::tile::TileScheme::Geodetic
+                }
+            };
+            let is_stale_bundled = |k: &veldmap_core::tile::TileKey| {
+                k.source == SourceId::BUNDLED_BASEMAP
+                    && k.decode_rev == 0
+                    && k.scheme == stale_bundled_scheme
+            };
+            self.gpu_tile_cache.remove_where(is_stale_bundled);
+            self.pending_uploads.clear_where(is_stale_bundled);
         }
         outcome.changed
     }
@@ -427,6 +451,20 @@ impl SceneState {
             self.mark_dirty();
         }
         clock_changed || basemap_changed || timelines_changed || mosaics_changed
+    }
+
+    /// Update the active Timeline browse window across live
+    /// `CatalogTemporalMosaic` layers for Priority-2 background tick
+    /// enrichment.
+    pub(crate) fn set_timeline_browse_window(
+        &mut self,
+        window: Option<(UtcDate, UtcDate)>,
+    ) -> bool {
+        let changed = self.overlays.sync_mosaics_browse_window(window);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
     }
 
     /// Update the global [`SceneClock`] temporal provenance mode (`SinglePass`
@@ -999,14 +1037,6 @@ impl SceneState {
         Ok(id)
     }
 
-    /// Toggle the independent Terrain Drape modifier on or off (lazily opening
-    /// zero-auth COP-DEM GLO-30 `Hillshade Multiply` when enabled).
-    pub(crate) fn set_terrain_drape_enabled(&mut self, enabled: bool) -> Option<LayerId> {
-        let (id, mutation) = self.overlays.set_terrain_drape_enabled(enabled);
-        let _ = self.apply_overlay_mutation(mutation);
-        id
-    }
-
     /// Queue a non-blocking vector layer open with explicit initial visibility,
     /// opacity, outline-only mode, persistent style, and optional restore token.
     pub(crate) fn begin_open_vector(&self, request: OpenVectorRequest<'_>) -> Result<(), String> {
@@ -1379,29 +1409,39 @@ impl SceneState {
             .vram_budget
             .sync_override(gpu_tile_cache_override_bytes, &mut self.gpu_tile_cache);
         let outcome = self.basemap.sync_settings(basemap_config);
-        let mut timelines_changed = false;
-        if basemap_config.active_basemap
-            == crate::storage::settings::BasemapSelection::NasaGibsViirs
-            && let Some(date) = UtcDate::parse_iso(basemap_config.gibs_date)
-            && self.scene_clock.set_active_date(date)
-        {
-            timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
-        }
         let basemap_changed = self.apply_basemap_evictions(outcome);
-        if basemap_changed || timelines_changed {
+        if basemap_changed {
+            self.cached_snapshot = None;
             self.mark_topology_changed();
         } else if gpu_changed {
             self.mark_dirty();
         }
-        basemap_changed || timelines_changed || gpu_changed
+        basemap_changed || gpu_changed
+    }
+
+    /// Register (or replace) the default [`CatalogProvider`]
+    /// (`"sentinel-2-l2a"`) across both [`SceneState`] and [`OverlayManager`].
+    pub(crate) fn set_catalog_provider(&mut self, provider: Arc<dyn CatalogProvider>) {
+        self.register_catalog_provider(DEFAULT_CATALOG_PROVIDER_ID, provider);
+    }
+
+    /// Register (or replace) a [`CatalogProvider`] under explicit sensor profile
+    /// identifier `id` across both [`SceneState`] and [`OverlayManager`].
+    pub(crate) fn register_catalog_provider(
+        &mut self,
+        id: impl Into<String>,
+        provider: Arc<dyn CatalogProvider>,
+    ) {
+        let key = id.into();
+        self.catalog_providers
+            .register(key.clone(), Arc::clone(&provider));
+        self.overlays.register_catalog_provider(key, provider);
     }
 
     /// Retry failed/offline live tile requests, drop in-memory catalog pages,
     /// and reconcile providers (called after Clear Disk Cache completes).
     pub(crate) fn on_disk_cache_cleared(&mut self) {
-        if let Some(provider) = &self.catalog_provider {
-            provider.clear_memory_cache();
-        }
+        self.catalog_providers.clear_memory_caches();
         self.retry_live_and_reconcile();
     }
 
@@ -1452,12 +1492,20 @@ impl SceneState {
         self.overlays.finish_shutdown();
         self.vectors.finish_shutdown();
         self.basemap.finish_shutdown();
-        if let Some(provider) = self.catalog_provider.take() {
+        if !self.catalog_providers.is_empty() {
+            let registered = self.catalog_providers.registered_ids();
             tracing::debug!(
-                provider_id = provider.provider_id(),
-                collection = provider.collection(),
-                "Released catalog provider during scene shutdown"
+                ?registered,
+                "Releasing registered catalog providers during scene shutdown"
             );
+            for (sensor_id, provider) in self.catalog_providers.clear() {
+                tracing::debug!(
+                    sensor_id = %sensor_id,
+                    provider_id = provider.provider_id(),
+                    collection = provider.collection(),
+                    "Released catalog provider during scene shutdown"
+                );
+            }
         }
         if let Some(net) = self.net.take() {
             net.shutdown();

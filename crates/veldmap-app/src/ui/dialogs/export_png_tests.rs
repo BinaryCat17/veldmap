@@ -19,6 +19,7 @@ fn export_png_modal_renders_finite_rect_and_emits_actions_at_both_viewports() {
             ..CartographicExportOptions::default()
         };
         let inputs = ExportPngWindowInputs {
+            viewport_px: Some((1280, 800)),
             has_colorbar: true,
             has_legend: true,
             has_kpi_table: true,
@@ -46,6 +47,14 @@ fn export_png_modal_renders_finite_rect_and_emits_actions_at_both_viewports() {
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
+            "Viewport size: 1280 × 800 px"
+        ));
+        assert!(!output_contains_text(
+            &settled.output.shapes,
+            "composited off the UI thread"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
             "AOI Zonal Summary"
         ));
 
@@ -67,6 +76,7 @@ fn export_png_modal_closed_returns_none_rect_and_switches_layout_mode() {
     let mut open = false;
     let mut options = CartographicExportOptions::default();
     let inputs = ExportPngWindowInputs {
+        viewport_px: Some((1280, 800)),
         has_colorbar: false,
         has_legend: false,
         has_kpi_table: false,

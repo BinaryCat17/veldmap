@@ -60,6 +60,12 @@ impl VeldmapApp {
         }
     }
 
+    pub(super) fn trigger_pick_fallback_font_dialog(&mut self, frame: &eframe::Frame) {
+        if let Err(err) = self.dialogs.spawn_pick_fallback_font(frame) {
+            self.set_status_notice(err.notice(DialogKind::Open).to_owned());
+        }
+    }
+
     pub(super) fn trigger_native_open_dialog(&mut self, frame: &eframe::Frame) {
         if let Err(DialogSpawnError::SpawnFailed) = self.dialogs.spawn_open_files(frame) {
             // Fallback to inline path prompt if spawning the dialog thread failed.
@@ -351,6 +357,11 @@ impl VeldmapApp {
                 },
                 FileDialogEvent::VectorLayerSaveCancelled => {
                     self.close_guard.clear_resume_after_save();
+                }
+                FileDialogEvent::FallbackFontPicked(path) => {
+                    self.panels
+                        .settings
+                        .set_draft_fallback_font_path(path.to_string_lossy().into_owned());
                 }
             }
         }

@@ -58,6 +58,8 @@ pub(crate) struct GeoTiffExportPreview {
     pub(crate) layer_id: LayerId,
     pub(crate) layer_name: String,
     pub(crate) description: String,
+    /// Optional physical unit string (e.g. `"m"` for elevation, `"°"` for slope).
+    pub(crate) units: Option<String>,
     pub(crate) crs_label: String,
     pub(crate) is_remote: bool,
     pub(crate) will_write_prj: bool,

@@ -5,7 +5,10 @@
 use veldmap_core::geo::GeoPoint;
 
 use crate::analytics::AnalyticsMode;
-use crate::layers::{CatalogMosaicCompareMode, LayerId, LayerSummaryKind, TimelineCompareMode};
+use crate::layers::{
+    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerId, LayerSummaryKind, OverlayEdit,
+    TimelineCompareMode, TimelineEdit,
+};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::scene::SceneState;
 use crate::stac::StacSession;
@@ -82,6 +85,42 @@ fn stop_editing_and_discard_empty_drawn_aoi(scene: &mut SceneState) {
     {
         let _ = scene.edit_vector(id, VectorEdit::Remove);
     }
+}
+
+/// Reset every `CatalogMosaic` and `Timeline` layer back to `Single` compare
+/// mode and clear `scene_clock.comparison()`.
+pub(super) fn exit_all_temporal_comparisons(scene: &mut SceneState) -> bool {
+    let comparing_ids: Vec<(LayerId, bool)> = scene
+        .overlays()
+        .layer_summaries_arc()
+        .iter()
+        .filter_map(|s| match &s.kind {
+            LayerSummaryKind::CatalogMosaic(cm)
+                if !matches!(cm.compare, CatalogMosaicCompareMode::Single) =>
+            {
+                Some((s.id, true))
+            }
+            LayerSummaryKind::Timeline(tl)
+                if !matches!(tl.compare, TimelineCompareMode::Single) =>
+            {
+                Some((s.id, false))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut changed = false;
+    for (id, is_catalog) in comparing_ids {
+        let edit = if is_catalog {
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::Single,
+            ))
+        } else {
+            OverlayEdit::Timeline(TimelineEdit::SetCompareMode(TimelineCompareMode::Single))
+        };
+        changed |= scene.edit_overlay(id, edit);
+    }
+    changed |= scene.clear_scene_clock_comparison();
+    changed
 }
 
 /// Deactivate intra-layer / between-layer swipe scene state and clear
@@ -216,6 +255,7 @@ impl VeldmapApp {
         );
         if keep != ViewportToolMode::Navigate {
             self.click_inspect_anchor = None;
+            self.panels.inspector.analytics.picking_pixel_point = false;
         }
         if keep != ViewportToolMode::EditVector {
             self.panels.vector_editor.attributes_open = false;
@@ -241,6 +281,53 @@ impl VeldmapApp {
             .edit_overlay(layer_id, crate::layers::OverlayEdit::SetVisible(true));
     }
 
+    /// Return `true` when Compare Mode is active (either split-screen Swipe
+    /// curtain OR dual-epoch `Fade` / `Δ Diff` with pinned `scene_clock` dates).
+    pub(super) fn is_compare_mode_active(&self) -> bool {
+        if self.swipe.is_active() {
+            return true;
+        }
+        if self.scene.scene_clock().comparison().is_none() {
+            return false;
+        }
+        self.scene
+            .overlays()
+            .layer_summaries_arc()
+            .iter()
+            .any(|s| match &s.kind {
+                LayerSummaryKind::CatalogMosaic(cm) => {
+                    !matches!(cm.compare, CatalogMosaicCompareMode::Single)
+                }
+                LayerSummaryKind::Timeline(tl) => {
+                    !matches!(tl.compare, TimelineCompareMode::Single)
+                }
+                _ => false,
+            })
+    }
+
+    /// Hide the split-screen swipe curtain while keeping pinned `Dates` A/B
+    /// comparison intact (used when switching `Dates` → `Fade` or `Δ Diff`).
+    pub(super) fn deactivate_swipe_curtain_preserving_dates(&mut self) {
+        self.swipe.deactivate();
+        self.restore_tracker.clear_pending_swipe();
+        self.viewport.cancel_swipe_drag();
+    }
+
+    /// Exit Compare Mode cleanly across `Layers` Swipe, `Dates` Swipe, `Dates`
+    /// Fade, and `Dates` Δ Diff, clearing pinned and suspended comparison dates.
+    pub(super) fn exit_compare_mode(&mut self) -> bool {
+        let mut changed = self.swipe.is_active();
+        self.swipe.deactivate();
+        self.restore_tracker.clear_pending_swipe();
+        self.viewport.cancel_swipe_drag();
+        changed |= exit_all_temporal_comparisons(&mut self.scene);
+        self.suspended_compare_dates = None;
+        if changed {
+            self.persist_session_snapshot(false, &[]);
+        }
+        changed
+    }
+
     /// Reset transient viewport tools and floating panel/picker errors without
     /// persisting an intermediate `session.json` snapshot.
     pub(super) fn reset_transient_tools(&mut self) {
@@ -252,6 +339,7 @@ impl VeldmapApp {
         self.panels.crs_picker.close();
         self.restore_tracker.clear_pending_swipe();
         self.swipe.reset();
+        self.suspended_compare_dates = None;
     }
 
     /// Single transition point enforcing mutual exclusion between `Navigate`,
@@ -264,7 +352,11 @@ impl VeldmapApp {
     ) {
         self.teardown_exclusive_tools_except(tool, true);
         match tool {
-            ViewportToolMode::Navigate => {}
+            ViewportToolMode::Navigate => {
+                if self.is_compare_mode_active() {
+                    let _ = self.exit_compare_mode();
+                }
+            }
             ViewportToolMode::DrawAoiBox => {
                 self.draw_aoi_active = true;
             }
@@ -352,10 +444,10 @@ impl VeldmapApp {
         self.panels.vector_editor.invalidate_drafts();
     }
 
-    /// Toggle split-screen swipe mode cleanly via unified tool transitions.
+    /// Toggle Compare / Split-Screen Swipe mode cleanly via unified transitions.
     pub(super) fn toggle_swipe_tool(&mut self) {
-        if self.swipe.is_active() {
-            self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        if self.is_compare_mode_active() {
+            let _ = self.exit_compare_mode();
         } else {
             self.set_viewport_tool(ViewportToolMode::Swipe, None);
         }
@@ -376,17 +468,35 @@ impl VeldmapApp {
         self.set_draw_aoi_active(!self.draw_aoi_active);
     }
 
+    /// Return `true` when Inspector → Analytics → 1D Pixel has armed direct
+    /// map point picking.
+    pub(super) fn is_pixel_pick_armed(&self) -> bool {
+        self.panels.inspector.open
+            && self.panels.inspector.tab == InspectorTab::Analytics
+            && self.panels.inspector.analytics.mode == AnalyticsMode::PixelSeries
+            && self.panels.inspector.analytics.picking_pixel_point
+            && self.panels.inspector.analytics.selected_layer.is_some()
+    }
+
+    /// Open the Right Floating Inspector (auto-closing STAC Search so both
+    /// right-side docked panels remain mutually exclusive).
+    pub(super) fn open_inspector(&mut self) {
+        self.close_stac_dialog();
+        self.panels.inspector.open = true;
+    }
+
     /// Close the Right Floating Inspector and clear any transient analytics hover
     /// highlight on the globe.
     pub(super) fn close_inspector(&mut self) {
         self.panels.inspector.open = false;
+        self.panels.inspector.analytics.picking_pixel_point = false;
         self.scene.mutate_analytics(|a| a.clear_highlight());
     }
 
     /// Open the Right Inspector in Table mode targeting `layer_id`.
     pub(super) fn open_inspector_table_for_layer(&mut self, layer_id: VectorLayerId) {
         let prev_tab = self.panels.inspector.tab;
-        self.panels.inspector.open = true;
+        self.open_inspector();
         self.panels.inspector.tab = InspectorTab::Table;
         self.panels.inspector.table_vector_id = Some(layer_id);
         if prev_tab != InspectorTab::Table {
@@ -408,7 +518,7 @@ impl VeldmapApp {
     /// `vector_id`, and sync vector choropleth colors if switching tabs.
     pub(super) fn open_analytics_zonal(&mut self, vector_id: Option<VectorLayerId>) {
         let prev_tab = self.panels.inspector.tab;
-        self.panels.inspector.open = true;
+        self.open_inspector();
         self.panels.inspector.tab = InspectorTab::Analytics;
         self.panels.inspector.analytics.mode = AnalyticsMode::ZonalAoi;
         if let Some(id) = vector_id {
@@ -423,7 +533,7 @@ impl VeldmapApp {
     /// `(layer_id, point)` and kick off the background pixel scan.
     pub(super) fn open_analytics_pixel(&mut self, layer_id: LayerId, point: GeoPoint) {
         let prev_tab = self.panels.inspector.tab;
-        self.panels.inspector.open = true;
+        self.open_inspector();
         self.panels.inspector.tab = InspectorTab::Analytics;
         self.panels.inspector.analytics.mode = AnalyticsMode::PixelSeries;
         self.panels.inspector.analytics.selected_layer = Some(layer_id);
@@ -444,18 +554,18 @@ impl VeldmapApp {
 
     /// Open the Float32 GeoTIFF export modal, keeping an in-flight export
     /// progress view intact or pre-selecting `preferred_layer` (defaulting to
-    /// the topmost loaded raster layer).
+    /// the topmost visible analytical optical/scalar raster over DEMs).
     pub(super) fn open_export_geotiff(&mut self, preferred_layer: Option<LayerId>) {
         if self.scene.geotiff_export().progress().is_some() {
             self.panels.export_geotiff.open = true;
         } else {
             let aois = self.scene.vectors().polygon_aoi_options();
+            let summaries = self.scene.overlays().layer_summaries_arc();
+            let entries = self.scene.overlays().layer_list_entries();
             let target_layer = preferred_layer.or_else(|| {
-                self.scene
-                    .overlays()
-                    .layer_list_entries()
-                    .last()
-                    .map(|l| l.id)
+                crate::ui::dialogs::export_geotiff::preferred_default_geotiff_layer(
+                    &summaries, &entries,
+                )
             });
             self.scene.clear_geotiff_export_outcome();
             self.panels
@@ -485,11 +595,15 @@ impl VeldmapApp {
     }
 
     /// Clear transient Cloud/STAC interaction modes (AOI drag, live drag
-    /// preview, hovered footprint highlight) whenever closing the STAC dialog
-    /// so orbit navigation and highlights never stick.
+    /// preview, hovered footprint highlight, and search footprint overlays)
+    /// whenever closing the STAC panel so orbit navigation and globe overlays
+    /// never stick.
     pub(super) fn cleanup_stac_transient_modes(&mut self) {
         self.deactivate_draw_aoi();
-        self.scene.mutate_stac(|s| s.set_hovered(None));
+        self.scene.mutate_stac(|s| {
+            let _ = s.set_hovered(None);
+            let _ = s.clear_results();
+        });
     }
 
     pub(super) fn open_layers_panel(&mut self) {
@@ -511,6 +625,7 @@ impl VeldmapApp {
     pub(super) fn open_data_tool(&mut self, tool: DataToolKind) {
         match tool {
             DataToolKind::StacSearch => {
+                self.close_inspector();
                 self.panels.stac_dialog_open = true;
             }
             DataToolKind::BandMathBuilder => {

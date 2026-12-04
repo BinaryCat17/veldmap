@@ -33,7 +33,7 @@ use super::band_math_card::{
 };
 use super::catalog_mosaic::{
     CatalogCompareSalts, catalog_mosaic_calm_status, mosaic_lenses_for_profile,
-    show_catalog_mosaic_cloud_slider, show_catalog_mosaic_compare_style_controls,
+    show_catalog_mosaic_compare_style_controls,
 };
 use super::style_controls::{
     show_categorical_controls, show_nodata_override_controls, show_relief_controls_body,
@@ -118,49 +118,48 @@ fn show_local_band_role_overrides(
         return;
     }
     let ll: &LocalLensSummary = &single.local_lens;
-    ui.separator();
-    ui.label(
-        egui::RichText::new("Multispectral Band Roles")
-            .small()
-            .strong(),
-    );
-    for &role_key in OPTICAL_BAND_ROLES {
-        let role_label = band_role_display_name(role_key);
-        let current_band = ll
-            .resolved_roles
-            .iter()
-            .find(|(r, _)| r == role_key)
-            .map(|(_, k)| *k);
-        let selected_text = current_band
-            .and_then(|k| {
-                band_choices
+    egui::CollapsingHeader::new(egui::RichText::new("Band Roles").small())
+        .id_salt(("local_band_roles", layer_id))
+        .default_open(false)
+        .show(ui, |ui| {
+            for &role_key in OPTICAL_BAND_ROLES {
+                let role_label = band_role_display_name(role_key);
+                let current_band = ll
+                    .resolved_roles
                     .iter()
-                    .find(|(bk, _)| *bk == k)
-                    .map(|(_, lbl)| lbl.as_str())
-            })
-            .unwrap_or("Unassigned");
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(role_label).small());
-            egui::ComboBox::from_id_salt(("local_role_override", layer_id, role_key))
-                .selected_text(egui::RichText::new(selected_text).small())
-                .width(126.0)
-                .show_ui(ui, |ui| {
-                    for (bk, lbl) in &band_choices {
-                        let sel = current_band == Some(*bk);
-                        if ui.selectable_label(sel, lbl).clicked() && !sel {
-                            actions.push(LayerUiAction::SetLocalBandRoleOverride {
-                                id: layer_id,
-                                override_entry: LocalBandRoleOverride {
-                                    role: role_key.to_owned(),
-                                    band: *bk,
-                                    band_name: None,
-                                },
-                            });
-                        }
-                    }
+                    .find(|(r, _)| r == role_key)
+                    .map(|(_, k)| *k);
+                let selected_text = current_band
+                    .and_then(|k| {
+                        band_choices
+                            .iter()
+                            .find(|(bk, _)| *bk == k)
+                            .map(|(_, lbl)| lbl.as_str())
+                    })
+                    .unwrap_or("Unassigned");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(role_label).small());
+                    egui::ComboBox::from_id_salt(("local_role_override", layer_id, role_key))
+                        .selected_text(egui::RichText::new(selected_text).small())
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for (bk, lbl) in &band_choices {
+                                let sel = current_band == Some(*bk);
+                                if ui.selectable_label(sel, lbl).clicked() && !sel {
+                                    actions.push(LayerUiAction::SetLocalBandRoleOverride {
+                                        id: layer_id,
+                                        override_entry: LocalBandRoleOverride {
+                                            role: role_key.to_owned(),
+                                            band: *bk,
+                                            band_name: None,
+                                        },
+                                    });
+                                }
+                            }
+                        });
                 });
+            }
         });
-    }
 }
 
 fn show_local_lens_selector(
@@ -205,7 +204,7 @@ fn show_local_lens_selector(
                 }
                 for recipe_id in &ll.available_recipe_ids {
                     let label = find_product_recipe(recipe_id)
-                        .map(|r| r.short_label)
+                        .map(|r| r.label)
                         .unwrap_or_else(|| recipe_id.clone());
                     let active = ll
                         .active_recipe_id
@@ -233,12 +232,99 @@ fn show_local_lens_selector(
     });
 }
 
-fn show_raster_header_row(
+fn show_raster_overflow_menu(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
     actions: &mut Vec<LayerUiAction>,
 ) {
     let id = layer.id;
+    let menu_btn = egui::RichText::new("⋯")
+        .small()
+        .strong()
+        .color(theme::TEXT_MUTED);
+    ui.menu_button(menu_btn, |ui| {
+        ui.set_min_width(188.0);
+        let has_crs_override = matches!(
+            &layer.kind,
+            LayerSummaryKind::SingleRaster(s) if s.has_crs_override
+        );
+        let crs_tag = if has_crs_override {
+            format!("CRS: {} (override)", layer.crs_label)
+        } else {
+            format!("CRS: {}", layer.crs_label)
+        };
+        ui.label(
+            egui::RichText::new(crs_tag)
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+        if !layer.sample_info.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("Data: {}", layer.sample_info))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+        ui.separator();
+
+        if let Some(bounds) = layer.footprint
+            && ui.button("Zoom to Extent").clicked()
+        {
+            actions.push(LayerUiAction::ZoomToExtent(bounds));
+            ui.close();
+        }
+        if ui
+            .button("Export Float32 GeoTIFF…")
+            .on_hover_text("Export scientific Float32 GeoTIFF preserving CRS and masks")
+            .clicked()
+        {
+            actions.push(LayerUiAction::Workspace(
+                WorkspaceCommand::OpenExportGeoTiff(Some(id)),
+            ));
+            ui.close();
+        }
+        if let LayerSummaryKind::SingleRaster(single) = &layer.kind
+            && !layer.is_remote
+        {
+            if single.can_override_crs
+                && ui
+                    .button("CRS Override…")
+                    .on_hover_text("Override CRS or custom Transverse Mercator parameters")
+                    .clicked()
+            {
+                actions.push(LayerUiAction::OpenCrsPicker(id, layer.name.clone()));
+                ui.close();
+            }
+            if ui
+                .add_enabled(!single.reloading, egui::Button::new("Reload"))
+                .on_hover_text("Reload from disk (bypass local tile cache)")
+                .clicked()
+            {
+                actions.push(LayerUiAction::ReloadBypassCache(id));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Remove").clicked() {
+            actions.push(LayerUiAction::edit_raster(id, OverlayEdit::Remove));
+            ui.close();
+        }
+    })
+    .response
+    .on_hover_text("Layer actions & info");
+}
+
+fn show_raster_header_row(
+    ui: &mut egui::Ui,
+    layer: &LayerSummary,
+    has_non_drape_above: bool,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    let id = layer.id;
+    let is_terrain_drape = matches!(
+        &layer.kind,
+        LayerSummaryKind::DemMosaic(dm) if dm.terrain_drape
+    );
     let mut hover_tip = layer
         .remote_url
         .clone()
@@ -314,56 +400,50 @@ fn show_raster_header_row(
         },
         |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_button_sized(
-                ui,
-                IconKind::Close,
-                CARD_ICON_BTN_PT,
-                false,
-                true,
-                "Remove layer",
-            )
-            .clicked()
-            {
-                actions.push(LayerUiAction::edit_raster(id, OverlayEdit::Remove));
-            }
-            if let Some(bounds) = layer.footprint
-                && icon_button_sized(
+            show_raster_overflow_menu(ui, layer, actions);
+            if is_terrain_drape {
+                egui::Frame::NONE
+                    .fill(theme::INPUT_WELL_BG)
+                    .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Draped on top")
+                                .font(egui::FontId::proportional(10.0))
+                                .color(theme::TEXT_MUTED),
+                        );
+                    })
+                    .response
+                    .on_hover_text("Terrain relief drapes above imagery layers");
+            } else {
+                if icon_button_sized(
                     ui,
-                    IconKind::Zoom,
+                    IconKind::ChevronDown,
                     CARD_ICON_BTN_PT,
                     false,
-                    true,
-                    "Zoom to layer extent",
+                    layer.can_move_down,
+                    "Move layer down",
                 )
                 .clicked()
-            {
-                actions.push(LayerUiAction::ZoomToExtent(bounds));
-            }
-            if icon_button_sized(
-                ui,
-                IconKind::ChevronDown,
-                CARD_ICON_BTN_PT,
-                false,
-                layer.can_move_down,
-                "Move layer down",
-            )
-            .clicked()
-                && layer.can_move_down
-            {
-                actions.push(LayerUiAction::edit_raster(id, OverlayEdit::MoveDown));
-            }
-            if icon_button_sized(
-                ui,
-                IconKind::ChevronUp,
-                CARD_ICON_BTN_PT,
-                false,
-                layer.can_move_up,
-                "Move layer up",
-            )
-            .clicked()
-                && layer.can_move_up
-            {
-                actions.push(LayerUiAction::edit_raster(id, OverlayEdit::MoveUp));
+                    && layer.can_move_down
+                {
+                    actions.push(LayerUiAction::edit_raster(id, OverlayEdit::MoveDown));
+                }
+                let effective_can_move_up = layer.can_move_up && has_non_drape_above;
+                if icon_button_sized(
+                    ui,
+                    IconKind::ChevronUp,
+                    CARD_ICON_BTN_PT,
+                    false,
+                    effective_can_move_up,
+                    "Move layer up",
+                )
+                .clicked()
+                    && effective_can_move_up
+                {
+                    actions.push(LayerUiAction::edit_raster(id, OverlayEdit::MoveUp));
+                }
             }
         },
     );
@@ -394,8 +474,25 @@ fn show_raster_status_and_inline_controls(
             } else {
                 theme::TEXT_MUTED
             };
-            ui.label(egui::RichText::new(calm_text).small().color(color))
-                .on_hover_text(telemetry_tip);
+            if cm.too_coarse {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(calm_text).small().color(color))
+                            .truncate(),
+                    )
+                    .on_hover_text(&telemetry_tip);
+                    if compact_button(ui, "Zoom in")
+                        .on_hover_text("Fly smoothly to 10 m Sentinel-2 streaming altitude")
+                        .clicked()
+                    {
+                        actions.push(LayerUiAction::ZoomInToLayer(id));
+                    }
+                });
+            } else {
+                ui.label(egui::RichText::new(calm_text).small().color(color))
+                    .on_hover_text(telemetry_tip);
+            }
 
             if cm.last_error.is_some() || cm.failed_scenes > 0 {
                 ui.horizontal(|ui| {
@@ -433,7 +530,7 @@ fn show_raster_status_and_inline_controls(
                     .show_ui(ui, |ui| {
                         for lens in mosaic_lenses_for_profile(cm.sensor_profile_id.as_deref()) {
                             let active = cm.lens == lens;
-                            let lbl = lens.label();
+                            let lbl = lens.menu_label();
                             if ui.selectable_label(active, lbl).clicked() && !active {
                                 actions.push(LayerUiAction::edit_raster(
                                     id,
@@ -451,8 +548,25 @@ fn show_raster_status_and_inline_controls(
             } else {
                 theme::TEXT_MUTED
             };
-            ui.label(egui::RichText::new(calm_text).small().color(color))
-                .on_hover_text(telemetry_tip);
+            if dm.too_coarse {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(calm_text).small().color(color))
+                            .truncate(),
+                    )
+                    .on_hover_text(&telemetry_tip);
+                    if compact_button(ui, "Zoom in")
+                        .on_hover_text("Fly smoothly to 30 m COP-DEM streaming altitude")
+                        .clicked()
+                    {
+                        actions.push(LayerUiAction::ZoomInToLayer(id));
+                    }
+                });
+            } else {
+                ui.label(egui::RichText::new(calm_text).small().color(color))
+                    .on_hover_text(telemetry_tip);
+            }
 
             if dm.failed_geocells > 0 {
                 ui.horizontal(|ui| {
@@ -588,7 +702,7 @@ fn show_raster_status_and_inline_controls(
     }
 }
 
-fn show_raster_adjust_section(
+fn show_raster_style_section(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
     actions: &mut Vec<LayerUiAction>,
@@ -604,6 +718,7 @@ fn show_raster_adjust_section(
 
     match &layer.kind {
         LayerSummaryKind::SingleRaster(single) => {
+            show_single_raster_band_selector(ui, id, "style_band_sel", 148.0, single, actions);
             if let Some(ref lens_bm) = single.local_lens.style {
                 show_band_math_controls_with_options(
                     ui,
@@ -624,6 +739,18 @@ fn show_raster_adjust_section(
             } else if let Some(cat) = single.categorical {
                 show_categorical_controls(ui, id, cat, actions);
             }
+            show_nodata_override_controls(
+                ui,
+                id,
+                single.nodata_override,
+                single.source_nodata,
+                single.scientific.is_none()
+                    && single.relief.is_none()
+                    && single.categorical.is_none(),
+                actions,
+                OverlayEdit::SingleRaster,
+            );
+            show_local_band_role_overrides(ui, id, single, actions);
         }
         LayerSummaryKind::CatalogMosaic(cm) => {
             let is_scalar_diff = cm.has_clock_comparison
@@ -645,10 +772,13 @@ fn show_raster_adjust_section(
                     id,
                     &cm.band_math,
                     !is_scalar_diff,
-                    false,
+                    true,
                     actions,
                     |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e)),
                 );
+            } else if cm.band_math.has_qa {
+                let mut wrap = |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e));
+                show_qa_mask_controls(ui, id, &cm.band_math, actions, &mut wrap);
             }
         }
         LayerSummaryKind::BandMath(bm) => {
@@ -666,126 +796,25 @@ fn show_raster_adjust_section(
     }
 }
 
-fn show_raster_overrides_section(
-    ui: &mut egui::Ui,
-    layer: &LayerSummary,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    let id = layer.id;
-    let has_crs_override = matches!(
-        &layer.kind,
-        LayerSummaryKind::SingleRaster(s) if s.has_crs_override
-    );
-    let crs_tag = if has_crs_override {
-        format!("CRS: {} (override)", layer.crs_label)
-    } else {
-        format!("CRS: {}", layer.crs_label)
-    };
-    ui.small(crs_tag);
-    if !layer.sample_info.is_empty() {
-        ui.small(format!("Data: {}", layer.sample_info));
-    }
-
-    match &layer.kind {
-        LayerSummaryKind::SingleRaster(single) => {
-            show_single_raster_band_selector(ui, id, "ov_band_sel", 148.0, single, actions);
-            show_local_band_role_overrides(ui, id, single, actions);
-            show_nodata_override_controls(
-                ui,
-                id,
-                single.nodata_override,
-                single.source_nodata,
-                single.scientific.is_none()
-                    && single.relief.is_none()
-                    && single.categorical.is_none(),
-                actions,
-                OverlayEdit::SingleRaster,
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if !layer.is_remote
-                    && single.can_override_crs
-                    && ui
-                        .small_button("CRS Override…")
-                        .on_hover_text("Override CRS or custom Transverse Mercator parameters")
-                        .clicked()
-                {
-                    actions.push(LayerUiAction::OpenCrsPicker(id, layer.name.clone()));
-                }
-                if !layer.is_remote
-                    && ui
-                        .add_enabled(!single.reloading, egui::Button::new("Reload").small())
-                        .on_hover_text("Reload from disk (bypass local tile cache)")
-                        .clicked()
-                {
-                    actions.push(LayerUiAction::ReloadBypassCache(id));
-                }
-            });
-        }
-        LayerSummaryKind::CatalogMosaic(cm) => {
-            show_catalog_mosaic_cloud_slider(ui, id, "ov_cm_cc", cm.max_cloud_cover, actions);
-            if cm.band_math.has_qa {
-                let mut wrap = |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e));
-                show_qa_mask_controls(ui, id, &cm.band_math, actions, &mut wrap);
-            }
-        }
-        LayerSummaryKind::Timeline(tl) => {
-            if let Some(ref bm) = tl.band_math
-                && bm.has_qa
-            {
-                let mut wrap = |e| OverlayEdit::Timeline(crate::layers::TimelineEdit::BandMath(e));
-                show_qa_mask_controls(ui, id, bm, actions, &mut wrap);
-            }
-        }
-        LayerSummaryKind::BandMath(bm) => {
-            for input in &bm.inputs {
-                ui.label(
-                    egui::RichText::new(format!("{}: {}", input.slot_name, input.label))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-            }
-        }
-        LayerSummaryKind::DemMosaic(_) => {}
-    }
-
-    ui.add_space(4.0);
-    if ui
-        .small_button("Export Float32 GeoTIFF…")
-        .on_hover_text("Export scientific Float32 GeoTIFF preserving CRS and masks")
-        .clicked()
-    {
-        actions.push(LayerUiAction::Workspace(
-            WorkspaceCommand::OpenExportGeoTiff(Some(id)),
-        ));
-    }
-}
-
 /// Render a unified Raster layer card (`SingleRaster`, `CatalogMosaic`,
 /// `BandMath`, `Timeline`, or `DemMosaic`).
 pub(super) fn show_raster_card(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
+    has_non_drape_above: bool,
     actions: &mut Vec<LayerUiAction>,
 ) {
     ui.push_id(("unified_raster_card", layer.id), |ui| {
         elevated_card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            show_raster_header_row(ui, layer, actions);
+            show_raster_header_row(ui, layer, has_non_drape_above, actions);
             show_raster_status_and_inline_controls(ui, layer, actions);
 
-            egui::CollapsingHeader::new(egui::RichText::new("Adjust").small())
-                .id_salt(("layer_adjust", layer.id))
+            egui::CollapsingHeader::new(egui::RichText::new("Style").small())
+                .id_salt(("layer_style", layer.id))
                 .default_open(false)
                 .show(ui, |ui| {
-                    show_raster_adjust_section(ui, layer, actions);
-                });
-
-            egui::CollapsingHeader::new(egui::RichText::new("Overrides").small())
-                .id_salt(("layer_overrides", layer.id))
-                .default_open(false)
-                .show(ui, |ui| {
-                    show_raster_overrides_section(ui, layer, actions);
+                    show_raster_style_section(ui, layer, actions);
                 });
         });
     });
@@ -868,31 +897,52 @@ pub(super) fn show_vector_card(
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if icon_button_sized(
-                        ui,
-                        IconKind::Close,
-                        CARD_ICON_BTN_PT,
-                        false,
-                        true,
-                        "Remove vector layer",
-                    )
-                    .clicked()
-                    {
-                        actions.push(LayerUiAction::edit_vector(id, VectorEdit::Remove));
-                    }
-                    if let Some(bounds) = vec_layer.footprint
-                        && icon_button_sized(
-                            ui,
-                            IconKind::Zoom,
-                            CARD_ICON_BTN_PT,
-                            false,
-                            true,
-                            "Zoom to vector extent",
-                        )
-                        .clicked()
-                    {
-                        actions.push(LayerUiAction::ZoomToExtent(bounds));
-                    }
+                    let menu_btn = egui::RichText::new("⋯")
+                        .small()
+                        .strong()
+                        .color(theme::TEXT_MUTED);
+                    ui.menu_button(menu_btn, |ui| {
+                        ui.set_min_width(180.0);
+                        let crs = vec_layer
+                            .source_crs_label
+                            .as_deref()
+                            .unwrap_or("EPSG:4326 (WGS84)");
+                        ui.label(
+                            egui::RichText::new(format!("CRS: {crs}"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if let Some(warn) = vec_layer.datum_warning.as_deref() {
+                            ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(warn).small());
+                        }
+                        ui.separator();
+                        if let Some(bounds) = vec_layer.footprint
+                            && ui.button("Zoom to Extent").clicked()
+                        {
+                            actions.push(LayerUiAction::ZoomToExtent(bounds));
+                            ui.close();
+                        }
+                        if vec_layer.has_polygons
+                            && ui
+                                .button("Use as STAC AOI")
+                                .on_hover_text(
+                                    "Use this polygon layer as the STAC Catalog search AOI",
+                                )
+                                .clicked()
+                        {
+                            actions.push(LayerUiAction::Workspace(
+                                WorkspaceCommand::UseVectorAsStacAoi(id),
+                            ));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Remove").clicked() {
+                            actions.push(LayerUiAction::edit_vector(id, VectorEdit::Remove));
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Vector layer actions & info");
                 },
             );
             if toggle_visible {
@@ -913,7 +963,11 @@ pub(super) fn show_vector_card(
                     .small()
                     .color(theme::TEXT_MUTED),
                 );
-                if vec_layer.is_dirty || vec_layer.format == VectorFormatKind::DrawnAoi {
+                let show_unsaved = match vec_layer.format {
+                    VectorFormatKind::DrawnAoi => vec_layer.feature_count > 0,
+                    _ => vec_layer.is_dirty,
+                };
+                if show_unsaved {
                     let badge = ui
                         .add(
                             egui::Button::new(
@@ -994,8 +1048,8 @@ pub(super) fn show_vector_card(
                 });
             });
 
-            egui::CollapsingHeader::new(egui::RichText::new("Adjust").small())
-                .id_salt(("vec_adjust", id))
+            egui::CollapsingHeader::new(egui::RichText::new("Style").small())
+                .id_salt(("vec_style", id))
                 .default_open(false)
                 .show(ui, |ui| {
                     if let Some((opacity, commit)) =
@@ -1017,30 +1071,6 @@ pub(super) fn show_vector_card(
                         }
                     }
                     show_style_and_label_controls(ui, vec_layer, actions);
-                });
-
-            egui::CollapsingHeader::new(egui::RichText::new("Overrides").small())
-                .id_salt(("vec_overrides", id))
-                .default_open(false)
-                .show(ui, |ui| {
-                    let crs = vec_layer
-                        .source_crs_label
-                        .as_deref()
-                        .unwrap_or("EPSG:4326 (WGS84)");
-                    ui.small(format!("CRS: {crs}"));
-                    if let Some(warn) = vec_layer.datum_warning.as_deref() {
-                        ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(warn).small());
-                    }
-                    if vec_layer.has_polygons
-                        && ui
-                            .small_button("Use as STAC Search AOI")
-                            .on_hover_text("Use this polygon layer as the STAC Catalog search AOI")
-                            .clicked()
-                    {
-                        actions.push(LayerUiAction::Workspace(
-                            WorkspaceCommand::UseVectorAsStacAoi(id),
-                        ));
-                    }
                 });
         });
     });
@@ -1099,22 +1129,29 @@ pub(super) fn show_xyz_overlay_card(
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if icon_button_sized(
-                        ui,
-                        IconKind::Close,
-                        CARD_ICON_BTN_PT,
-                        false,
-                        true,
-                        "Remove custom tile overlay",
-                    )
-                    .clicked()
-                    {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Remove,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
+                    let menu_btn = egui::RichText::new("⋯")
+                        .small()
+                        .strong()
+                        .color(theme::TEXT_MUTED);
+                    ui.menu_button(menu_btn, |ui| {
+                        ui.set_min_width(156.0);
+                        ui.label(
+                            egui::RichText::new(format!("Max zoom: z≤{}", ov.max_level))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.separator();
+                        if ui.button("Remove").clicked() {
+                            actions.push(LayerUiAction::EditXyzOverlay {
+                                id: ov.id,
+                                edit: XyzOverlayEdit::Remove,
+                                persist: EditPersist::OnChange,
+                            });
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Overlay actions & info");
                     let can_down = idx > 0;
                     if icon_button_sized(
                         ui,
@@ -1203,8 +1240,8 @@ pub(super) fn show_xyz_overlay_card(
                 }
             });
 
-            egui::CollapsingHeader::new(egui::RichText::new("Adjust").small())
-                .id_salt(("xyz_adjust", ov.id.0))
+            egui::CollapsingHeader::new(egui::RichText::new("Style").small())
+                .id_salt(("xyz_style", ov.id.0))
                 .default_open(false)
                 .show(ui, |ui| {
                     if let Some((opacity, commit)) =

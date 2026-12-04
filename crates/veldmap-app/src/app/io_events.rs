@@ -31,13 +31,8 @@ impl VeldmapApp {
         newly_opened_paths: &mut Vec<PathBuf>,
         session_changed: &mut bool,
     ) {
-        let is_local = params.local_path.is_some();
-        if is_local {
+        if params.restore_id.is_none() {
             self.panels.layers.on_layer_opened();
-            if params.restore_id.is_none() {
-                self.open_layers_panel();
-            }
-        } else if params.restore_id.is_none() && !self.panels.layers_open {
             self.open_layers_panel();
         }
 

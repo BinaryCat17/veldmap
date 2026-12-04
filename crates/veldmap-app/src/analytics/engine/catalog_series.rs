@@ -365,7 +365,12 @@ fn discover_and_hydrate_series(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let (Some(provider), Some(net)) = (target.ctx.catalog_provider(), target.ctx.net()) else {
+    let (Some(provider), Some(net)) = (
+        target
+            .ctx
+            .catalog_provider(plan.sensor_profile_id.as_deref()),
+        target.ctx.net(),
+    ) else {
         return Ok(None);
     };
     if net.is_offline() || mgrs_tiles.is_empty() {
@@ -526,7 +531,12 @@ fn discover_and_hydrate_diff_endpoints(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let (Some(provider), Some(net)) = (target.ctx.catalog_provider(), target.ctx.net()) else {
+    let (Some(provider), Some(net)) = (
+        target
+            .ctx
+            .catalog_provider(plan.sensor_profile_id.as_deref()),
+        target.ctx.net(),
+    ) else {
         return Ok(None);
     };
     if net.is_offline() || mgrs_tiles.is_empty() {
@@ -701,8 +711,15 @@ fn eval_catalog_mosaic_pixel_stack(
     })
 }
 
-fn can_discover_live_series(target: &EvalLayerTarget<AnalyticsTargetKind>) -> bool {
-    target.ctx.catalog_provider().is_some() && target.ctx.net().is_some_and(|n| !n.is_offline())
+fn can_discover_live_series(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    plan: &CatalogMosaicSeriesPlan,
+) -> bool {
+    target
+        .ctx
+        .catalog_provider(plan.sensor_profile_id.as_deref())
+        .is_some()
+        && target.ctx.net().is_some_and(|n| !n.is_offline())
 }
 
 fn empty_catalog_fallback_error(scope_noun: &str, can_discover: bool) -> String {
@@ -732,7 +749,7 @@ pub(super) fn run_catalog_mosaic_pixel_series(
     reject_slope_metric(metric)?;
     let qa_mask_bits = explicit_qa_mask_bits(series);
 
-    let can_discover = can_discover_live_series(target);
+    let can_discover = can_discover_live_series(target, series);
     let mgrs_tiles: Vec<String> = wgs84_to_mgrs_tile(point.lat, point.lon)
         .into_iter()
         .collect();
@@ -998,7 +1015,7 @@ fn run_catalog_mosaic_zonal_diff(
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<ZonalSeriesResult, String> {
-    let can_discover = can_discover_live_series(target);
+    let can_discover = can_discover_live_series(target, series);
     let mut owned_a: Vec<CatalogMosaicEvalScene> = Vec::new();
     let mut owned_b: Vec<CatalogMosaicEvalScene> = Vec::new();
     let mut label_a = eval
@@ -1161,7 +1178,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
         );
     }
 
-    let can_discover = can_discover_live_series(target);
+    let can_discover = can_discover_live_series(target, series);
     let discovered = if can_discover {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
         discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel, on_progress)?

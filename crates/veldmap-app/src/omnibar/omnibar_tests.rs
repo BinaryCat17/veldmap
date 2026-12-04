@@ -324,3 +324,57 @@ fn omnibar_tier_badges_builtin_gazetteer_count_and_geocoder_attribution_formatti
         "Results via online geocoder"
     );
 }
+
+#[test]
+fn omnibar_latin_first_aliases_and_city_fly_to_altitude_cap() {
+    use super::{CITY_PLACE_MAX_FLY_TO_HEIGHT_M, format_gazetteer_alt_names};
+
+    // Latin query suppresses non-Latin (e.g. Cyrillic) aliases and avoids repeating primary name.
+    assert_eq!(
+        format_gazetteer_alt_names("Цюрих; Zurich; Züri", "Zurich", "Zurich"),
+        Some("Züri".to_owned())
+    );
+    assert_eq!(
+        format_gazetteer_alt_names("Цюрих; Zurich", "Zürich", "Zurich"),
+        Some("Zurich".to_owned())
+    );
+    assert_eq!(
+        format_gazetteer_alt_names("Цюрих; Zurich", "Zurich", "Zurich"),
+        None
+    );
+
+    // Non-Latin query retains and prioritizes matching non-Latin alias.
+    let cyr_fmt = format_gazetteer_alt_names("Rostov; Ростов-на-Дону", "Rostov-on-Don", "Ростов")
+        .expect("cyrillic alias");
+    assert!(
+        cyr_fmt.starts_with("Ростов-на-Дону"),
+        "expected Cyrillic match first, got {cyr_fmt}"
+    );
+
+    // Built-in gazetteer lookup for "Zurich" produces Latin-clean subtitle and <= 22 km altitude cap.
+    let mut controller = OmnibarController::new();
+    let mut vectors = build_test_vector_manager();
+    let hits = controller.update_local("Zurich", &[], &vectors);
+    let zurich = hits
+        .iter()
+        .find(|s| s.tier == OmnibarTier::OfflineGazetteer)
+        .expect("Zurich gazetteer hit");
+    assert!(
+        !zurich.subtitle.contains('Ц'),
+        "Latin query 'Zurich' must not display Cyrillic alias in subtitle: {}",
+        zurich.subtitle
+    );
+    match &zurich.target {
+        OmnibarTarget::Coordinates {
+            max_height_m: Some(cap),
+            ..
+        } => {
+            assert_eq!(*cap, CITY_PLACE_MAX_FLY_TO_HEIGHT_M);
+            assert!(*cap <= 25_000.0);
+        }
+        other => panic!("expected Coordinates target with altitude cap, got {other:?}"),
+    }
+
+    vectors.begin_shutdown();
+    vectors.finish_shutdown();
+}

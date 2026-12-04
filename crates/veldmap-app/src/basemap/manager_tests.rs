@@ -46,6 +46,7 @@ impl BasemapTestHarness {
         );
         let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: storage.settings().basemap_config(),
+            gibs_date: "2024-07-01",
             disk_cache: storage.disk_cache(),
             tile_writer: None,
             net: Some(Arc::clone(&net)),
@@ -80,6 +81,7 @@ impl BasemapTestHarness {
         );
         let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: settings.basemap_config(),
+            gibs_date: "2024-07-01",
             disk_cache: None,
             tile_writer: None,
             net: Some(Arc::clone(&net)),
@@ -154,8 +156,8 @@ fn ellipsoid_only_avoids_bundled_decode_and_invalid_configs_fall_back() {
     storage.mutate_settings(|s| {
         *s = initial.clone();
         s.active_basemap = BasemapSelection::NasaGibsViirs;
-        s.gibs_date = "2024-02-30".to_owned();
     });
+    let _ = h.manager.sync_gibs_date("2024-02-30");
     let outcome = h.manager.sync_settings(storage.settings().basemap_config());
     assert!(outcome.changed);
     assert_eq!(outcome.evict_source, None);
@@ -202,6 +204,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
     );
     let mut manager = TileStreamManager {
         active_basemap: BasemapSelection::EoxSentinel2Cloudless,
+        gibs_date: "2024-07-01".to_owned(),
         bundled_provider,
         live_pipeline: None,
         live_pipeline_error: Some("simulated TLS init failure".to_owned()),
@@ -552,6 +555,7 @@ fn runtime_offline_startup_keeps_live_spec_gated_and_preserves_warm_cache_across
 
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
+        gibs_date: "2024-07-01",
         disk_cache: None,
         tile_writer: None,
         net: Some(Arc::clone(&net)),
@@ -828,6 +832,7 @@ fn runtime_offline_to_online_while_streaming_paused_preserves_pause_and_reports_
     let net = Arc::new(NetContext::new(cfg).expect("net context"));
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
+        gibs_date: "2024-07-01",
         disk_cache: None,
         tile_writer: None,
         net: Some(Arc::clone(&net)),
@@ -893,4 +898,93 @@ fn runtime_offline_to_online_while_streaming_paused_preserves_pause_and_reports_
     decode_pool.shutdown();
     manager.finish_shutdown();
     net.shutdown();
+}
+
+#[test]
+fn pass1_switch_to_bundled_blue_marble_preserves_pass2_xyz_keys_and_seeds_geodetic_roots() {
+    use super::super::policy::PASS2_XYZ_DECODE_REV;
+
+    let mut h = BasemapTestHarness::with_storage("pass1_switch_bundled", None);
+    let storage = h.storage.as_mut().expect("storage");
+
+    // 1. Start on live WebMercator EOX Sentinel-2 Cloudless and attach a visible Pass-2 XYZ overlay.
+    storage.mutate_settings(|s| s.active_basemap = BasemapSelection::EoxSentinel2Cloudless);
+    let to_eox = h.manager.sync_settings(storage.settings().basemap_config());
+    assert!(to_eox.changed);
+    let eox_source = h.manager.active_source();
+    assert_ne!(eox_source, SourceId::BUNDLED_BASEMAP);
+    assert_eq!(h.manager.quadtree_config().scheme, GlobeScheme::WebMercator);
+    let _ov_id = h.manager.add_xyz_overlay(
+        XyzOverlayOpenSpec {
+            profile_name: None,
+            name: "Pass2 Labels".to_owned(),
+            url_template: "https://tiles.example.org/labels/{z}/{x}/{y}.png".to_owned(),
+            tms_flip_y: false,
+            max_level: 8,
+            attribution: "Mock".to_owned(),
+            visible: true,
+            opacity: 0.85,
+        },
+        &storage.settings().xyz,
+    );
+    let ov_source = h.manager.xyz_overlays[0]
+        .active_spec
+        .as_ref()
+        .expect("active pass-2 spec")
+        .source_id();
+
+    // Populate one Pass-1 live key and one Pass-2 XYZ overlay key in `wanted_live`.
+    let pass1_key = source_tile_key(
+        eox_source,
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 2,
+            x: 1,
+            y: 1,
+        },
+    );
+    let mut pass2_key = source_tile_key(
+        ov_source,
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 3,
+            x: 2,
+            y: 3,
+        },
+    );
+    pass2_key.decode_rev = PASS2_XYZ_DECODE_REV;
+    h.manager.wanted_live.insert(pass1_key);
+    h.manager.wanted_live.insert(pass2_key);
+
+    // 2. Switch Pass-1 basemap to BundledBlueMarble (Geodetic).
+    storage.mutate_settings(|s| s.active_basemap = BasemapSelection::BundledBlueMarble);
+    let to_bundled = h.manager.sync_settings(storage.settings().basemap_config());
+    assert!(to_bundled.changed);
+    assert_eq!(to_bundled.evict_source, Some(eox_source));
+    assert_eq!(h.manager.active_source(), SourceId::BUNDLED_BASEMAP);
+    assert_eq!(h.manager.quadtree_config().scheme, GlobeScheme::Geodetic);
+
+    // Pass-1 EOX key must be removed from wanted_live, while Pass-2 XYZ key survives intact!
+    assert!(
+        !h.manager.wanted_live.contains(&pass1_key),
+        "stale Pass-1 EOX key must be removed from wanted_live"
+    );
+    assert!(
+        h.manager.wanted_live.contains(&pass2_key),
+        "Pass-2 XYZ overlay key must be preserved across Pass-1 basemap transitions"
+    );
+
+    // Newly seeded Geodetic bundled roots (z=0 Geodetic + PolarCap) must already be tracked in `wanted_bundled`.
+    assert!(
+        h.manager
+            .wanted_bundled
+            .iter()
+            .any(|k| k.scheme == TileScheme::Geodetic && k.level == 0)
+            && h.manager.wanted_bundled.iter().all(|k| matches!(
+                k.scheme,
+                TileScheme::Geodetic | TileScheme::PolarCap { .. }
+            ) && k.level == 0),
+        "switching to Geodetic BundledBlueMarble must immediately track Geodetic + PolarCap root keys in wanted_bundled: {:?}",
+        h.manager.wanted_bundled
+    );
 }

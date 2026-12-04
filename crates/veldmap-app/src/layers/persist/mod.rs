@@ -1,7 +1,7 @@
 //! Canonical tagged `v1` persisted raster layer entries (`local_raster`,
 //! `remote_cog`, `band_math`, `timeline`, `dem_mosaic`, `catalog_mosaic`) and
-//! [`OverlayLayer`] projection methods shared by `session.json`, portable
-//! `.veldmap.json` project files, and `sites.json`.
+//! [`OverlayLayer`] projection methods shared by `session.json` and portable
+//! `.veldmap.json` project files.
 
 mod band_math;
 mod catalog_mosaic;
@@ -195,6 +195,7 @@ impl SavedLayerEntry {
         style: Option<&LayerStyleSpec>,
     ) -> Self {
         Self::LocalRaster(SavedLocalRasterEntry {
+            id: None,
             path,
             visible,
             opacity,
@@ -202,6 +203,39 @@ impl SavedLayerEntry {
             style: style.cloned(),
             local_lens: None,
         })
+    }
+
+    /// Return the stable persisted layer ID, if assigned.
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self {
+            Self::LocalRaster(e) => e.id.as_deref(),
+            Self::RemoteCog(e) => e.id.as_deref(),
+            Self::BandMath(e) => e.id.as_deref(),
+            Self::Timeline(e) => e.id.as_deref(),
+            Self::DemMosaic(e) => e.id.as_deref(),
+            Self::CatalogMosaic(e) => e.id.as_deref(),
+        }
+    }
+
+    fn id_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Self::LocalRaster(e) => &mut e.id,
+            Self::RemoteCog(e) => &mut e.id,
+            Self::BandMath(e) => &mut e.id,
+            Self::Timeline(e) => &mut e.id,
+            Self::DemMosaic(e) => &mut e.id,
+            Self::CatalogMosaic(e) => &mut e.id,
+        }
+    }
+
+    /// Assign (or clear) this layer's stable persisted ID, normalizing
+    /// whitespace-only IDs to `None`.
+    pub(crate) fn set_id(&mut self, id: Option<String>) {
+        *self.id_mut() = id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
 
     pub(crate) fn display_name(&self) -> String {
@@ -254,6 +288,12 @@ impl SavedLayerEntry {
     }
 
     pub(crate) fn sanitize(&mut self) -> bool {
+        let cleaned_id = self
+            .id()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        *self.id_mut() = cleaned_id;
         match self {
             Self::LocalRaster(e) => e.sanitize(),
             Self::RemoteCog(e) => e.sanitize(),
@@ -315,6 +355,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => Some(match asset.origin() {
                 LayerOrigin::Local { path } => {
                     SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
+                        id: None,
                         path: path.clone(),
                         visible: self.is_visible(),
                         opacity: self.opacity(),
@@ -325,6 +366,7 @@ impl OverlayLayer {
                 }
                 LayerOrigin::Remote { meta, .. } => {
                     SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+                        id: None,
                         remote: meta.to_saved_ref(),
                         title: self.name().to_owned(),
                         visible: self.is_visible(),
@@ -336,6 +378,7 @@ impl OverlayLayer {
             }),
             LayerKind::BandMath(bm) => {
                 Some(SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
+                    id: None,
                     title: self.name().to_owned(),
                     visible: self.is_visible(),
                     opacity: self.opacity(),
@@ -364,6 +407,7 @@ impl OverlayLayer {
             ))),
             LayerKind::CatalogMosaic(cm) => Some(SavedLayerEntry::CatalogMosaic(Box::new(
                 SavedCatalogMosaicEntry {
+                    id: None,
                     title: self.name().to_owned(),
                     sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
                     lens: Some(cm.lens().clone()),

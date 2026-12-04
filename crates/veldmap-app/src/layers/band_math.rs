@@ -699,6 +699,17 @@ impl BandMathStyle {
         }
     }
 
+    pub(super) fn set_default_rgb_range(&mut self, min: [f64; 3], max: [f64; 3]) {
+        if min.iter().all(|v| v.is_finite())
+            && max.iter().all(|v| v.is_finite())
+            && (0..3).all(|i| max[i] > min[i])
+        {
+            self.rgb_min = min;
+            self.rgb_max = max;
+            self.default_rgb_range = (min, max);
+        }
+    }
+
     pub(super) fn reset_stretch(&mut self) -> bool {
         if self.mode.is_scalar() {
             let (lo, hi) = self.default_scalar_range;

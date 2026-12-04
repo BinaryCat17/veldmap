@@ -32,16 +32,25 @@ use super::discover_cache::DiscoverCache;
 use super::planner::{
     CatalogCascadeDecision, CatalogMosaicLens, CatalogSceneOpenSpec, CatalogStreamKind,
     DEFAULT_MOSAIC_MAX_CLOUD_COVER, MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE,
-    SceneProvenance, SettleDebouncer, months_for_temporal_query, normalize_mgrs_code,
-    plan_catalog_cascade, resolve_stac_item_open_plan, select_scenes_for_mgrs_tile,
-    visible_mgrs_tiles_for_camera,
+    SceneProvenance, SettleDebouncer, composite_stack_cap_for_visible_tiles,
+    months_for_cached_scene_selection, months_for_temporal_query, normalize_mgrs_code,
+    plan_catalog_cascade, resolve_stac_item_open_plan, select_scenes_for_mgrs_tile_with_cap,
+    viewport_geo_bbox_for_camera, visible_mgrs_tiles_for_camera,
 };
 
 /// Maximum concurrently open catalog scenes retained in [`AsyncSlotCache`].
-pub(crate) const MAX_OPEN_CATALOG_SCENES: usize = 12;
+pub(crate) const MAX_OPEN_CATALOG_SCENES: usize = 24;
 
 /// Maximum cached Tier-1 `(mgrs_tile, month)` discovery pages retained in memory.
-const MAX_DISCOVER_CACHE_ENTRIES: usize = 256;
+const MAX_DISCOVER_CACHE_ENTRIES: usize = 512;
+
+/// Maximum additional background months prefetched for Priority-2 timeline tick
+/// enrichment on the center MGRS tile so panning never bursts STAC requests.
+const MAX_PRIORITY2_PREFETCH_MONTHS: usize = 3;
+
+/// Earliest Sentinel-2 L2A archive year accepted for automatic Priority-2
+/// timeline tick enrichment.
+const MIN_ARCHIVE_PREFETCH_YEAR: i32 = 2017;
 
 /// Maximum cached Tier-2 hydrated [`StacItem`] records retained in memory so
 /// lens switches (`True Color <-> NDVI <-> NBR`) reuse metadata without extra
@@ -144,6 +153,7 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) has_last_error: bool,
     pub(in crate::layers) discovered_ticks_digest: u64,
     pub(in crate::layers) winning_center_date: Option<UtcDate>,
+    pub(in crate::layers) no_clear_imagery: bool,
 }
 
 /// Presentation-only summary DTO for a live [`CatalogTemporalMosaic`] layer.
@@ -153,6 +163,7 @@ pub(crate) struct CatalogMosaicSummary {
     pub(crate) lens: CatalogMosaicLens,
     pub(crate) active_stream_kind: Option<CatalogStreamKind>,
     pub(crate) too_coarse: bool,
+    pub(crate) viewport_mpp: f64,
     pub(crate) required_mpp: f64,
     pub(crate) visible_mgrs_count: usize,
     pub(crate) max_tiles: usize,
@@ -174,6 +185,10 @@ pub(crate) struct CatalogMosaicSummary {
     /// Acquisition date of the winning (clearest, highest-priority) scene in
     /// the closest-to-center visible MGRS tile, if any.
     pub(crate) winning_center_date: Option<UtcDate>,
+    /// `true` when discovery for the center MGRS tile has completed, the layer
+    /// is at streaming zoom, and no clear scene is available on the active date
+    /// (zero matching scenes or all center scenes fully cloud-covered).
+    pub(crate) no_clear_imagery: bool,
     pub(crate) band_math: BandMathSummary,
     pub(crate) diff_colormap: ColormapId,
     pub(crate) diff_invert_colormap: bool,
@@ -184,6 +199,7 @@ pub(crate) struct CatalogMosaicSummary {
 
 /// Pending Tier-1 discovery job emitted by [`CatalogTemporalMosaic::take_pending_work`].
 pub(in crate::layers) struct PendingCatalogDiscover {
+    pub(in crate::layers) sensor_profile_id: Option<String>,
     pub(in crate::layers) mgrs_tile: String,
     pub(in crate::layers) month: YearMonth,
     pub(in crate::layers) allow_network: bool,
@@ -193,6 +209,7 @@ pub(in crate::layers) struct PendingCatalogDiscover {
 /// Pending Tier-2 batched item hydration job emitted by
 /// [`CatalogTemporalMosaic::take_pending_work`].
 pub(in crate::layers) struct PendingCatalogHydrate {
+    pub(in crate::layers) sensor_profile_id: Option<String>,
     pub(in crate::layers) seq: u64,
     pub(in crate::layers) item_ids: Vec<String>,
     pub(in crate::layers) cancel: CancelToken,
@@ -214,6 +231,15 @@ pub(in crate::layers) struct CatalogMosaicPendingWork {
     pub(in crate::layers) discovers: Vec<PendingCatalogDiscover>,
     pub(in crate::layers) hydrates: Vec<PendingCatalogHydrate>,
     pub(in crate::layers) scene_opens: Vec<PendingCatalogSceneOpen>,
+}
+
+/// Two-tier Tier-1 discovery page key batch separating blocking active-date
+/// viewport pages (`priority1`) from center-tile browse-window enrichment
+/// (`priority2`).
+#[derive(Default)]
+struct TieredDiscoverKeys {
+    priority1: Vec<(String, YearMonth)>,
+    priority2: Vec<(String, YearMonth)>,
 }
 
 /// Target scene reference planned for one epoch of a [`CatalogTemporalMosaic`].
@@ -243,8 +269,10 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     max_cloud_cover: f32,
     compare: CatalogMosaicCompareMode,
     clock_snapshot: SceneClock,
+    browse_window: Option<(UtcDate, UtcDate)>,
     debouncer: SettleDebouncer,
     last_viewport_mpp: f64,
+    viewport_bbox: Option<[f64; 4]>,
     last_decision: CatalogCascadeDecision,
     visible_mgrs: Vec<String>,
     active_stream_kind: Option<CatalogStreamKind>,
@@ -303,8 +331,10 @@ impl CatalogTemporalMosaic {
             max_cloud_cover: req.max_cloud_cover.clamp(0.0, 100.0),
             compare: CatalogMosaicCompareMode::Single,
             clock_snapshot: clock,
+            browse_window: None,
             debouncer: SettleDebouncer::new(MOSAIC_SETTLE_DEBOUNCE),
             last_viewport_mpp: f64::INFINITY,
+            viewport_bbox: None,
             last_decision: CatalogCascadeDecision::TooCoarse {
                 viewport_mpp: f64::INFINITY,
                 visible_mgrs_count: 0,
@@ -432,6 +462,20 @@ impl CatalogTemporalMosaic {
         }
         self.debouncer.bypass_debounce();
         self.recompute_planned_scenes();
+        true
+    }
+
+    /// Update the active Timeline browse window `(browse_start, browse_end)`
+    /// used for Priority-2 background tick enrichment on the center MGRS tile.
+    pub(in crate::layers) fn set_browse_window(
+        &mut self,
+        window: Option<(UtcDate, UtcDate)>,
+    ) -> bool {
+        let normalized = window.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        if self.browse_window == normalized {
+            return false;
+        }
+        self.browse_window = normalized;
         true
     }
 
@@ -624,6 +668,7 @@ impl CatalogTemporalMosaic {
         let settled = match &decision {
             CatalogCascadeDecision::TooCoarse { .. } => {
                 self.visible_mgrs.clear();
+                self.viewport_bbox = None;
                 self.active_stream_kind = None;
                 self.planned_epoch_a.clear();
                 self.planned_epoch_b.clear();
@@ -632,6 +677,7 @@ impl CatalogTemporalMosaic {
             }
             CatalogCascadeDecision::Stream { kind, visible_mgrs } => {
                 self.visible_mgrs = visible_mgrs.clone();
+                self.viewport_bbox = viewport_geo_bbox_for_camera(camera, width_px, height_px);
                 self.active_stream_kind = Some(kind.clone());
                 self.recompute_planned_scenes();
                 self.debouncer.observe_and_check_settled(
@@ -712,27 +758,85 @@ impl CatalogTemporalMosaic {
         }
     }
 
-    fn needed_discover_keys(&self) -> Vec<(String, YearMonth)> {
+    /// Compute two-tier Tier-1 discovery page keys:
+    /// - **Priority 1 (blocking render)**: Active target month(s) for ALL
+    ///   `visible_mgrs` (and Epoch A months when comparing).
+    /// - **Priority 2 (background timeline tick enrichment)**: Up to
+    ///   [`MAX_PRIORITY2_PREFETCH_MONTHS`] (3) additional months inside the
+    ///   active Timeline browse window for the **center MGRS tile ONLY**
+    ///   (`visible_mgrs.first()`).
+    fn needed_discover_keys_tiered(&self) -> TieredDiscoverKeys {
         if self.visible_mgrs.is_empty() || self.active_stream_kind.is_none() {
-            return Vec::new();
+            return TieredDiscoverKeys::default();
         }
         let mode = self.clock_snapshot.mode();
         let (date_a, date_b) = self.target_dates();
-        let mut months = months_for_temporal_query(date_b, mode);
+        let mut p1_months = months_for_temporal_query(date_b, mode);
         if let Some(da) = date_a {
             for m in months_for_temporal_query(da, mode) {
-                if !months.contains(&m) {
-                    months.push(m);
+                if !p1_months.contains(&m) {
+                    p1_months.push(m);
                 }
             }
         }
-        let mut out = Vec::with_capacity(self.visible_mgrs.len() * months.len());
+        let mut priority1 = Vec::with_capacity(self.visible_mgrs.len() * p1_months.len());
         for tile in &self.visible_mgrs {
-            for &month in &months {
-                out.push((tile.clone(), month));
+            for &month in &p1_months {
+                priority1.push((tile.clone(), month));
             }
         }
-        out
+
+        let mut priority2 = Vec::new();
+        if let (Some(center_tile), Some((b_start, b_end))) =
+            (self.visible_mgrs.first(), self.browse_window)
+        {
+            let min_archive = UtcDate::new(MIN_ARCHIVE_PREFETCH_YEAR, 1, 1).unwrap_or(b_start);
+            let today = UtcDate::today_utc();
+            let lo = b_start.min(b_end).max(min_archive);
+            let hi = b_start.max(b_end).min(today);
+            if lo <= hi {
+                let anchor = if date_b >= lo && date_b <= hi {
+                    date_b
+                } else {
+                    let half = hi.days_since(lo) / 2;
+                    lo.add_days(half)
+                };
+                let lo_idx = lo.year() * 12 + i32::from(lo.month() - 1);
+                let hi_idx = hi.year() * 12 + i32::from(hi.month() - 1);
+                let anchor_idx = anchor.year() * 12 + i32::from(anchor.month() - 1);
+                let min_idx = lo_idx.max(anchor_idx - 12);
+                let max_idx = hi_idx.min(anchor_idx + 12);
+
+                let mut candidates = Vec::new();
+                for idx in min_idx..=max_idx {
+                    let y = idx.div_euclid(12);
+                    if let Ok(m) = u8::try_from(idx.rem_euclid(12) + 1)
+                        && let Some(ym) = YearMonth::new(y, m)
+                        && !p1_months.contains(&ym)
+                    {
+                        candidates.push(ym);
+                    }
+                }
+
+                candidates.sort_by(|a, b| {
+                    let ia = a.year() * 12 + i32::from(a.month() - 1);
+                    let ib = b.year() * 12 + i32::from(b.month() - 1);
+                    (ia - anchor_idx)
+                        .abs()
+                        .cmp(&(ib - anchor_idx).abs())
+                        .then_with(|| b.cmp(a))
+                });
+                candidates.truncate(MAX_PRIORITY2_PREFETCH_MONTHS);
+                for ym in candidates {
+                    priority2.push((center_tile.clone(), ym));
+                }
+            }
+        }
+
+        TieredDiscoverKeys {
+            priority1,
+            priority2,
+        }
     }
 
     fn ticks_for_mgrs_tile(&self, tile: &str, months: &[YearMonth]) -> Vec<CatalogTickItem> {
@@ -758,9 +862,10 @@ impl CatalogTemporalMosaic {
         }
         let mode = self.clock_snapshot.mode();
         let (date_a, date_b) = self.target_dates();
+        let stack_cap = composite_stack_cap_for_visible_tiles(self.visible_mgrs.len());
 
         let build_for_date = |target_date: UtcDate| -> Vec<PlannedCatalogScene> {
-            let months = months_for_temporal_query(target_date, mode);
+            let months = months_for_cached_scene_selection(target_date, mode);
             let mut planned = Vec::new();
             let mut seen_ids = HashSet::new();
             // Iterate MGRS tiles farthest-to-nearest (reverse of `visible_mgrs`
@@ -769,12 +874,14 @@ impl CatalogTemporalMosaic {
             // cloud-fill passes first and the clearest pass last.
             for tile in self.visible_mgrs.iter().rev() {
                 let ticks = self.ticks_for_mgrs_tile(tile, &months);
-                let winners = select_scenes_for_mgrs_tile(
+                let winners = select_scenes_for_mgrs_tile_with_cap(
                     &ticks,
                     tile,
                     target_date,
                     mode,
                     self.max_cloud_cover,
+                    stack_cap,
+                    self.viewport_bbox,
                 );
                 for tick in winners {
                     if !seen_ids.insert(tick.id.clone()) {
@@ -801,7 +908,7 @@ impl CatalogTemporalMosaic {
 
     /// Cancel stale in-flight discovery/hydration/scene-open work and emit the
     /// next bounded batch of async work (honoring pan/zoom settle debounce and
-    /// `<= 2` concurrent `BandSet` / `<= 4` `Visual` scene open caps, ordered
+    /// `<= 3` concurrent `BandSet` / `<= 4` `Visual` scene open caps, ordered
     /// closest-to-center first).
     pub(in crate::layers) fn take_pending_work(
         &mut self,
@@ -831,8 +938,14 @@ impl CatalogTemporalMosaic {
 
         // 1. Cancel stale Tier-1 discoveries no longer needed and prune off-screen
         //    failed/offline markers so panning away & back cleanly retries.
-        let needed_pages = self.needed_discover_keys();
-        let needed_page_set: HashSet<(String, YearMonth)> = needed_pages.iter().cloned().collect();
+        let TieredDiscoverKeys {
+            priority1: p1_pages,
+            priority2: p2_pages,
+        } = self.needed_discover_keys_tiered();
+        let mut needed_page_set: HashSet<(String, YearMonth)> = p1_pages.iter().cloned().collect();
+        if allow_network {
+            needed_page_set.extend(p2_pages.iter().cloned());
+        }
         self.in_flight_discover.retain(|key, tok| {
             if needed_page_set.contains(key) {
                 true
@@ -859,10 +972,21 @@ impl CatalogTemporalMosaic {
             return work;
         }
 
-        // 3. Emit missing or (when online) expired Tier-1 `(mgrs_tile, month)`
-        //    discoveries (serving warm `catalog.sqlite3` pages even while
-        //    offline, and preserving stale ticks via stale-while-revalidate).
-        for (tile, month) in needed_pages {
+        // Check whether every Priority-1 page is already cached (fresh) or
+        // already in-flight before emitting this frame's batch. Priority-2
+        // background timeline enrichment runs strictly after Priority-1 pages
+        // are satisfied/in-flight and never while Offline or Metered.
+        let p1_all_cached_or_in_flight = p1_pages.iter().all(|key| {
+            !self.discover_cache.needs_fetch(key, now, allow_network)
+                || self.in_flight_discover.contains_key(key)
+                || self.failed_discover_pages.contains(key)
+                || self.offline_missed_discover_pages.contains(key)
+        });
+
+        // 3a. Emit missing or (when online) expired Priority-1 `(mgrs_tile, month)`
+        //     discoveries (serving warm `catalog.sqlite3` pages even while
+        //     offline, and preserving stale ticks via stale-while-revalidate).
+        for (tile, month) in p1_pages {
             let key = (tile.clone(), month);
             if !self.discover_cache.needs_fetch(&key, now, allow_network)
                 || self.in_flight_discover.contains_key(&key)
@@ -874,6 +998,7 @@ impl CatalogTemporalMosaic {
             let cancel = parent_cancel.child_token();
             self.in_flight_discover.insert(key, cancel.clone());
             work.discovers.push(PendingCatalogDiscover {
+                sensor_profile_id: self.sensor_profile_id.clone(),
                 mgrs_tile: tile,
                 month,
                 allow_network,
@@ -881,21 +1006,43 @@ impl CatalogTemporalMosaic {
             });
         }
 
-        // While runtime Offline Mode / Pause is active, stop before mutating
+        // While runtime Offline Mode / Pause (Metered) is active, skip
+        // Priority-2 tick enrichment and stop before mutating
         // `in_flight_hydrate*` or transitioning slots into `SlotState::Loading`.
         if !allow_network {
             return work;
         }
 
-        // 4. Prioritize scenes closest-to-center first (reverse of painter's
-        //    order: topmost/clearest scenes in center tiles open first!).
-        let prioritized: Vec<PlannedCatalogScene> = self
-            .planned_epoch_b
-            .iter()
-            .rev()
-            .chain(self.planned_epoch_a.iter().rev())
-            .cloned()
-            .collect();
+        // 3b. Priority-2 background timeline tick enrichment for the center
+        //     MGRS tile ONLY, gated strictly on all Priority-1 pages already
+        //     being cached or in-flight.
+        if p1_all_cached_or_in_flight {
+            for (tile, month) in p2_pages {
+                let key = (tile.clone(), month);
+                if !self.discover_cache.needs_fetch(&key, now, true)
+                    || self.in_flight_discover.contains_key(&key)
+                    || self.failed_discover_pages.contains(&key)
+                    || self.offline_missed_discover_pages.contains(&key)
+                {
+                    continue;
+                }
+                let cancel = parent_cancel.child_token();
+                self.in_flight_discover.insert(key, cancel.clone());
+                work.discovers.push(PendingCatalogDiscover {
+                    sensor_profile_id: self.sensor_profile_id.clone(),
+                    mgrs_tile: tile,
+                    month,
+                    allow_network: true,
+                    cancel,
+                });
+            }
+        }
+
+        // 4. Prioritize scenes breadth-first across visible MGRS tiles (closest-to-center
+        //    first): open the topmost/highest-priority scene for EVERY visible MGRS tile
+        //    before opening fallback composite stack layers 2 & 3 so the entire viewport
+        //    populates continuously instead of leaving adjacent tiles blank.
+        let prioritized = self.prioritize_planned_breadth_first();
 
         // 5. Batch missing Tier-2 hydrations into a single `hydrate_items` call.
         let mut to_hydrate = Vec::new();
@@ -920,6 +1067,7 @@ impl CatalogTemporalMosaic {
             self.in_flight_hydrate
                 .insert(seq, (to_hydrate.clone(), cancel.clone()));
             work.hydrates.push(PendingCatalogHydrate {
+                sensor_profile_id: self.sensor_profile_id.clone(),
                 seq,
                 item_ids: to_hydrate,
                 cancel,
@@ -927,7 +1075,7 @@ impl CatalogTemporalMosaic {
         }
 
         // 6. Emit remote COG / BandSet scene opens up to `max_concurrent_opens`
-        //    (`<= 2` for BandSet = `<= 8` COGs, `<= 4` for Visual 1-COG).
+        //    (`<= 3` for BandSet, `<= 4` for Visual 1-COG).
         let profile = self.sensor_profile();
         let max_in_flight = stream_kind.max_concurrent_opens();
         for planned in prioritized {
@@ -981,6 +1129,52 @@ impl CatalogTemporalMosaic {
         }
 
         work
+    }
+
+    /// Order planned scenes breadth-first across visible MGRS tiles (closest-to-center
+    /// first): depth 0 (topmost/highest-priority scene) of every visible tile first,
+    /// followed by depth 1 fallback layers across all tiles, then depth 2, etc.
+    fn prioritize_planned_breadth_first(&self) -> Vec<PlannedCatalogScene> {
+        let group_top_first = |planned: &[PlannedCatalogScene]| -> Vec<Vec<PlannedCatalogScene>> {
+            let mut groups: Vec<Vec<PlannedCatalogScene>> =
+                vec![Vec::new(); self.visible_mgrs.len() + 1];
+            // Iterate reversed (topmost/clearest first per tile) so within each
+            // tile bucket index 0 is the highest-priority base/top scene.
+            for scene in planned.iter().rev() {
+                let bucket_idx = scene
+                    .provenance
+                    .mgrs_tile
+                    .as_deref()
+                    .and_then(|t| self.visible_mgrs.iter().position(|v| v == t))
+                    .unwrap_or(self.visible_mgrs.len());
+                groups[bucket_idx].push(scene.clone());
+            }
+            groups
+        };
+
+        let groups_b = group_top_first(&self.planned_epoch_b);
+        let groups_a = group_top_first(&self.planned_epoch_a);
+        let max_depth = groups_b
+            .iter()
+            .chain(groups_a.iter())
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+
+        let mut out = Vec::with_capacity(self.planned_epoch_b.len() + self.planned_epoch_a.len());
+        for depth in 0..max_depth {
+            for group in &groups_b {
+                if let Some(scene) = group.get(depth) {
+                    out.push(scene.clone());
+                }
+            }
+            for group in &groups_a {
+                if let Some(scene) = group.get(depth) {
+                    out.push(scene.clone());
+                }
+            }
+        }
+        out
     }
 
     pub(in crate::layers) fn on_discover_aborted(&mut self, mgrs_tile: &str, month: YearMonth) {
@@ -1304,6 +1498,7 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) fn clear_all_wanted(&mut self) {
         self.visible_mgrs.clear();
+        self.viewport_bbox = None;
         self.planned_epoch_a.clear();
         self.planned_epoch_b.clear();
         self.deactivated_streams.clear();
@@ -1395,11 +1590,14 @@ impl CatalogTemporalMosaic {
     }
 
     /// Aggregate sorted unique `(UtcDate, Option<f32> cloud_cover)` acquisition
-    /// ticks discovered for the visible MGRS tiles (falling back to all cached
-    /// discovery pages when no tiles are currently visible, and merging planned
-    /// scene dates as fallback). On dates with multiple acquisitions, retains
-    /// the clearest (minimum finite) cloud cover percentage.
+    /// ticks discovered for the visible MGRS tiles (returning empty when
+    /// `too_coarse` so stale ticks from a previously visited region never leak
+    /// onto the Timeline). On dates with multiple acquisitions, retains the
+    /// clearest (minimum finite) cloud cover percentage.
     pub(in crate::layers) fn discovered_ticks(&self) -> Vec<(UtcDate, Option<f32>)> {
+        if self.is_too_coarse() {
+            return Vec::new();
+        }
         fn record(by_date: &mut BTreeMap<UtcDate, Option<f32>>, date: UtcDate, cloud: Option<f32>) {
             let finite_cloud = cloud.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 100.0));
             by_date
@@ -1473,8 +1671,49 @@ impl CatalogTemporalMosaic {
         self.planned_epoch_b.iter().rev().find_map(parse_prov)
     }
 
+    /// Return `true` when discovery for the center MGRS tile has completed at
+    /// streaming zoom, no async fetches/opens are in flight, and no clear scene
+    /// covers the center tile on the active date (zero scenes passed cloud/date
+    /// filtering, or all planned center scenes are >= 95% cloud-covered under
+    /// active SCL cloud masking).
+    fn has_no_clear_imagery(&self) -> bool {
+        if self.is_too_coarse()
+            || !self.in_flight_discover.is_empty()
+            || !self.in_flight_hydrate_ids.is_empty()
+            || self.slots.in_flight_count() > 0
+            || self.slots.failed_count() > 0
+        {
+            return false;
+        }
+        let Some(center_tile) = self.visible_mgrs.first() else {
+            return false;
+        };
+        let mode = self.clock_snapshot.mode();
+        let (_, date_b) = self.target_dates();
+        let active_months = months_for_temporal_query(date_b, mode);
+        let center_discovered = active_months
+            .iter()
+            .any(|&m| self.discover_cache.contains_key(&(center_tile.clone(), m)));
+        if !center_discovered {
+            return false;
+        }
+        let center_scenes: Vec<&PlannedCatalogScene> = self
+            .planned_epoch_b
+            .iter()
+            .filter(|p| p.provenance.mgrs_tile.as_deref() == Some(center_tile.as_str()))
+            .collect();
+        if center_scenes.is_empty() {
+            return true;
+        }
+        self.band_math_style.qa_mask_enabled()
+            && center_scenes
+                .iter()
+                .all(|p| p.provenance.cloud_cover.is_some_and(|cc| cc >= 95.0))
+    }
+
     /// Combined `(min_date, max_date)` UTC span across discovered acquisition
     /// ticks for this live mosaic, if any.
+    #[cfg(test)]
     pub(in crate::layers) fn date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
         let ticks = self.discovered_ticks();
         let first = ticks.first()?.0;
@@ -1532,6 +1771,7 @@ impl CatalogTemporalMosaic {
             has_last_error: self.last_error.is_some(),
             discovered_ticks_digest,
             winning_center_date: self.winning_center_date(),
+            no_clear_imagery: self.has_no_clear_imagery(),
         }
     }
 
@@ -1567,11 +1807,13 @@ impl CatalogTemporalMosaic {
         let band_math = build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
         let discovered_ticks = self.discovered_ticks();
         let winning_center_date = self.winning_center_date();
+        let no_clear_imagery = self.has_no_clear_imagery();
         CatalogMosaicSummary {
             sensor_profile_id: self.sensor_profile_id.clone(),
             lens: self.lens.clone(),
             active_stream_kind: self.active_stream_kind.clone(),
             too_coarse,
+            viewport_mpp: self.last_viewport_mpp,
             required_mpp,
             visible_mgrs_count,
             max_tiles,
@@ -1588,6 +1830,7 @@ impl CatalogTemporalMosaic {
             temporal_mode: self.clock_snapshot.mode(),
             discovered_ticks,
             winning_center_date,
+            no_clear_imagery,
             band_math,
             diff_colormap: self.diff_style.colormap,
             diff_invert_colormap: self.diff_style.invert_colormap,

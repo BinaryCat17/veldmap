@@ -10,7 +10,6 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
 
     let mut settings = AppSettings {
         active_basemap: BasemapSelection::CustomXyz,
-        gibs_date: " 2024-08-15 ".to_owned(),
         xyz: XyzSettings::from_single_profile(XyzProfile {
             name: "My Tile Server".to_owned(),
             url_template:
@@ -36,7 +35,6 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
     let loaded = AppSettings::load_or_default(&paths);
     settings.normalize();
     assert_eq!(loaded, settings);
-    assert_eq!(loaded.gibs_date, "2024-08-15");
     assert_eq!(
         loaded
             .xyz
@@ -77,7 +75,6 @@ fn corrupt_json_backs_up_file_and_unknown_basemap_variant_is_forward_compatible(
     assert_eq!(compat.version, SETTINGS_SCHEMA_VERSION);
     assert_eq!(compat.active_basemap, BasemapSelection::BundledBlueMarble);
     assert_eq!(compat.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
-    assert_eq!(compat.gibs_date, DEFAULT_GIBS_DATE);
     assert!(compat.show_graticule);
 
     // Newer major schema version (> 1) must NOT trigger `.corrupt` and reports unsupported version.
@@ -136,15 +133,6 @@ fn basemap_draft_preserves_unrelated_app_settings_and_validates_partial_edits() 
         BasemapSelection::EoxSentinel2Cloudless
     );
     assert_eq!(settings.disk_cache_max_mb, 1024);
-
-    // Applying draft with an invalid GIBS date while GIBS VIIRS is inactive
-    // preserves the existing valid GIBS date instead of persisting a typo.
-    let prev_date = settings.gibs_date.clone();
-    draft.gibs_date = "not-a-date".to_owned();
-    draft.disk_cache_max_mb = 2048;
-    draft.apply_into(&mut settings);
-    assert_eq!(settings.gibs_date, prev_date);
-    assert_eq!(settings.disk_cache_max_mb, 2048);
 
     // Saving a valid named BYOK XYZ profile while CustomXyz is inactive persists it.
     draft.xyz.add_profile();
@@ -225,7 +213,6 @@ fn gpu_tile_cache_cap_clamps_persists_and_defaults_when_omitted() {
     assert_eq!(loaded.stac, StacSettings::default());
     assert!(loaded.show_graticule);
     assert_eq!(loaded.disk_cache_max_mb, DEFAULT_DISK_CACHE_MAX_MB);
-    assert_eq!(loaded.gibs_date, DEFAULT_GIBS_DATE);
 }
 
 #[test]

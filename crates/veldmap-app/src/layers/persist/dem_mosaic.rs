@@ -14,6 +14,8 @@ use super::{default_one_f32, default_true};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedDemMosaicEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) preset: Option<DemMosaicPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +37,7 @@ pub(crate) struct SavedDemMosaicEntry {
 impl Default for SavedDemMosaicEntry {
     fn default() -> Self {
         Self {
+            id: None,
             preset: Some(DemMosaicPreset::CopDemGlo30),
             custom_base_url: None,
             title: DemMosaicPreset::CopDemGlo30.default_title().to_owned(),

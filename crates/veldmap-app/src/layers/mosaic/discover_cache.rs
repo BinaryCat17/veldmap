@@ -1,10 +1,11 @@
 //! Bounded monotonic-TTL Tier-1 discovery page cache (`DiscoverCache`) for
-//! [`super::CatalogTemporalMosaic`], implementing stale-while-revalidate so
-//! active-window months refresh automatically online while offline mode never
-//! blanks an already-loaded mosaic.
+//! [`super::CatalogTemporalMosaic`], implementing true LRU eviction and
+//! stale-while-revalidate so active-window months refresh automatically online
+//! while offline mode never blanks an already-loaded mosaic.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use veldmap_net::{CatalogTickPage, EarthSearchCatalogConfig, YearMonth};
@@ -36,13 +37,15 @@ pub(super) fn remaining_ttl_for_page(
 struct DiscoverCacheEntry {
     page: Arc<CatalogTickPage>,
     expires_at: Instant,
+    last_used: AtomicU64,
 }
 
 /// Bounded in-memory cache of Tier-1 `(mgrs_tile, month)` discovery pages with
-/// monotonic `Instant` expiry and stale-while-revalidate reads.
+/// true LRU eviction, monotonic `Instant` expiry, and stale-while-revalidate
+/// reads.
 pub(super) struct DiscoverCache {
     entries: HashMap<(String, YearMonth), DiscoverCacheEntry>,
-    order: VecDeque<(String, YearMonth)>,
+    lru_clock: AtomicU64,
     max_entries: usize,
 }
 
@@ -50,16 +53,27 @@ impl DiscoverCache {
     pub(super) fn new(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            lru_clock: AtomicU64::new(1),
             max_entries: max_entries.max(1),
         }
     }
 
-    /// Return the cached page for `key` even if expired so scene selection
-    /// stays populated (stale-while-revalidate) while a background refresh runs
-    /// or while Offline Mode is enabled.
+    fn next_tick(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Return `true` if `key` is present in the cache without updating LRU recency.
+    pub(super) fn contains_key(&self, key: &(String, YearMonth)) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Return the cached page for `key` (updating LRU recency) even if expired
+    /// so scene selection stays populated (stale-while-revalidate) while a
+    /// background refresh runs or while Offline Mode is enabled.
     pub(super) fn get(&self, key: &(String, YearMonth)) -> Option<&Arc<CatalogTickPage>> {
-        self.entries.get(key).map(|entry| &entry.page)
+        let entry = self.entries.get(key)?;
+        entry.last_used.store(self.next_tick(), Ordering::Relaxed);
+        Some(&entry.page)
     }
 
     /// Iterate all cached Tier-1 discovery pages (used to project acquisition
@@ -88,7 +102,8 @@ impl DiscoverCache {
     }
 
     /// Insert or refresh a Tier-1 discovery page, computing its monotonic
-    /// expiry relative to `(now, now_unix_secs)`.
+    /// expiry relative to `(now, now_unix_secs)` and evicting the least
+    /// recently used entry when at capacity.
     pub(super) fn insert(
         &mut self,
         key: (String, YearMonth),
@@ -98,15 +113,67 @@ impl DiscoverCache {
     ) {
         let ttl = remaining_ttl_for_page(key.1, page.fetched_at_unix_secs, now_unix_secs);
         let expires_at = now + ttl;
+        let tick = self.next_tick();
         if !self.entries.contains_key(&key) {
-            while self.order.len() >= self.max_entries {
-                if let Some(old) = self.order.pop_front() {
+            while self.entries.len() >= self.max_entries {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                if let Some(old) = oldest_key {
                     self.entries.remove(&old);
+                } else {
+                    break;
                 }
             }
-            self.order.push_back(key.clone());
         }
-        self.entries
-            .insert(key, DiscoverCacheEntry { page, expires_at });
+        self.entries.insert(
+            key,
+            DiscoverCacheEntry {
+                page,
+                expires_at,
+                last_used: AtomicU64::new(tick),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_page() -> Arc<CatalogTickPage> {
+        Arc::new(CatalogTickPage {
+            items: Vec::new(),
+            fetched_at_unix_secs: 0,
+        })
+    }
+
+    #[test]
+    fn discover_cache_evicts_least_recently_used_entry_not_fifo() {
+        let mut cache = DiscoverCache::new(2);
+        let now = Instant::now();
+        let m1 = YearMonth::new(2025, 1).expect("m1");
+        let m2 = YearMonth::new(2025, 2).expect("m2");
+        let m3 = YearMonth::new(2025, 3).expect("m3");
+        let k1 = ("32TLS".to_owned(), m1);
+        let k2 = ("32TLS".to_owned(), m2);
+        let k3 = ("32TLS".to_owned(), m3);
+
+        cache.insert(k1.clone(), empty_page(), now, 1_750_000_000);
+        cache.insert(k2.clone(), empty_page(), now, 1_750_000_000);
+
+        // Touch k1 so k2 becomes the least recently used entry.
+        assert!(cache.get(&k1).is_some());
+
+        // Inserting k3 must evict k2 (LRU) and retain k1 (recently accessed).
+        cache.insert(k3.clone(), empty_page(), now, 1_750_000_000);
+        assert!(cache.contains_key(&k1), "recently accessed k1 must survive");
+        assert!(
+            !cache.contains_key(&k2),
+            "least recently used k2 must be evicted"
+        );
+        assert!(cache.contains_key(&k3));
     }
 }

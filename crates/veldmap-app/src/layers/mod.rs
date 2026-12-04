@@ -7,6 +7,7 @@
 
 mod asset;
 mod band_math;
+mod catalog_registry;
 mod crs_override;
 mod cursor;
 mod dem_mosaic;
@@ -47,24 +48,23 @@ pub(crate) use asset::StacCogAuthMode;
 pub(crate) use band_math::{
     BandChannelSample, BandMathReadout, BandMathStyleSpec, BandMathSummary,
 };
+pub(crate) use catalog_registry::{CatalogProviderRegistry, DEFAULT_CATALOG_PROVIDER_ID};
 pub(crate) use crs_override::CrsOverride;
 pub(crate) use cursor::{
     ClickInspectLayerEntry, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter,
     DiffEpochSample,
 };
 pub(crate) use dem_mosaic::{
-    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, GeocellCoord,
+    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP,
 };
 pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec, LocalLensSummary};
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
-#[cfg(test)]
-pub(crate) use mosaic::CatalogStreamKind;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogMosaicSummary, SceneProvenance, external_bands_from_stac_asset,
+    CatalogMosaicSummary, CatalogStreamKind, SceneProvenance, external_bands_from_stac_asset,
     resolve_stac_item_recipe_assets,
 };
 #[cfg(test)]

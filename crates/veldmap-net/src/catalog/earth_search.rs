@@ -52,11 +52,18 @@ const MAX_TIER2_CHUNK_PAGES: usize = 5;
 
 /// STAC Fields extension inclusions for Tier-1 timeline tick discovery.
 ///
-/// Explicitly including `"properties"` prevents Earth Search v1 / `stac-server`
-/// from falling back to its minimal default whitelist (which keeps only
-/// `properties.datetime` and strips `eo:cloud_cover`, `grid:code`, `platform`,
-/// and `s2:product_type`).
-pub const TIER1_INCLUDED_FIELDS: &[&str] = &["id", "collection", "bbox", "properties"];
+/// Explicitly including `"properties"` (plus `"properties.s2:nodata_pixel_percentage"`)
+/// prevents Earth Search v1 / `stac-server` from falling back to its minimal
+/// default whitelist (which keeps only `properties.datetime` and strips
+/// `eo:cloud_cover`, `grid:code`, `platform`, `s2:product_type`, and
+/// `s2:nodata_pixel_percentage`).
+pub const TIER1_INCLUDED_FIELDS: &[&str] = &[
+    "id",
+    "collection",
+    "bbox",
+    "properties",
+    "properties.s2:nodata_pixel_percentage",
+];
 
 /// STAC Fields extension exclusions for Tier-1 timeline tick discovery
 /// (`~355 B`/item on AWS Earth Search v1).

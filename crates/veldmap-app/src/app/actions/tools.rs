@@ -4,7 +4,7 @@
 
 use eframe::egui;
 
-use crate::layers::{LayerId, OverlayEdit};
+use crate::layers::{CatalogMosaicEdit, LayerId, OverlayEdit, TimelineEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::inspector::{AnalyticsUiAction, InspectorAction};
@@ -110,12 +110,13 @@ impl VeldmapApp {
             }
         }
 
-        if !analytics_actions.is_empty() {
-            needs_repaint |= self.apply_analytics_actions(analytics_actions, frame);
-        }
-        if !layer_actions.is_empty() {
-            needs_repaint |= self.apply_layer_actions(layer_actions, frame);
-        }
+        needs_repaint |= dispatch_inspector_action_batches(
+            self,
+            layer_actions,
+            analytics_actions,
+            |app, acts| app.apply_layer_actions(acts, frame),
+            |app, acts| app.apply_analytics_actions(acts, frame),
+        );
         needs_repaint
     }
 
@@ -128,7 +129,19 @@ impl VeldmapApp {
         for action in actions {
             match action {
                 AnalyticsUiAction::ModeChanged => {
+                    self.panels.inspector.analytics.picking_pixel_point = false;
                     needs_repaint |= self.scene.mutate_analytics(|a| a.clear_highlight());
+                }
+                AnalyticsUiAction::SetPickPoint(armed) => {
+                    if armed {
+                        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                        self.scene.clear_click_inspect();
+                        self.click_inspect_anchor = None;
+                        self.panels.inspector.analytics.picking_pixel_point = true;
+                    } else {
+                        self.panels.inspector.analytics.picking_pixel_point = false;
+                    }
+                    needs_repaint = true;
                 }
                 AnalyticsUiAction::RunZonal {
                     layer_id,
@@ -210,10 +223,10 @@ impl VeldmapApp {
                 }
                 changed
             }
-            ViewportEvent::EditVectorFinishDraft => {
+            ViewportEvent::EditVectorFinishDraft { final_point } => {
                 let res = self
                     .scene
-                    .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
+                    .mutate_vector_edit(|ed, vecs| ed.finish_draft_with_point(final_point, vecs));
                 match res {
                     Ok(Some(_)) => {
                         self.on_vector_draft_finished();
@@ -256,6 +269,13 @@ impl VeldmapApp {
                 point: clicked_pt,
                 screen_pos,
             } => {
+                if self.is_pixel_pick_armed() {
+                    self.panels.inspector.analytics.picking_pixel_point = false;
+                    if let Some(layer_id) = self.panels.inspector.analytics.selected_layer {
+                        self.open_analytics_pixel(layer_id, clicked_pt);
+                    }
+                    return true;
+                }
                 // Unified non-hijacking click routing: highlights any hit
                 // vector feature (`FeatureRef`) on `VectorManager` (syncing
                 // automatically with Inspector rows) and opens
@@ -336,10 +356,12 @@ impl VeldmapApp {
             SwipeHudAction::SetLeft(id) => self.set_swipe_side(true, id),
             SwipeHudAction::SetRight(id) => self.set_swipe_side(false, id),
             SwipeHudAction::SwitchToBetweenLayers => {
-                if let Some(layer_id) = self.swipe.intra_layer_id() {
-                    let _ = self.scene.exit_epoch_swipe_if_active(layer_id);
-                    let _ = self.scene.clear_scene_clock_comparison();
-                }
+                // Preserve pinned A/B dates while temporarily viewing Layers Swipe
+                // so flipping back to Dates restores the user's exact dates.
+                super::timeline::suspend_compare_dates(
+                    &mut self.scene,
+                    &mut self.suspended_compare_dates,
+                );
                 let entries = self.scene.overlays().layer_list_entries();
                 if !entries.is_empty() {
                     self.restore_tracker.clear_pending_swipe();
@@ -355,6 +377,50 @@ impl VeldmapApp {
                 }
                 changed
             }
+            SwipeHudAction::SetDatesMode { layer_id, choice } => {
+                let changed = self.set_dates_compare_mode(layer_id, choice);
+                if changed {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                changed
+            }
+            SwipeHudAction::SetCrossFadeBlend {
+                layer_id,
+                is_catalog,
+                blend_t,
+                commit,
+            } => {
+                let edit = if is_catalog {
+                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetBlendT(blend_t))
+                } else {
+                    OverlayEdit::Timeline(TimelineEdit::SetBlendT(blend_t))
+                };
+                let changed = self.scene.edit_overlay(layer_id, edit);
+                if commit {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                changed || commit
+            }
+            SwipeHudAction::SetDiffColormap {
+                layer_id,
+                is_catalog,
+                colormap,
+                invert,
+            } => {
+                let edit = if is_catalog {
+                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffColormap {
+                        colormap,
+                        invert,
+                    })
+                } else {
+                    OverlayEdit::Timeline(TimelineEdit::SetDiffColormap { colormap, invert })
+                };
+                let changed = self.scene.edit_overlay(layer_id, edit);
+                if changed {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                changed
+            }
             SwipeHudAction::Swap => {
                 self.restore_tracker.clear_pending_swipe();
                 self.swipe.swap_sides();
@@ -362,7 +428,7 @@ impl VeldmapApp {
                 true
             }
             SwipeHudAction::Close => {
-                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                let _ = self.exit_compare_mode();
                 true
             }
         }
@@ -610,5 +676,101 @@ impl VeldmapApp {
                 self.set_status_notice(err);
             }
         }
+    }
+}
+
+/// Ordered batch dispatch for split Inspector actions: layer edits (such as
+/// switching a True Color layer to an analytical NDVI lens via `Plot NDVI`)
+/// must execute before analytics actions (such as `RunPixel`) so the newly
+/// selected lens is active before analytics snapshots the layer.
+fn dispatch_inspector_action_batches<Ctx, FL, FA>(
+    ctx: &mut Ctx,
+    layer_actions: Vec<crate::ui::layers::LayerUiAction>,
+    analytics_actions: Vec<AnalyticsUiAction>,
+    mut apply_layers: FL,
+    mut apply_analytics: FA,
+) -> bool
+where
+    FL: FnMut(&mut Ctx, Vec<crate::ui::layers::LayerUiAction>) -> bool,
+    FA: FnMut(&mut Ctx, Vec<AnalyticsUiAction>) -> bool,
+{
+    let mut needs_repaint = false;
+    if !layer_actions.is_empty() {
+        needs_repaint |= apply_layers(ctx, layer_actions);
+    }
+    if !analytics_actions.is_empty() {
+        needs_repaint |= apply_analytics(ctx, analytics_actions);
+    }
+    needs_repaint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics::AnalyticsMetric;
+    use crate::layers::CatalogMosaicLens;
+    use crate::ui::layers::{EditPersist, LayerUiAction};
+
+    #[test]
+    fn inspector_action_batches_apply_layer_lens_switch_before_run_pixel() {
+        let layer_id = LayerId::from_raw_for_test(42);
+        let layer_actions = vec![LayerUiAction::EditRaster {
+            id: layer_id,
+            edit: OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(
+                CatalogMosaicLens::analytical("ndvi"),
+            )),
+            persist: EditPersist::OnChange,
+        }];
+        let analytics_actions = vec![AnalyticsUiAction::RunPixel {
+            layer_id,
+            metric: AnalyticsMetric::Default,
+        }];
+
+        struct MockApp {
+            active_lens: CatalogMosaicLens,
+            observed_lens_during_pixel_run: Option<CatalogMosaicLens>,
+            order: Vec<&'static str>,
+        }
+
+        let mut app = MockApp {
+            active_lens: CatalogMosaicLens::TrueColor,
+            observed_lens_during_pixel_run: None,
+            order: Vec::new(),
+        };
+
+        let repaint = dispatch_inspector_action_batches(
+            &mut app,
+            layer_actions,
+            analytics_actions,
+            |app, acts| {
+                app.order.push("layer");
+                for act in acts {
+                    if let LayerUiAction::EditRaster {
+                        id,
+                        edit: OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens)),
+                        ..
+                    } = act
+                    {
+                        assert_eq!(id, layer_id);
+                        app.active_lens = lens;
+                    }
+                }
+                true
+            },
+            |app, acts| {
+                app.order.push("analytics");
+                assert_eq!(acts.len(), 1);
+                app.observed_lens_during_pixel_run = Some(app.active_lens.clone());
+                true
+            },
+        );
+
+        assert!(repaint);
+        assert_eq!(app.order, vec!["layer", "analytics"]);
+        assert_eq!(
+            app.observed_lens_during_pixel_run,
+            Some(CatalogMosaicLens::analytical("ndvi")),
+            "Plot NDVI must switch the layer lens to NDVI before RunPixel snapshots it"
+        );
     }
 }

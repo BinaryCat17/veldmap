@@ -151,7 +151,7 @@ pub struct NetConfig {
     pub read_timeout: Duration,
     pub range_block_pool_bytes: usize,
     pub remote_prefetch_bytes: usize,
-    /// When `true`, initializes [`NetworkGate`] in runtime Offline Mode before
+    /// When `true`, initializes `NetworkGate` in runtime Offline Mode before
     /// returning from [`NetContext::new`] (zero outgoing HTTP/DNS while warm
     /// SQLite caches stay readable and toggling back online requires no
     /// hot-plugging).

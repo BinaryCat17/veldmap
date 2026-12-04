@@ -94,6 +94,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
             qa_mask: DrawQaMaskConfig::default(),
             epochs: vec![DrawBandEpoch {
                 bands: vec![
@@ -142,7 +143,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
         split_x - 1
     );
     assert!(
-        right_seam[0] > 230 && right_seam[1] > 110 && right_seam[1] < 145 && right_seam[2] < 20,
+        right_seam[0] > 230 && right_seam[1] > 175 && right_seam[1] < 205 && right_seam[2] < 20,
         "pixel split_x ({split_x}) must render orange BandMath layer, got {right_seam:?}"
     );
     // The 45.0° N graticule parallel at `y = height / 2` must blend visibly
@@ -213,7 +214,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
     );
     let left_at_0 = pixel_at(&px_full_right, width, width / 4, probe_y);
     assert!(
-        left_at_0[0] > 230 && left_at_0[1] > 110 && left_at_0[1] < 145 && left_at_0[2] < 20,
+        left_at_0[0] > 230 && left_at_0[1] > 175 && left_at_0[1] < 205 && left_at_0[2] < 20,
         "at split_t=0.0 left side must show orange BandMath layer (Direct skipped), got {left_at_0:?}"
     );
 }
@@ -276,6 +277,7 @@ fn intra_layer_epoch_swipe_zero_extra_vram_and_instant_drag_without_rebuilding_s
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
             qa_mask: DrawQaMaskConfig::default(),
             epochs: vec![DrawBandEpoch {
                 bands: vec![
@@ -342,7 +344,7 @@ fn intra_layer_epoch_swipe_zero_extra_vram_and_instant_drag_without_rebuilding_s
         "split_x-1 must show Epoch A cyan, got {left_seam:?}"
     );
     assert!(
-        right_seam[0] > 230 && right_seam[1] > 110 && right_seam[1] < 145 && right_seam[2] < 20,
+        right_seam[0] > 230 && right_seam[1] > 175 && right_seam[1] < 205 && right_seam[2] < 20,
         "split_x must show Epoch B orange, got {right_seam:?}"
     );
 

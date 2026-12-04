@@ -6,7 +6,7 @@
 //! - Optional Open-by-Path prompt, error banner, and missing-session-layer reload banner
 //! - Bounded inner `ScrollArea::vertical()` holding the calm empty state OR active layer stack
 //!   (`Raster`, `Vector`, `Custom Tile Overlays`)
-//! - Pinned compact `Basemap & Terrain` footer that never overflows.
+//! - Pinned compact `MAP BASE` footer (Basemap dropdown + Graticule toggle) that never overflows.
 //!
 //! Strictly presentation-only (`ui_forbidden`-compliant).
 
@@ -28,8 +28,7 @@ use veldmap_core::tile::TileStreamSpec;
 
 use crate::basemap::{XyzOverlayEdit, XyzOverlayId, XyzOverlaySummary};
 use crate::layers::{
-    LayerId, LayerSummary, LayerSummaryKind, LocalBandMathSpec, LocalBandRoleOverride,
-    LocalLensSpec, OverlayEdit,
+    LayerId, LayerSummary, LocalBandMathSpec, LocalBandRoleOverride, LocalLensSpec, OverlayEdit,
 };
 use crate::storage::settings::BasemapSelection;
 use crate::ui::icons::IconKind;
@@ -46,18 +45,7 @@ use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerId, VectorLayerSum
 use add_menu::show_add_layer_menu;
 use card::{show_raster_card, show_vector_card, show_xyz_overlay_card};
 
-const PINNED_FOOTER_RESERVE_PT: f32 = 86.0;
-
-fn basemap_compact_label(selection: BasemapSelection) -> &'static str {
-    match selection {
-        BasemapSelection::BundledBlueMarble => "Blue Marble (Offline)",
-        BasemapSelection::NasaGibsBlueMarble => "NASA GIBS Relief",
-        BasemapSelection::NasaGibsViirs => "NASA GIBS Daily",
-        BasemapSelection::EoxSentinel2Cloudless => "Sentinel-2 Cloudless",
-        BasemapSelection::CustomXyz => "Custom Tile Layer",
-        BasemapSelection::EllipsoidOnly => "Ellipsoid-only",
-    }
-}
+const PINNED_FOOTER_RESERVE_PT: f32 = 82.0;
 
 /// Immutable summary of a layer from the previous `session.json` that could not
 /// be reopened at startup (kept in `session.json` until reopened or explicitly
@@ -88,11 +76,11 @@ pub(crate) enum LayerUiAction {
     Workspace(WorkspaceCommand),
     OpenDataTool(DataToolKind),
     AddLiveSentinel2,
-    SetTerrainReliefEnabled(bool),
     SelectBasemap(BasemapSelection),
     ConfigureCustomXyz,
+    SetGraticule(bool),
     OpenTimelineFolderDialog,
-    OpenPath(PathBuf),
+    OpenPathOrUrl(String),
     RetryUnavailableSessionLayers,
     HideUnavailableSessionNotice,
     ForgetUnavailableSessionLayers,
@@ -113,6 +101,8 @@ pub(crate) enum LayerUiAction {
     OpenCrsPicker(LayerId, String),
     OpenCrsPickerForPendingPath(PathBuf),
     ZoomToExtent(FootprintBounds),
+    /// Smoothly fly down to streaming altitude for a `too_coarse` global mosaic layer.
+    ZoomInToLayer(LayerId),
     ReloadBypassCache(LayerId),
     EditVector {
         id: VectorLayerId,
@@ -222,6 +212,7 @@ impl LayersPanelState {
 pub(crate) struct LayersPanelInputs<'a> {
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) custom_xyz_configured: bool,
+    pub(crate) show_graticule: bool,
     pub(crate) layer_summaries: &'a [LayerSummary],
     pub(crate) vector_summaries: &'a [VectorLayerSummary],
     pub(crate) xyz_overlays: &'a [XyzOverlaySummary],
@@ -236,18 +227,19 @@ pub(crate) struct LayersFrameOutput {
     pub(crate) actions: Vec<LayerUiAction>,
 }
 
-/// Count currently visible user layers matching the exact stack shown in the
-/// unified `Layers` card (used to keep the Top Bar `[Layers (N)]` badge 100%
-/// honest).
-pub(crate) fn count_visible_layers(
+/// Count `(visible, total)` user layers matching the exact stack shown in the
+/// unified `Layers` card (used to keep the Top Bar `[Layers (N)]` /
+/// `[Layers (V/N)]` badge 100% honest even when all layers are hidden).
+pub(crate) fn count_visible_and_total_layers(
     layers: &[LayerSummary],
     vectors: &[VectorLayerSummary],
     xyz_overlays: &[XyzOverlaySummary],
-) -> usize {
+) -> (usize, usize) {
     let vis_rasters = layers.iter().filter(|l| l.visible).count();
     let vis_vectors = vectors.iter().filter(|v| v.visible).count();
     let vis_xyz = xyz_overlays.iter().filter(|x| x.visible).count();
-    vis_rasters + vis_vectors + vis_xyz
+    let total = layers.len() + vectors.len() + xyz_overlays.len();
+    (vis_rasters + vis_vectors + vis_xyz, total)
 }
 
 fn show_open_path_prompt(
@@ -261,15 +253,22 @@ fn show_open_path_prompt(
             ui,
             |ui| {
                 ui.label(
-                    egui::RichText::new("Open by Path")
+                    egui::RichText::new("Open URL or Path")
                         .small()
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
             },
             |ui| {
-                if icon_button_sized(ui, IconKind::Close, 18.0, false, true, "Hide path prompt")
-                    .clicked()
+                if icon_button_sized(
+                    ui,
+                    IconKind::Close,
+                    18.0,
+                    false,
+                    true,
+                    "Hide URL / path prompt",
+                )
+                .clicked()
                 {
                     state.open_prompt_visible = false;
                 }
@@ -279,7 +278,7 @@ fn show_open_path_prompt(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut state.path_input)
                     .desired_width((ui.available_width() - 52.0).max(110.0))
-                    .hint_text("/path/to/file.tif"),
+                    .hint_text("https://…/image.tif or /path/to/file.tif"),
             );
             if state.focus_path_input {
                 resp.request_focus();
@@ -292,7 +291,7 @@ fn show_open_path_prompt(
             if ui.small_button("Load").clicked() || enter {
                 let trimmed = state.path_input.trim().trim_matches(['"', '\'']);
                 if !trimmed.is_empty() {
-                    actions.push(LayerUiAction::OpenPath(PathBuf::from(trimmed)));
+                    actions.push(LayerUiAction::OpenPathOrUrl(trimmed.to_owned()));
                 }
             }
         });
@@ -401,7 +400,7 @@ fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) 
     if ui
         .add_sized(
             [full_w, 26.0],
-            egui::Button::new("Add Elevation Layer (30 m DEM)"),
+            egui::Button::new("Add Global Terrain (COP-DEM 30 m)"),
         )
         .on_hover_text(
             "Add analyzable global 30 m COP-DEM GLO-30 elevation layer (Hillshade, Slope, Aspect, Zonal Slope)",
@@ -414,41 +413,16 @@ fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) 
     }
 }
 
-fn show_pinned_basemap_terrain_footer(
+fn show_pinned_map_base_footer(
     ui: &mut egui::Ui,
     inputs: &LayersPanelInputs<'_>,
     actions: &mut Vec<LayerUiAction>,
 ) {
     ui.separator();
-    section_header(ui, "BASEMAP & TERRAIN");
+    section_header(ui, "MAP BASE");
     ui.add_space(2.0);
 
-    // Quick 3D Hillshade Relief (COP-DEM 30 m) toggle / 1-click enable.
-    let dem_layer = inputs
-        .layer_summaries
-        .iter()
-        .rev()
-        .find(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)));
-    let mut terrain_on = dem_layer.is_some_and(|l| l.visible);
-    if ui
-        .checkbox(
-            &mut terrain_on,
-            egui::RichText::new("3D Hillshade Relief (COP-DEM 30 m)").small(),
-        )
-        .on_hover_text("Toggle global 30 m COP-DEM hillshade relief drape over the basemap")
-        .changed()
-    {
-        if let Some(layer) = dem_layer {
-            actions.push(LayerUiAction::edit_raster(
-                layer.id,
-                OverlayEdit::SetVisible(terrain_on),
-            ));
-        } else {
-            actions.push(LayerUiAction::SetTerrainReliefEnabled(terrain_on));
-        }
-    }
-
-    // Compact active Basemap switcher row with guaranteed label-to-button clearance.
+    // Compact active Basemap switcher row using the single unified BasemapSelection::label table.
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
@@ -459,12 +433,17 @@ fn show_pinned_basemap_terrain_footer(
             );
         },
         |ui| {
-            ui.set_max_width(176.0);
-            let label = format!("{} ▾", basemap_compact_label(inputs.active_basemap));
+            ui.set_max_width(184.0);
+            let label = format!("{} ▾", inputs.active_basemap.short_label());
             let resp = ui.menu_button(egui::RichText::new(label).small(), |ui| {
                 for option in BasemapSelection::ALL {
                     let active = option == inputs.active_basemap;
-                    if ui.selectable_label(active, option.label()).clicked() && !active {
+                    if ui
+                        .selectable_label(active, option.label())
+                        .on_hover_text(option.tooltip())
+                        .clicked()
+                        && !active
+                    {
                         if option == BasemapSelection::CustomXyz && !inputs.custom_xyz_configured {
                             actions.push(LayerUiAction::ConfigureCustomXyz);
                         } else {
@@ -474,9 +453,22 @@ fn show_pinned_basemap_terrain_footer(
                     }
                 }
             });
-            resp.response.on_hover_text(inputs.active_basemap.label());
+            resp.response.on_hover_text(inputs.active_basemap.tooltip());
         },
     );
+
+    // Graticule grid toggle (takes the slot freed by removing the redundant terrain relief checkbox).
+    let mut show_graticule = inputs.show_graticule;
+    if ui
+        .checkbox(
+            &mut show_graticule,
+            egui::RichText::new("Graticule").small(),
+        )
+        .on_hover_text("Toggle latitude / longitude graticule grid lines on the globe")
+        .changed()
+    {
+        actions.push(LayerUiAction::SetGraticule(show_graticule));
+    }
 }
 
 fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> LayersFrameOutput {
@@ -561,8 +553,11 @@ fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> Layers
                 }
                 section_header(ui, "IMAGERY & TERRAIN");
                 ui.add_space(2.0);
-                for layer in inputs.layer_summaries.iter().rev() {
-                    show_raster_card(ui, layer, &mut actions);
+                for (idx, layer) in inputs.layer_summaries.iter().enumerate().rev() {
+                    let has_non_drape_above = inputs.layer_summaries[idx + 1..]
+                        .iter()
+                        .any(|above| !above.is_terrain_drape());
+                    show_raster_card(ui, layer, has_non_drape_above, &mut actions);
                 }
             }
 
@@ -577,8 +572,8 @@ fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> Layers
             }
         });
 
-    // 3. Pinned compact Basemap & Terrain footer.
-    show_pinned_basemap_terrain_footer(ui, &inputs, &mut actions);
+    // 3. Pinned compact MAP BASE footer.
+    show_pinned_map_base_footer(ui, &inputs, &mut actions);
 
     LayersFrameOutput {
         close_requested,

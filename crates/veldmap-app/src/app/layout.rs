@@ -6,9 +6,13 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use eframe::egui_wgpu;
+use veldmap_core::expr::DiffSign;
 
 use crate::format;
-use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
+use crate::layers::{
+    CatalogMosaicCompareMode, LayerId, LayerListEntry, LayerSummary, LayerSummaryKind,
+    TimelineCompareMode,
+};
 use crate::ui;
 use crate::ui::dialogs::crs_picker::show_crs_picker_window;
 use crate::ui::dialogs::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
@@ -22,7 +26,7 @@ use crate::ui::dialogs::quick_help::show_quick_help_window;
 use crate::ui::dialogs::settings::show_settings_window;
 use crate::ui::hud;
 use crate::ui::inspector::{InspectorInputs, InspectorTab, show_inspector_floating};
-use crate::ui::layers::{LayersPanelInputs, count_visible_layers, show_layers_floating};
+use crate::ui::layers::{LayersPanelInputs, count_visible_and_total_layers, show_layers_floating};
 use crate::ui::omnibar::OmnibarInputs;
 use crate::ui::shell::{
     ActiveModePill, ModePillAction, RightColumnAction, RightColumnInputs, SafeViewportInsets,
@@ -30,7 +34,8 @@ use crate::ui::shell::{
     show_right_control_column,
 };
 use crate::ui::timeline::{
-    TimelineInputs, project_timeline_context, should_show_timeline, show_timeline,
+    TimelineInputs, TimelineSourceKind, archive_bounds_for_context, project_timeline_context,
+    should_show_timeline, show_timeline,
 };
 use crate::ui::tools::band_math_builder::show_band_math_dialog;
 use crate::ui::tools::stac::show_stac_dialog;
@@ -163,29 +168,31 @@ fn dismiss_export_geotiff_on_escape(open: &mut bool, export_in_flight: bool) -> 
     }
 }
 
-/// Reconcile `swipe` against the current raster overlay stack, clearing
-/// `scene_clock.comparison()` whenever removing an `IntraLayerEpochs` target
-/// exits Swipe and no remaining temporal layer holds a comparison mode.
+/// Reconcile `swipe` and `scene_clock.comparison()` against the current raster
+/// overlay stack, clearing `scene_clock.comparison()` whenever no remaining
+/// temporal layer holds an active comparison mode (covering Swipe, Fade, and
+/// Δ Diff atomically).
 fn reconcile_active_swipe_and_comparison(
     scene: &mut crate::scene::SceneState,
     swipe: &mut super::swipe::SwipeState,
 ) -> (Vec<crate::layers::LayerListEntry>, bool) {
     let entries = scene.overlays().layer_list_entries();
-    let was_intra = swipe.intra_layer_id().is_some();
-    let changed = swipe.reconcile_layers(&entries);
-    if changed && was_intra && !swipe.is_active() {
+    let mut changed = if swipe.is_active() {
+        swipe.reconcile_layers(&entries)
+    } else {
+        false
+    };
+    if scene.scene_clock().comparison().is_some() {
         let summaries = scene.overlays().layer_summaries_arc();
-        let any_other_layer_comparing = summaries.iter().any(|s| match &s.kind {
-            crate::layers::LayerSummaryKind::CatalogMosaic(cm) => {
-                !matches!(cm.compare, crate::layers::CatalogMosaicCompareMode::Single)
+        let any_layer_comparing = summaries.iter().any(|s| match &s.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => {
+                !matches!(cm.compare, CatalogMosaicCompareMode::Single)
             }
-            crate::layers::LayerSummaryKind::Timeline(tl) => {
-                !matches!(tl.compare, crate::layers::TimelineCompareMode::Single)
-            }
+            LayerSummaryKind::Timeline(tl) => !matches!(tl.compare, TimelineCompareMode::Single),
             _ => false,
         });
-        if !any_other_layer_comparing {
-            let _ = scene.clear_scene_clock_comparison();
+        if !any_layer_comparing {
+            changed |= scene.clear_scene_clock_comparison();
         }
     }
     (entries, changed)
@@ -224,7 +231,9 @@ impl VeldmapApp {
             feature_properties_open: self.scene.vector_edit().is_active()
                 && self.panels.vector_editor.attributes_open,
             omnibar_popup_open: self.panels.top_bar.omnibar.popup_open,
-            viewport_tool_active: self.active_viewport_tool() != ViewportToolMode::Navigate,
+            viewport_tool_active: self.active_viewport_tool() != ViewportToolMode::Navigate
+                || self.is_compare_mode_active()
+                || self.is_pixel_pick_armed(),
             click_inspect_open: self.scene.click_inspect_state().is_some(),
         }
     }
@@ -269,7 +278,9 @@ impl VeldmapApp {
                 self.panels.top_bar.omnibar.close_popup();
             }
             EscapeDismissTarget::ViewportTool => {
-                if self.scene.vector_edit().is_active()
+                if self.is_pixel_pick_armed() {
+                    self.panels.inspector.analytics.picking_pixel_point = false;
+                } else if self.scene.vector_edit().is_active()
                     && self.scene.vector_edit().is_dragging_vertex()
                 {
                     self.viewport.cancel_edit_drag();
@@ -309,26 +320,20 @@ impl VeldmapApp {
         let online_status = self.scene.geocoder().status_for_query(&query);
         let geocoder_attribution = self.scene.geocoder().attribution_for_query(&query);
 
-        let active_basemap = self.effective_basemap();
         let settings = self.storage.settings();
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-        let visible_source_count =
-            count_visible_layers(&layer_summaries, &vector_summaries, &xyz_overlays);
+        let (visible_source_count, total_source_count) =
+            count_visible_and_total_layers(&layer_summaries, &vector_summaries, &xyz_overlays);
 
         let (top_bar_actions, bar_rect) = top_bar::show_top_bar(
             ctx,
             viewport_rect,
             TopBarInputs {
-                active_basemap,
-                custom_xyz_configured: settings
-                    .xyz
-                    .active_profile()
-                    .is_some_and(crate::storage::settings::XyzProfile::is_configured),
-                show_graticule: settings.show_graticule,
                 adapter_label: &self.adapter_label,
                 visible_source_count,
+                total_source_count,
                 raster_layer_count: self.scene.overlays().layer_count(),
                 unavailable_layer_count: self.restore_tracker.unavailable_count(),
                 layers_open: self.panels.layers_open,
@@ -358,7 +363,7 @@ impl VeldmapApp {
         (repaint, bar_rect)
     }
 
-    fn show_settings_if_open(&mut self, ctx: &egui::Context) -> bool {
+    fn show_settings_if_open(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
         if !self.panels.settings.is_open() {
             return false;
         }
@@ -373,7 +378,7 @@ impl VeldmapApp {
         );
         let mut needs_repaint = false;
         for action in settings_actions {
-            needs_repaint |= self.apply_settings_action(ctx, action);
+            needs_repaint |= self.apply_settings_action(ctx, action, frame);
         }
         needs_repaint
     }
@@ -383,7 +388,7 @@ impl VeldmapApp {
         ctx: &egui::Context,
         frame: &eframe::Frame,
     ) -> bool {
-        let mut needs_repaint = self.show_settings_if_open(ctx);
+        let mut needs_repaint = self.show_settings_if_open(ctx, frame);
         if self.panels.quick_help_open {
             let prev_open = self.panels.quick_help_open;
             let _ =
@@ -392,8 +397,8 @@ impl VeldmapApp {
                 needs_repaint = true;
             }
         }
-        // Standalone `Order::Middle` creation dialogs: STAC Catalog Search & Band Math Builder.
-        needs_repaint |= self.show_stac_dialog_if_open(ctx, frame);
+        // Standalone `Order::Middle` Band Math Builder dialog (STAC is right-docked
+        // in `show_floating_shell_chrome` mutually exclusively with Inspector).
         needs_repaint |= self.show_band_math_dialog_if_open(ctx, frame);
         if let Some(crs_action) = show_crs_picker_window(ctx, &mut self.panels.crs_picker) {
             needs_repaint |= self.apply_crs_picker_action(crs_action);
@@ -456,12 +461,17 @@ impl VeldmapApp {
             let crs_preview = Some(preview_pending.crs.primary_line());
             let export_busy = self.png_export.is_busy();
             let export_notice = self.png_export.last_notice().map(str::to_owned);
+            let viewport_px = self.viewport.viewport_rect().map(|r| {
+                let vp = viewport_pixels(ctx, r);
+                (vp.width_px, vp.height_px)
+            });
             let (export_open, export_opts) = self.png_export.modal_state_mut();
             let (png_action, _modal_rect) = show_export_png_window(
                 ctx,
                 export_open,
                 export_opts,
                 ExportPngWindowInputs {
+                    viewport_px,
                     has_colorbar,
                     has_legend,
                     has_kpi_table,
@@ -487,12 +497,14 @@ impl VeldmapApp {
             }
         }
         if self.panels.export_geotiff.open {
+            let layer_summaries = self.scene.overlays().layer_summaries_arc();
             let layers = self.scene.overlays().layer_list_entries();
             let aois = self.scene.vectors().polygon_aoi_options();
-            let bounds = self
-                .panels
-                .export_geotiff
-                .sync_and_resolve_bounds(&layers, &aois);
+            let bounds = self.panels.export_geotiff.sync_and_resolve_bounds(
+                &layer_summaries,
+                &layers,
+                &aois,
+            );
             let progress = self.scene.geotiff_export().progress().cloned();
             let last_outcome = self.scene.geotiff_export().last_outcome().cloned();
             let viewport_bbox =
@@ -639,6 +651,7 @@ impl VeldmapApp {
             LayersPanelInputs {
                 active_basemap,
                 custom_xyz_configured,
+                show_graticule: settings.show_graticule,
                 layer_summaries: &layer_summaries,
                 vector_summaries: &vector_summaries,
                 xyz_overlays: &xyz_overlays,
@@ -655,33 +668,38 @@ impl VeldmapApp {
         (needs_repaint, Some(panel_rect))
     }
 
-    fn show_stac_dialog_if_open(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    fn show_floating_stac_if_open(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        frame: &eframe::Frame,
+    ) -> (bool, Option<egui::Rect>) {
         if !self.panels.stac_dialog_open {
-            return false;
+            return (false, None);
         }
         let prev_open = self.panels.stac_dialog_open;
         let vector_summaries = self.scene.vectors().summaries();
-        let stac_actions = {
+        let (stac_actions, panel_rect) = {
             let stac_view = self
                 .scene
                 .stac()
                 .view_snapshot(&self.storage.settings().stac);
-            let (actions, _rect) = show_stac_dialog(
+            show_stac_dialog(
                 ctx,
+                viewport_rect,
                 &mut self.panels.stac_dialog_open,
                 &stac_view,
                 &vector_summaries,
                 self.draw_aoi_active,
                 &mut self.panels.stac,
-            );
-            actions
+            )
         };
         let mut needs_repaint = self.apply_stac_actions(stac_actions, ctx, frame);
         if prev_open && !self.panels.stac_dialog_open {
             self.cleanup_stac_transient_modes();
             needs_repaint = true;
         }
-        needs_repaint
+        (needs_repaint, panel_rect)
     }
 
     fn show_band_math_dialog_if_open(
@@ -711,35 +729,67 @@ impl VeldmapApp {
     ) -> (bool, Option<egui::Rect>) {
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         if !should_show_timeline(&layer_summaries, self.effective_basemap()) {
+            let _ = self.scene.set_timeline_browse_window(None);
             return (false, None);
         }
         let clock = self.scene.scene_clock();
         let active_date = clock.active_date();
-        let (mut lo, mut hi) = match self.scene.overlays().timeline_date_bounds() {
-            Some((lo, hi)) => (lo.min(active_date), hi.max(active_date)),
-            None => (
-                self.clock_anchor_date.add_days(-365).min(active_date),
-                self.clock_anchor_date.max(active_date),
-            ),
-        };
-        if let Some(cmp) = clock.comparison() {
-            lo = lo.min(cmp.epoch_a_date()).min(cmp.epoch_b_date());
-            hi = hi.max(cmp.epoch_a_date()).max(cmp.epoch_b_date());
-        }
-        let date_range = (lo, hi);
+        let today = veldmap_core::clock::UtcDate::today_utc();
         let context = project_timeline_context(&layer_summaries);
+        let archive_bounds = archive_bounds_for_context(&context, active_date, today);
+
+        let date_range = match context.source_kind {
+            TimelineSourceKind::LocalTimeline => {
+                let (mut lo, mut hi) = archive_bounds;
+                lo = lo.min(active_date);
+                hi = hi.max(active_date);
+                if let Some(cmp) = clock.comparison() {
+                    lo = lo.min(cmp.epoch_a_date()).min(cmp.epoch_b_date());
+                    hi = hi.max(cmp.epoch_a_date()).max(cmp.epoch_b_date());
+                }
+                (lo, hi)
+            }
+            TimelineSourceKind::CatalogMosaic | TimelineSourceKind::GibsViirsOnly => {
+                self.panels.timeline.browse.resolve_window(
+                    active_date,
+                    archive_bounds.0,
+                    archive_bounds.1,
+                    clock.comparison(),
+                )
+            }
+        };
+
+        let browse_window_for_mosaic =
+            (context.source_kind == TimelineSourceKind::CatalogMosaic).then_some(date_range);
+        let mut repaint = self
+            .scene
+            .set_timeline_browse_window(browse_window_for_mosaic);
+
         let (actions, rect) = show_timeline(
             ctx,
             viewport_rect,
             safe_rect,
             TimelineInputs {
                 clock,
+                archive_bounds,
                 date_range,
                 context: &context,
             },
             &mut self.panels.timeline,
         );
-        let repaint = self.apply_timeline_actions(actions);
+        // If user shifted the browse window or picked a new span preset in the
+        // Date & Period popover, propagate the updated window immediately to
+        // live `CatalogTemporalMosaic` layers for Priority-2 tick enrichment.
+        if context.source_kind == TimelineSourceKind::CatalogMosaic {
+            let updated_range = self.panels.timeline.browse.resolve_window(
+                active_date,
+                archive_bounds.0,
+                archive_bounds.1,
+                clock.comparison(),
+            );
+            repaint |= self.scene.set_timeline_browse_window(Some(updated_range));
+        }
+        repaint |= self.apply_timeline_actions(actions);
         (repaint, Some(rect))
     }
 
@@ -804,6 +854,9 @@ impl VeldmapApp {
         );
         let mut needs_repaint = self.apply_inspector_actions(actions, frame);
         if self.panels.inspector.tab != prev_tab {
+            if self.panels.inspector.tab != InspectorTab::Analytics {
+                self.panels.inspector.analytics.picking_pixel_point = false;
+            }
             needs_repaint |= self.sync_analytics_choropleth();
         }
         (needs_repaint, rect)
@@ -825,6 +878,7 @@ impl VeldmapApp {
         let mut needs_repaint = false;
 
         // 1. Floating 3-zone Top Bar.
+        self.reconcile_stale_omnibar_query();
         let (bar_repaint, bar_rect) = self.show_floating_top_bar(ctx, viewport_rect, frame);
         needs_repaint |= bar_repaint;
         self.viewport.push_hud_rect(bar_rect);
@@ -842,16 +896,22 @@ impl VeldmapApp {
             self.viewport.push_hud_rect(r);
         }
 
-        let (right_repaint, right_rect) =
-            self.show_floating_inspector_if_open(ctx, viewport_rect, frame);
+        let (right_repaint, right_rect) = if self.panels.inspector.open {
+            self.show_floating_inspector_if_open(ctx, viewport_rect, frame)
+        } else {
+            self.show_floating_stac_if_open(ctx, viewport_rect, frame)
+        };
         needs_repaint |= right_repaint;
         if let Some(r) = right_rect {
             self.viewport.push_hud_rect(r);
         }
 
         // 3. Right-Edge Control Column (North Compass + Vertical Tool Rail).
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let compare_bar_mode = self.build_compare_bar_mode(&layer_summaries);
         let right_edge_x = right_rect.map_or(viewport_rect.right(), |r| r.left());
         let active_rail = match self.active_viewport_tool() {
+            ViewportToolMode::Navigate if compare_bar_mode.is_some() => ToolRailMode::Swipe,
             ViewportToolMode::Navigate | ViewportToolMode::DrawAoiBox => ToolRailMode::Select,
             ViewportToolMode::Measure => ToolRailMode::Measure,
             ViewportToolMode::EditVector => ToolRailMode::Edit,
@@ -864,7 +924,8 @@ impl VeldmapApp {
             RightColumnInputs {
                 heading_deg: self.camera.heading_deg(),
                 active_tool: active_rail,
-                swipe_enabled: self.scene.overlays().layer_count() > 0 || self.swipe.is_active(),
+                swipe_enabled: self.scene.overlays().layer_count() > 0
+                    || compare_bar_mode.is_some(),
                 has_unsaved_edits: self.scene.vectors().has_dirty_layers(),
             },
         );
@@ -911,10 +972,36 @@ impl VeldmapApp {
         };
         let upper_safe_rect = safe_insets.safe_rect(viewport_rect);
 
-        // 5. Unified Top-Center Mode Pill (rendered ONLY when an exclusive tool is active).
+        // 5. Unified Top-Center Mode Pill (rendered for exclusive tools and Compare Mode,
+        //    including Dates Fade / Δ Diff so `Done` always exits Compare cleanly).
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let compare_bar_mode = self.build_compare_bar_mode(&layer_summaries);
         let mode_pill_rect = match self.active_viewport_tool() {
-            ViewportToolMode::Navigate => None,
+            ViewportToolMode::Navigate => {
+                if let Some(ref cmp_mode) = compare_bar_mode {
+                    let primary_temporal_layer =
+                        find_primary_swipe_temporal_layer(&layer_summaries);
+                    let (acts, rect) = show_mode_pill(
+                        ctx,
+                        viewport_rect,
+                        upper_safe_rect,
+                        ActiveModePill::Compare {
+                            mode: cmp_mode,
+                            layers: swipe_entries,
+                            primary_temporal_layer,
+                        },
+                    );
+                    self.viewport.push_hud_rect(rect);
+                    for act in acts {
+                        if let ModePillAction::Swipe(s_act) = act {
+                            needs_repaint |= self.apply_swipe_action(s_act);
+                        }
+                    }
+                    Some(rect)
+                } else {
+                    None
+                }
+            }
             ViewportToolMode::Measure => {
                 let summary = self.scene.measure().summary();
                 let (acts, rect) = show_mode_pill(
@@ -935,15 +1022,15 @@ impl VeldmapApp {
                 Some(rect)
             }
             ViewportToolMode::Swipe => {
-                if let Some(mode) = swipe_hud_mode {
+                if let Some(ref cmp_mode) = compare_bar_mode {
                     let primary_temporal_layer =
                         find_primary_swipe_temporal_layer(&layer_summaries);
                     let (acts, rect) = show_mode_pill(
                         ctx,
                         viewport_rect,
                         upper_safe_rect,
-                        ActiveModePill::Swipe {
-                            mode,
+                        ActiveModePill::Compare {
+                            mode: cmp_mode,
                             layers: swipe_entries,
                             primary_temporal_layer,
                         },
@@ -1012,19 +1099,35 @@ impl VeldmapApp {
             needs_repaint = true;
         }
 
-        // 6. Slim Top-Left Provenance Pill (ONLY when an analytical raster/mosaic is visible).
-        let viewport_mpp = self
-            .camera
-            .metres_per_pixel(self.viewport.viewport_height_px());
-        if let Some(prov_rect) = hud::show_provenance_pill(
-            ctx,
-            viewport_rect,
-            upper_safe_rect,
-            mode_pill_rect,
-            viewport_mpp,
-            &layer_summaries,
-        ) {
-            self.viewport.push_hud_rect(prov_rect);
+        // 6. Slim Top-Left Provenance Pill (ONLY when an analytical raster/mosaic
+        //    is visible AND Compare Mode is inactive so it never collides with the
+        //    Compare Bar or Left/Right swipe curtain badges).
+        if compare_bar_mode.is_none() {
+            let viewport_mpp = self
+                .camera
+                .metres_per_pixel(self.viewport.viewport_height_px());
+            let (prov_rect, prov_action) = hud::show_provenance_pill(
+                ctx,
+                viewport_rect,
+                upper_safe_rect,
+                mode_pill_rect,
+                viewport_mpp,
+                &layer_summaries,
+            );
+            if let Some(rect) = prov_rect {
+                self.viewport.push_hud_rect(rect);
+            }
+            if let Some(action) = prov_action {
+                match action {
+                    hud::ProvenancePillAction::ZoomInToLayer(id) => {
+                        self.zoom_in_to_streaming_altitude(Some(id));
+                        needs_repaint = true;
+                    }
+                    hud::ProvenancePillAction::JumpToDate(date) => {
+                        needs_repaint |= self.apply_ribbon_active_date(date);
+                    }
+                }
+            }
         }
 
         // 7. Contextual Floating Timeline (ONLY when temporal layer or NASA GIBS VIIRS active).
@@ -1101,16 +1204,20 @@ impl VeldmapApp {
         let mut viewport_needs_repaint = false;
         let mut swipe_hud_mode = None;
         let mut m_per_pt = 0.0;
-        let swipe_entries = if self.swipe.is_active() {
-            let (entries, changed) =
-                reconcile_active_swipe_and_comparison(&mut self.scene, &mut self.swipe);
-            if changed {
-                self.persist_session_snapshot(false, &[]);
-            }
-            entries
-        } else {
-            Vec::new()
-        };
+        let swipe_entries =
+            if self.swipe.is_active() || self.scene.scene_clock().comparison().is_some() {
+                let (entries, changed) =
+                    reconcile_active_swipe_and_comparison(&mut self.scene, &mut self.swipe);
+                if !self.is_compare_mode_active() {
+                    self.suspended_compare_dates = None;
+                }
+                if changed {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                entries
+            } else {
+                Vec::new()
+            };
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1166,8 +1273,9 @@ impl VeldmapApp {
                     } else {
                         Vec::new()
                     };
-                    let edit_draw_crosshair = tool_mode == ViewportToolMode::EditVector
-                        && self.scene.vector_edit().tool() != VectorEditTool::SelectAndEdit;
+                    let edit_draw_crosshair = (tool_mode == ViewportToolMode::EditVector
+                        && self.scene.vector_edit().tool() != VectorEditTool::SelectAndEdit)
+                        || self.is_pixel_pick_armed();
                     if let Some(ev) = self.viewport.handle_viewport_input(
                         &mut self.camera,
                         ViewportInputCtx {
@@ -1246,7 +1354,10 @@ impl VeldmapApp {
                         let fresh_handles =
                             self.scene
                                 .project_edit_handles(&self.camera, rect_xywh, vp.aspect);
-                        hud::paint_edit_handles(&painter, rect, &fresh_handles);
+                        let hover_pos = response
+                            .hover_pos()
+                            .filter(|&p| self.viewport.is_unobstructed_globe_pos(ctx, p));
+                        hud::paint_edit_handles(&painter, rect, &fresh_handles, hover_pos);
                     }
 
                     // Paint HiDPI-snapped inset-aware split-screen swipe curtain divider & handle.
@@ -1281,6 +1392,164 @@ impl VeldmapApp {
         }
     }
 
+    fn build_compare_bar_mode(
+        &self,
+        layer_summaries: &[LayerSummary],
+    ) -> Option<hud::CompareBarMode> {
+        if self.swipe.is_active() {
+            match self.swipe.target() {
+                super::swipe::AppSwipeTarget::BetweenLayers {
+                    left_layer,
+                    right_layer,
+                } => {
+                    return Some(hud::CompareBarMode::Layers {
+                        left: left_layer,
+                        right: right_layer,
+                    });
+                }
+                super::swipe::AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
+                    let mut is_catalog = true;
+                    let mut supports_scalar_diff = false;
+                    let mut supports_cross_fade = true;
+                    let mut a_label = "Epoch A".to_owned();
+                    let mut b_label = "Epoch B".to_owned();
+                    if let Some(summary) = layer_summaries.iter().find(|s| s.id == layer_id) {
+                        match &summary.kind {
+                            LayerSummaryKind::CatalogMosaic(cm) => {
+                                is_catalog = true;
+                                supports_scalar_diff =
+                                    cm.lens.is_analytical() && cm.band_math.is_scalar;
+                                supports_cross_fade = !supports_scalar_diff;
+                                if let Some(ref d) = cm.epoch_a_date {
+                                    a_label = d.clone();
+                                }
+                                b_label = cm.epoch_b_date.clone();
+                            }
+                            LayerSummaryKind::Timeline(tl) => {
+                                is_catalog = false;
+                                supports_scalar_diff = tl.supports_scalar_diff;
+                                supports_cross_fade = tl.supports_cross_fade;
+                                if let Some(ref_idx) = tl.compare.ref_idx()
+                                    && let Some(ep_a) = tl.epochs.get(ref_idx)
+                                {
+                                    a_label = ep_a.date_label.clone();
+                                }
+                                if let Some(ep_b) = tl.epochs.get(tl.active_idx) {
+                                    b_label = ep_b.date_label.clone();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let (left_label, right_label) = if swapped {
+                        (b_label, a_label)
+                    } else {
+                        (a_label, b_label)
+                    };
+                    return Some(hud::CompareBarMode::Dates {
+                        layer_id,
+                        is_catalog,
+                        supports_scalar_diff,
+                        supports_cross_fade,
+                        mode: hud::CompareDatesMode::Swipe {
+                            left_label,
+                            right_label,
+                        },
+                    });
+                }
+            }
+        }
+
+        let cmp = self.scene.scene_clock().comparison()?;
+        let default_a = cmp.epoch_a_date().format_iso();
+        let default_b = cmp.epoch_b_date().format_iso();
+        let comparing = layer_summaries.iter().rev().find(|s| match &s.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => {
+                !matches!(cm.compare, CatalogMosaicCompareMode::Single)
+            }
+            LayerSummaryKind::Timeline(tl) => !matches!(tl.compare, TimelineCompareMode::Single),
+            _ => false,
+        })?;
+        match &comparing.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => {
+                let supports_scalar_diff = cm.lens.is_analytical() && cm.band_math.is_scalar;
+                let supports_cross_fade = !supports_scalar_diff;
+                let date_a = cm.epoch_a_date.clone().unwrap_or(default_a);
+                let date_b = cm.epoch_b_date.clone();
+                let mode = match cm.compare {
+                    CatalogMosaicCompareMode::CrossFade { blend_t } => {
+                        hud::CompareDatesMode::Fade {
+                            blend_t,
+                            date_a,
+                            date_b,
+                        }
+                    }
+                    CatalogMosaicCompareMode::ScalarDiff => hud::CompareDatesMode::ScalarDiff {
+                        diff_sign: cm.band_math.diff_sign,
+                        colormap: cm.diff_colormap,
+                        invert_colormap: cm.diff_invert_colormap,
+                    },
+                    CatalogMosaicCompareMode::EpochSwipe | CatalogMosaicCompareMode::Single => {
+                        hud::CompareDatesMode::Swipe {
+                            left_label: date_a,
+                            right_label: date_b,
+                        }
+                    }
+                };
+                Some(hud::CompareBarMode::Dates {
+                    layer_id: comparing.id,
+                    is_catalog: true,
+                    supports_scalar_diff,
+                    supports_cross_fade,
+                    mode,
+                })
+            }
+            LayerSummaryKind::Timeline(tl) => {
+                let date_a = tl
+                    .compare
+                    .ref_idx()
+                    .and_then(|idx| tl.epochs.get(idx))
+                    .map(|e| e.date_label.clone())
+                    .unwrap_or(default_a);
+                let date_b = tl
+                    .epochs
+                    .get(tl.active_idx)
+                    .map(|e| e.date_label.clone())
+                    .unwrap_or(default_b);
+                let diff_sign = tl
+                    .band_math
+                    .as_ref()
+                    .map_or(DiffSign::PostMinusPre, |bm| bm.diff_sign);
+                let mode = match tl.compare {
+                    TimelineCompareMode::CrossFade { blend_t, .. } => hud::CompareDatesMode::Fade {
+                        blend_t,
+                        date_a,
+                        date_b,
+                    },
+                    TimelineCompareMode::ScalarDiff { .. } => hud::CompareDatesMode::ScalarDiff {
+                        diff_sign,
+                        colormap: tl.diff_colormap,
+                        invert_colormap: tl.diff_invert_colormap,
+                    },
+                    TimelineCompareMode::EpochSwipe { .. } | TimelineCompareMode::Single => {
+                        hud::CompareDatesMode::Swipe {
+                            left_label: date_a,
+                            right_label: date_b,
+                        }
+                    }
+                };
+                Some(hud::CompareBarMode::Dates {
+                    layer_id: comparing.id,
+                    is_catalog: false,
+                    supports_scalar_diff: tl.supports_scalar_diff,
+                    supports_cross_fade: tl.supports_cross_fade,
+                    mode,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn swipe_hud_mode(&self) -> hud::SwipeHudMode {
         match self.swipe.target() {
             super::swipe::AppSwipeTarget::BetweenLayers {
@@ -1292,13 +1561,11 @@ impl VeldmapApp {
             },
             super::swipe::AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
                 let summaries = self.scene.overlays().layer_summaries_arc();
-                let mut layer_name = "Epochs".to_owned();
                 let mut a_label = "Epoch A".to_owned();
                 let mut b_label = "Epoch B".to_owned();
                 if let Some(summary) = summaries.iter().find(|s| s.id == layer_id) {
-                    layer_name = summary.name.clone();
                     match &summary.kind {
-                        crate::layers::LayerSummaryKind::Timeline(tl) => {
+                        LayerSummaryKind::Timeline(tl) => {
                             if let Some(ref_idx) = tl.compare.ref_idx()
                                 && let Some(ep_a) = tl.epochs.get(ref_idx)
                             {
@@ -1308,7 +1575,7 @@ impl VeldmapApp {
                                 b_label = ep_b.date_label.clone();
                             }
                         }
-                        crate::layers::LayerSummaryKind::CatalogMosaic(cm) => {
+                        LayerSummaryKind::CatalogMosaic(cm) => {
                             if let Some(ref d) = cm.epoch_a_date {
                                 a_label = d.clone();
                             }
@@ -1323,7 +1590,6 @@ impl VeldmapApp {
                     (a_label, b_label)
                 };
                 hud::SwipeHudMode::IntraLayerEpochs {
-                    layer_name,
                     left_label,
                     right_label,
                 }
@@ -1386,7 +1652,7 @@ impl VeldmapApp {
                 self.toggle_vector_editor();
                 active = true;
             } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num4)) {
-                if self.scene.overlays().layer_count() > 0 || self.swipe.is_active() {
+                if self.scene.overlays().layer_count() > 0 || self.is_compare_mode_active() {
                     self.toggle_swipe_tool();
                     active = true;
                 }
@@ -1397,7 +1663,7 @@ impl VeldmapApp {
                 if self.panels.inspector.open {
                     self.close_inspector();
                 } else {
-                    self.panels.inspector.open = true;
+                    self.open_inspector();
                 }
                 active = true;
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
@@ -1418,9 +1684,17 @@ impl VeldmapApp {
                 } else if ctx.input(|i| {
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
                 }) {
-                    let _ = self
-                        .scene
-                        .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs));
+                    let summary = self.scene.vector_editor_summary();
+                    if summary.can_delete_selected_vertex {
+                        let _ = self
+                            .scene
+                            .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs));
+                    } else if summary.selected_row.is_some() {
+                        let _ = self
+                            .scene
+                            .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
+                        self.panels.vector_editor.invalidate_drafts();
+                    }
                     active = true;
                 } else if ctx.input(|i| {
                     (i.modifiers.ctrl || i.modifiers.command)

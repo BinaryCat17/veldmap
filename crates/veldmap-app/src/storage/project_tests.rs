@@ -69,6 +69,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
     ));
     proj.open_layers
         .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+            id: None,
             remote: SavedRemoteAssetRef {
                 url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
                 auth_mode: Some(StacCogAuthMode::FromSearchResult),
@@ -89,6 +90,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         }));
     proj.open_layers
         .push(SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
+            id: None,
             title: "Mixed NDVI".to_owned(),
             visible: true,
             opacity: 1.0,

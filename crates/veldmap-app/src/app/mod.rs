@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use thiserror::Error;
-use veldmap_core::clock::UtcDate;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::Wakeup;
 use veldmap_storage::detect_memory_budget;
@@ -194,12 +193,14 @@ pub struct VeldmapApp {
     last_synced_analytics_gen: u64,
     draw_aoi_active: bool,
     swipe: SwipeState,
+    suspended_compare_dates: Option<veldmap_core::clock::SceneEpochComparison>,
     png_export: PngExportController,
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
     context_menu_geo: Option<(f64, f64)>,
     click_inspect_anchor: Option<egui::Pos2>,
     status_notice: StatusNotice,
-    clock_anchor_date: UtcDate,
+    omnibar_anchor: Option<(f64, f64)>,
+    had_any_layers: bool,
     close_guard: CloseGuard,
     fallback_font_bytes: Option<Arc<[u8]>>,
     loaded_fallback_font_path: Option<PathBuf>,
@@ -555,7 +556,7 @@ impl VeldmapApp {
         theme::apply_veldmap_theme(&cc.egui_ctx);
 
         let offline_policy = OfflinePolicy::from_flags(offline_locked, settings.offline_mode);
-        let scene = SceneState::new(
+        let mut scene = SceneState::new(
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),
             storage.disk_cache(),
@@ -571,11 +572,13 @@ impl VeldmapApp {
             .map(veldmap_storage::StoragePaths::gazetteer_override_path);
 
         let restored_session = storage.session().clone();
+        if restored_session.workspace.scene_clock.is_none() {
+            scene.restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
+        }
         let camera = restored_session
             .last_camera
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
 
-        let clock_anchor_date = scene.scene_clock().active_date();
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         let dev_remote = match dev_remote_startup {
             Some(ref cfg) => Some(
@@ -607,12 +610,14 @@ impl VeldmapApp {
             last_synced_analytics_gen: 0,
             draw_aoi_active: false,
             swipe: SwipeState::default(),
+            suspended_compare_dates: None,
             png_export,
             geotiff_preview_cache: None,
             context_menu_geo: None,
             click_inspect_anchor: None,
             status_notice: StatusNotice::default(),
-            clock_anchor_date,
+            omnibar_anchor: None,
+            had_any_layers: false,
             close_guard: CloseGuard::default(),
             fallback_font_bytes,
             loaded_fallback_font_path,
@@ -679,13 +684,11 @@ impl VeldmapApp {
     pub(super) fn default_export_caption_and_provenance(&self) -> (String, Option<String>) {
         let layers = self.scene.overlays().layer_summaries_arc();
         let clock = self.scene.scene_clock();
-        let settings = self.storage.settings();
         let swipe = self.swipe.is_active().then(|| self.swipe.target());
         png_export::build_default_export_caption_and_provenance(
             &layers,
             &clock,
             self.effective_basemap(),
-            &settings.gibs_date,
             swipe,
         )
     }
@@ -774,16 +777,24 @@ pub(super) fn compute_safe_focus_pose(
 
 impl VeldmapApp {
     /// Reconcile `< 1180 pt` opposite-panel auto-collapse against the current
-    /// viewport width, closing the Inspector cleanly if collapsed.
+    /// viewport width, closing the Right Floating Panel (`Inspector` or docked
+    /// `STAC Search`) cleanly if collapsed.
     pub(super) fn reconcile_narrow_panels(&mut self, ctx: &egui::Context) -> bool {
         let screen_width = ctx.content_rect().width();
+        let stac_visible = self.panels.stac_dialog_open && !self.draw_aoi_active;
+        let mut right_open = self.panels.inspector.open || stac_visible;
         if self.panels.panel_collapse.reconcile(
             screen_width,
             &mut self.panels.layers_open,
-            &mut self.panels.inspector.open,
+            &mut right_open,
         ) {
-            if !self.panels.inspector.open {
-                self.close_inspector();
+            if !right_open {
+                if self.panels.inspector.open {
+                    self.close_inspector();
+                }
+                if stac_visible {
+                    self.close_stac_dialog();
+                }
             }
             true
         } else {
@@ -792,6 +803,20 @@ impl VeldmapApp {
     }
 
     pub(super) fn focus_in_safe_rect(&mut self, lat: f64, lon: f64, radius_deg: f64) {
+        self.focus_in_safe_rect_with_max_height(lat, lon, radius_deg, None);
+    }
+
+    /// Focus `(lat, lon)` framing `radius_deg` inside `safe_rect`, optionally
+    /// capping the resulting camera altitude to `max_height_m` (e.g. `<= 22 km`
+    /// for cities/places so users land directly inside 10 m Sentinel-2
+    /// streaming altitude).
+    pub(super) fn focus_in_safe_rect_with_max_height(
+        &mut self,
+        lat: f64,
+        lon: f64,
+        radius_deg: f64,
+        max_height_m: Option<f64>,
+    ) {
         let clamped_radius = radius_deg.max(0.000_2);
         if let Some((target_lat, target_lon, height_m)) = compute_safe_focus_pose(
             lat,
@@ -800,10 +825,100 @@ impl VeldmapApp {
             self.viewport.viewport_rect(),
             self.viewport.safe_rect(),
         ) {
+            let final_h = match max_height_m {
+                Some(cap) if cap.is_finite() && cap > 0.0 => height_m.min(cap),
+                _ => height_m,
+            };
             self.camera
-                .fly_to_pose(target_lat, target_lon, height_m, 0.0);
+                .fly_to_pose(target_lat, target_lon, final_h, 0.0);
+        } else if let Some(cap) = max_height_m.filter(|c| c.is_finite() && *c > 0.0) {
+            let mut scratch = Camera::default();
+            scratch.focus(lat, lon, clamped_radius);
+            scratch.advance(1.0);
+            let final_h = scratch.height_m().min(cap);
+            self.camera.fly_to_pose(lat, lon, final_h, 0.0);
         } else {
             self.camera.focus(lat, lon, clamped_radius);
+        }
+    }
+
+    /// Smoothly fly straight down over the current globe center to a reliable
+    /// streaming altitude (`~25 km` for 10 m Sentinel-2 `CatalogMosaic`,
+    /// `~120 km` for 30 m COP-DEM `DemMosaic`, also bounded to yield
+    /// `<= required_mpp * 0.5`).
+    pub(super) fn zoom_in_to_streaming_altitude(&mut self, layer_id: Option<LayerId>) {
+        let summaries = self.scene.overlays().layer_summaries_arc();
+        let target_layer = layer_id
+            .and_then(|id| summaries.iter().find(|l| l.id == id))
+            .or_else(|| {
+                summaries.iter().rev().find(|l| {
+                    matches!(
+                        l.kind,
+                        crate::layers::LayerSummaryKind::CatalogMosaic(_)
+                            | crate::layers::LayerSummaryKind::DemMosaic(_)
+                    )
+                })
+            });
+        let (default_h, required_mpp) = match target_layer.map(|l| &l.kind) {
+            Some(crate::layers::LayerSummaryKind::DemMosaic(_)) => (120_000.0_f64, 500.0_f64),
+            Some(crate::layers::LayerSummaryKind::CatalogMosaic(cm)) => {
+                (25_000.0_f64, cm.required_mpp)
+            }
+            _ => (25_000.0_f64, 150.0_f64),
+        };
+        let vh_px = self.viewport.viewport_height_px().max(240.0);
+        let half_fov_tan = (25.0_f64).to_radians().tan();
+        let mpp_height = (required_mpp * 0.5 * vh_px) / (2.0 * half_fov_tan);
+        let streaming_h = default_h.min(mpp_height).max(2_000.0);
+        let (lat, lon) = self.camera.center();
+        let next_h = self.camera.height_m().min(streaming_h);
+        self.camera
+            .fly_to_pose(lat, lon, next_h, self.camera.heading_deg());
+    }
+
+    /// Clear stale Omnibar query text when the Omnibar does not have keyboard
+    /// focus and either all layers were removed or the camera moved `> 2×`
+    /// current viewport span away from the last selected Omnibar destination.
+    pub(super) fn reconcile_stale_omnibar_query(&mut self) {
+        let has_any_layers = self.scene.overlays().layer_count() > 0
+            || self.scene.vectors().len() > 0
+            || self.scene.basemap().has_active_xyz_overlays();
+        let all_cleared = self.had_any_layers && !has_any_layers;
+        self.had_any_layers = has_any_layers;
+
+        if self.panels.top_bar.omnibar.has_focus || self.panels.top_bar.omnibar.popup_open {
+            return;
+        }
+        if self.panels.top_bar.omnibar.query.trim().is_empty() {
+            self.omnibar_anchor = None;
+            return;
+        }
+        if all_cleared {
+            self.panels.top_bar.omnibar.clear();
+            self.scene.clear_online_geocode();
+            self.omnibar_anchor = None;
+            return;
+        }
+        if self.camera.is_flying() {
+            return;
+        }
+        if let Some((anchor_lat, anchor_lon)) = self.omnibar_anchor {
+            let (cur_lat, cur_lon) = self.camera.center();
+            let dlat = cur_lat - anchor_lat;
+            let dlon = (cur_lon - anchor_lon + 540.0).rem_euclid(360.0) - 180.0;
+            let cos_lat = ((cur_lat + anchor_lat) * 0.5)
+                .to_radians()
+                .cos()
+                .abs()
+                .max(0.1);
+            let dist_deg = dlat.hypot(dlon * cos_lat);
+            let vh_px = self.viewport.viewport_height_px().max(240.0);
+            let span_deg = (self.camera.metres_per_pixel(vh_px) * vh_px) / 111_320.0;
+            if dist_deg > (2.0 * span_deg).max(0.05) {
+                self.panels.top_bar.omnibar.clear();
+                self.scene.clear_online_geocode();
+                self.omnibar_anchor = None;
+            }
         }
     }
 
@@ -1035,6 +1150,11 @@ impl eframe::App for VeldmapApp {
         let analytics_gen = self.scene.analytics().result_gen();
         if analytics_gen != self.last_synced_analytics_gen {
             self.last_synced_analytics_gen = analytics_gen;
+            self.analytics_view.ref_epoch_user_overridden = false;
+            self.analytics_view.ref_epoch_pos = None;
+            needs_repaint |= self.sync_analytics_ref_epoch_with_compare();
+            needs_repaint |= self.sync_analytics_choropleth();
+        } else if self.sync_analytics_ref_epoch_with_compare() {
             needs_repaint |= self.sync_analytics_choropleth();
         }
 
@@ -1302,7 +1422,6 @@ mod cli_tests {
             &[],
             &SceneClock::default(),
             eff,
-            &storage.settings().gibs_date,
             None,
         );
         assert!(

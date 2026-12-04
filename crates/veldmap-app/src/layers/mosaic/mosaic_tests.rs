@@ -23,11 +23,22 @@ use crate::layers::mosaic::planner::{
 use crate::layers::remote_opener::OpenSlotError;
 
 fn make_tick(id: &str, datetime: &str, cloud: Option<f32>, mgrs: &str) -> CatalogTickItem {
+    make_tick_with_nodata(id, datetime, cloud, None, mgrs)
+}
+
+fn make_tick_with_nodata(
+    id: &str,
+    datetime: &str,
+    cloud: Option<f32>,
+    nodata: Option<f32>,
+    mgrs: &str,
+) -> CatalogTickItem {
     CatalogTickItem {
         id: id.to_owned(),
         collection: Some("sentinel-2-l2a".to_owned()),
         datetime: Some(datetime.to_owned()),
         cloud_cover: cloud,
+        nodata_percentage: nodata,
         platform: Some("sentinel-2a".to_owned()),
         mgrs_tile: Some(mgrs.to_owned()),
         processing_level: Some("L2A".to_owned()),
@@ -62,6 +73,7 @@ fn make_s2_stac_item(id: &str) -> StacItem {
         datetime: Some("2025-07-15T10:20:30Z".to_owned()),
         bbox: Some([10.0, 45.0, 11.0, 46.0]),
         cloud_cover: Some(5.0),
+        nodata_percentage: None,
         platform: Some("sentinel-2a".to_owned()),
         mgrs_tile: Some("32TLS".to_owned()),
         processing_level: Some("L2A".to_owned()),
@@ -175,7 +187,7 @@ fn single_pass_and_cloud_free_composite_scene_selection_and_month_spanning() {
     assert!(cfc_months.contains(&july));
 
     let items = vec![
-        make_tick("S2_JUN25_CLEAR", "2025-06-25T10:00:00Z", Some(5.0), "32TLS"),
+        make_tick("S2_JUN27_CLEAR", "2025-06-27T10:00:00Z", Some(5.0), "32TLS"),
         make_tick("S2_JUN29_MID", "2025-06-29T10:00:00Z", Some(15.0), "32TLS"),
         make_tick("S2_JUL02_NEAR", "2025-07-02T10:00:00Z", Some(20.0), "32TLS"),
         make_tick(
@@ -210,7 +222,7 @@ fn single_pass_and_cloud_free_composite_scene_selection_and_month_spanning() {
     assert_eq!(cfc.len(), MAX_COMPOSITE_STACK_PER_TILE);
     assert_eq!(
         cfc.last().map(|t| t.id.as_str()),
-        Some("S2_JUN25_CLEAR"),
+        Some("S2_JUN27_CLEAR"),
         "painter's order must place best/clearest scene last: {cfc:?}"
     );
     assert!(
@@ -284,6 +296,7 @@ fn stac_item_open_plan_maps_visual_and_analytical_presets_without_stac_module() 
         collection: Some("landsat-c2-l2".to_owned()),
         datetime: Some("2025-07-15T16:40:00Z".to_owned()),
         cloud_cover: Some(3.0),
+        nodata_percentage: None,
         platform: Some("landsat-9".to_owned()),
         processing_level: Some("L2".to_owned()),
         mgrs_tile: None,
@@ -972,5 +985,576 @@ fn catalog_mosaic_frame_snapshot_detects_in_place_tick_cloud_and_interior_date_c
     assert_ne!(
         snap_a, snap_b,
         "frame_snapshot must change when cached tile panning alters tick cloud cover with constant count & bounds"
+    );
+}
+
+#[test]
+fn planner_nodata_and_unknown_cloud_cover_rules_for_single_pass_and_cloud_free_composite() {
+    use crate::layers::mosaic::planner::{
+        composite_stack_cap_for_visible_tiles, select_scenes_for_mgrs_tile_with_cap,
+    };
+
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+
+    // 1. Unknown cloud_cover (None) is treated as 50.0 (never 0.0):
+    //    excluded when max_cloud_cover < 50.0, included when >= 50.0.
+    let unknown_cc = vec![make_tick_with_nodata(
+        "S2_UNKNOWN_CC",
+        "2025-07-15T10:00:00Z",
+        None,
+        Some(0.0),
+        "32TLS",
+    )];
+    assert!(
+        select_scenes_for_mgrs_tile(
+            &unknown_cc,
+            "32TLS",
+            target,
+            SceneTemporalMode::SinglePass,
+            40.0
+        )
+        .is_empty(),
+        "cloud_cover: None must default to 50.0 and be filtered out at max_cloud_cover=40%"
+    );
+    assert_eq!(
+        select_scenes_for_mgrs_tile(
+            &unknown_cc,
+            "32TLS",
+            target,
+            SceneTemporalMode::SinglePass,
+            50.0
+        )
+        .len(),
+        1,
+        "cloud_cover: None (50.0) must be eligible at max_cloud_cover=50%"
+    );
+
+    // 2. SinglePass ranks full-coverage (nodata <= 25%) ahead of a closer swath sliver (nodata > 25%),
+    //    falling back to a sliver only if no full-coverage pass exists in the window.
+    let sliver_and_full = vec![
+        make_tick_with_nodata(
+            "S2_SLIVER_EXACT_DATE",
+            "2025-07-15T10:00:00Z",
+            Some(2.0),
+            Some(80.0),
+            "32TLS",
+        ),
+        make_tick_with_nodata(
+            "S2_FULL_2D_AWAY",
+            "2025-07-13T10:00:00Z",
+            Some(10.0),
+            Some(5.0),
+            "32TLS",
+        ),
+    ];
+    let sp = select_scenes_for_mgrs_tile(
+        &sliver_and_full,
+        "32TLS",
+        target,
+        SceneTemporalMode::SinglePass,
+        50.0,
+    );
+    assert_eq!(sp.len(), 1);
+    assert_eq!(
+        sp[0].id, "S2_FULL_2D_AWAY",
+        "SinglePass must prefer full-coverage pass over closer swath sliver"
+    );
+
+    let sliver_only = vec![sliver_and_full[0].clone()];
+    let sp_fallback = select_scenes_for_mgrs_tile(
+        &sliver_only,
+        "32TLS",
+        target,
+        SceneTemporalMode::SinglePass,
+        50.0,
+    );
+    assert_eq!(sp_fallback.len(), 1);
+    assert_eq!(
+        sp_fallback[0].id, "S2_SLIVER_EXACT_DATE",
+        "SinglePass must fall back to swath sliver if no full-coverage scene exists"
+    );
+
+    // 3. CloudFreeComposite scores by eff_clear = (1 - nodata/100) * (1 - cc/100) and guarantees
+    //    a full-coverage scene at the bottom of the stack (index 0) whenever any exists, even if
+    //    slivers have higher raw eff_clear!
+    let cfc_items = vec![
+        // Sliver 1: nodata=30%, cc=0% -> eff_clear = 0.70
+        make_tick_with_nodata(
+            "S2_SLIVER_A",
+            "2025-07-15T10:00:00Z",
+            Some(0.0),
+            Some(30.0),
+            "32TLS",
+        ),
+        // Sliver 2: nodata=32%, cc=0% -> eff_clear = 0.68
+        make_tick_with_nodata(
+            "S2_SLIVER_B",
+            "2025-07-14T10:00:00Z",
+            Some(0.0),
+            Some(32.0),
+            "32TLS",
+        ),
+        // Sliver 3: nodata=35%, cc=0% -> eff_clear = 0.65
+        make_tick_with_nodata(
+            "S2_SLIVER_C",
+            "2025-07-13T10:00:00Z",
+            Some(0.0),
+            Some(35.0),
+            "32TLS",
+        ),
+        // Full-coverage: nodata=5%, cc=40% -> eff_clear = 0.57 (lower than 3 slivers, yet full!)
+        make_tick_with_nodata(
+            "S2_FULL_BASE",
+            "2025-07-12T10:00:00Z",
+            Some(40.0),
+            Some(5.0),
+            "32TLS",
+        ),
+    ];
+    let cfc = select_scenes_for_mgrs_tile_with_cap(
+        &cfc_items,
+        "32TLS",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        50.0,
+        MAX_COMPOSITE_STACK_PER_TILE,
+        None,
+    );
+    assert_eq!(cfc.len(), MAX_COMPOSITE_STACK_PER_TILE);
+    assert_eq!(
+        cfc[0].id, "S2_FULL_BASE",
+        "CloudFreeComposite must place a full-coverage scene at index 0 (bottom) to prevent swath holes: {cfc:?}"
+    );
+    assert_eq!(
+        cfc.last().map(|t| t.id.as_str()),
+        Some("S2_SLIVER_A"),
+        "clearest candidate must remain on top (last in painter's order): {cfc:?}"
+    );
+
+    // 4. Adaptive composite stack cap: 4 for <= 4 tiles, 3 for 5..=6 tiles, 2 for > 6 tiles.
+    assert_eq!(composite_stack_cap_for_visible_tiles(1), 4);
+    assert_eq!(composite_stack_cap_for_visible_tiles(4), 4);
+    assert_eq!(composite_stack_cap_for_visible_tiles(5), 3);
+    assert_eq!(composite_stack_cap_for_visible_tiles(6), 3);
+    assert_eq!(composite_stack_cap_for_visible_tiles(7), 2);
+    assert_eq!(composite_stack_cap_for_visible_tiles(9), 2);
+}
+
+#[test]
+fn take_pending_work_opens_scenes_breadth_first_across_visible_mgrs_tiles() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            max_cloud_cover: 50.0,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    let july = YearMonth::new(2025, 7).expect("july");
+    let t0 = Instant::now();
+
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned(), "32TLT".to_owned()],
+        CatalogStreamKind::BandMath("ndvi".to_owned()),
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                make_tick("S2_TLS_BEST", "2025-07-15T10:00:00Z", Some(2.0), "32TLS"),
+                make_tick("S2_TLS_MID", "2025-07-12T10:00:00Z", Some(12.0), "32TLS"),
+                make_tick("S2_TLS_BASE", "2025-07-10T10:00:00Z", Some(25.0), "32TLS"),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "32TLT".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                make_tick("S2_TLT_BEST", "2025-07-15T10:00:00Z", Some(3.0), "32TLT"),
+                make_tick("S2_TLT_MID", "2025-07-12T10:00:00Z", Some(14.0), "32TLT"),
+                make_tick("S2_TLT_BASE", "2025-07-10T10:00:00Z", Some(28.0), "32TLT"),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+    let work = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(work.hydrates.len(), 1, "expected 1 batched hydrate request");
+    let hydrate = &work.hydrates[0];
+    let hydrate_ids: Vec<&str> = hydrate.item_ids.iter().map(String::as_str).collect();
+    assert_eq!(
+        &hydrate_ids[0..2],
+        &["S2_TLS_BEST", "S2_TLT_BEST"],
+        "breadth-first priority must hydrate top scene for EVERY visible MGRS tile before depth-1 stack layers: {hydrate_ids:?}"
+    );
+
+    // Complete hydration for all requested items, then verify scene_opens also respect breadth-first order!
+    let items: Vec<StacItem> = hydrate
+        .item_ids
+        .iter()
+        .map(|id| make_s2_stac_item(id))
+        .collect();
+    let _ = mosaic.on_hydrate_complete(hydrate.seq, &hydrate.item_ids, Ok(items));
+
+    let open_work = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(
+        open_work.scene_opens.len(),
+        MAX_CONCURRENT_BANDSET_OPENS,
+        "must schedule up to MAX_CONCURRENT_BANDSET_OPENS"
+    );
+    let open_ids: Vec<&str> = open_work
+        .scene_opens
+        .iter()
+        .map(|o| o.slot_key.item_id.as_str())
+        .collect();
+    assert_eq!(
+        &open_ids[0..2],
+        &["S2_TLS_BEST", "S2_TLT_BEST"],
+        "breadth-first priority must open top scene for EVERY visible MGRS tile before depth-1 stack layers: {open_ids:?}"
+    );
+    assert_eq!(
+        open_ids[2], "S2_TLS_MID",
+        "third concurrent open advances to depth-1 layer of first tile: {open_ids:?}"
+    );
+}
+
+#[test]
+fn two_tier_priority_discovery_enriches_center_tile_only_when_p1_ready_and_online() {
+    // July 16 ± 15 days stays strictly within July 2025 for Priority 1.
+    let target = UtcDate::new(2025, 7, 16).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            qa_mask_enabled: true,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned(), "32TLT".to_owned()],
+        CatalogStreamKind::BandMath("true_color".to_owned()),
+    );
+    // Active browse window spanning 6 months (Feb..Aug 2025).
+    let b_start = UtcDate::new(2025, 2, 1).expect("b_start");
+    let b_end = UtcDate::new(2025, 8, 31).expect("b_end");
+    assert!(mosaic.set_browse_window(Some((b_start, b_end))));
+
+    let t0 = Instant::now();
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    // 1. First pass: Priority-1 pages are NOT yet cached or in-flight -> MUST emit ONLY Priority 1!
+    let w1 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    let july = YearMonth::new(2025, 7).expect("july");
+    let p1_months: Vec<(String, YearMonth)> = w1
+        .discovers
+        .iter()
+        .map(|d| (d.mgrs_tile.clone(), d.month))
+        .collect();
+    assert!(
+        p1_months.contains(&("32TLS".to_owned(), july))
+            && p1_months.contains(&("32TLT".to_owned(), july)),
+        "Priority 1 must emit active month for ALL visible MGRS tiles: {p1_months:?}"
+    );
+    assert!(
+        p1_months.iter().all(|(_, m)| *m == july),
+        "Priority 2 must NOT emit before Priority 1 pages are cached or in-flight: {p1_months:?}"
+    );
+
+    // 2. While Offline/Metered (`allow_network = false`), Priority 2 MUST be skipped completely!
+    let w_metered = mosaic.take_pending_work_at(true, false, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_metered.discovers.is_empty(),
+        "Priority 2 must be skipped when Metered or Offline"
+    );
+
+    // 3. Now all Priority-1 pages are already in-flight & online -> Priority 2 emits up to 3
+    //    additional months for the CENTER MGRS tile ONLY (`32TLS`)!
+    let w2 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        !w2.discovers.is_empty() && w2.discovers.len() <= 3,
+        "Priority 2 must be bounded to <= 3 additional months, got {:?}",
+        w2.discovers.len()
+    );
+    assert!(
+        w2.discovers.iter().all(|d| d.mgrs_tile == "32TLS"),
+        "Priority 2 must enrich ONLY the center MGRS tile (32TLS): {:?}",
+        w2.discovers
+            .iter()
+            .map(|d| (&d.mgrs_tile, d.month))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        w2.discovers.iter().all(|d| d.month != july),
+        "Priority 2 must not duplicate Priority 1 month"
+    );
+}
+
+#[test]
+fn no_clear_imagery_flag_and_too_coarse_suppresses_stale_ticks() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            max_cloud_cover: 20.0,
+            qa_mask_enabled: true,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned()],
+        CatalogStreamKind::BandMath("true_color".to_owned()),
+    );
+
+    let t0 = Instant::now();
+    let july = YearMonth::new(2025, 7).expect("july");
+    // Discovery completed, but only a 90% cloudy scene exists (filtered out by max_cloud_cover=20%).
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_CLOUDY",
+                "2025-07-15T10:00:00Z",
+                Some(90.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let summary = mosaic.to_summary();
+    assert!(
+        summary.no_clear_imagery,
+        "completed discovery with zero passing scenes must report no_clear_imagery=true"
+    );
+    assert_eq!(summary.discovered_ticks.len(), 1);
+
+    // Zooming out to orbital altitude (`too_coarse`) must suppress stale ticks from 32TLS.
+    let orbital_cam = Camera::at(47.37, 8.54, 5_000_000.0);
+    let frustum = orbital_cam.frustum(16.0 / 9.0);
+    let _ = mosaic.update_for_camera(&orbital_cam, &frustum, 5_000.0, 1280, 720, t0);
+    let coarse_summary = mosaic.to_summary();
+    assert!(coarse_summary.too_coarse);
+    assert!(
+        coarse_summary.discovered_ticks.is_empty(),
+        "too_coarse mosaic must not expose stale ticks from a previously visited region"
+    );
+    assert!(!coarse_summary.no_clear_imagery);
+}
+
+#[test]
+fn priority2_discovery_enumerates_outward_from_anchor_for_multi_year_custom_range() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            qa_mask_enabled: true,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned()],
+        CatalogStreamKind::BandMath("true_color".to_owned()),
+    );
+    // Multi-year custom range (> 24 months) with active_date near the end (2025-07-15).
+    let b_start = UtcDate::new(2020, 1, 1).expect("b_start");
+    let b_end = UtcDate::new(2025, 12, 31).expect("b_end");
+    assert!(mosaic.set_browse_window(Some((b_start, b_end))));
+
+    let t0 = Instant::now();
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    // 1. Emit Priority-1 pages first (2025-06 and 2025-07 for SinglePass around 2025-07-15).
+    let w1 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    let p1_months: Vec<YearMonth> = w1.discovers.iter().map(|d| d.month).collect();
+    let june_2025 = YearMonth::new(2025, 6).expect("2025-06");
+    let july_2025 = YearMonth::new(2025, 7).expect("2025-07");
+    assert!(
+        p1_months.contains(&june_2025) && p1_months.contains(&july_2025),
+        "expected Priority 1 to request 2025-06 and 2025-07, got {p1_months:?}"
+    );
+
+    // 2. Now Priority 2 runs and must pick the up-to-3 months nearest 2025-07, NOT 2020-01!
+    let w2 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    let p2_months: Vec<YearMonth> = w2.discovers.iter().map(|d| d.month).collect();
+    let may_2025 = YearMonth::new(2025, 5).expect("2025-05");
+    let aug_2025 = YearMonth::new(2025, 8).expect("2025-08");
+    let sep_2025 = YearMonth::new(2025, 9).expect("2025-09");
+    let jan_2020 = YearMonth::new(2020, 1).expect("2020-01");
+    assert_eq!(
+        p2_months,
+        vec![aug_2025, sep_2025, may_2025],
+        "Priority 2 must pick months adjacent to anchor 2025-07, not stall near 2020-01"
+    );
+    assert!(!p2_months.contains(&jan_2020));
+}
+
+#[test]
+fn cloud_free_composite_excludes_off_viewport_slivers_centers_window_and_excludes_scl_cirrus() {
+    use crate::layers::mosaic::planner::{
+        select_scenes_for_mgrs_tile_with_cap, viewport_geo_bbox_for_camera,
+    };
+    use veldmap_core::domain::DEFAULT_SENTINEL2_SCL_MASK_BITS;
+
+    // 1. DEFAULT_SENTINEL2_SCL_MASK_BITS excludes Thin Cirrus (1 << 10) while
+    //    preserving NoData (0), Saturated (1), Cloud Shadows (3), Medium/High Clouds (8, 9).
+    assert_eq!(DEFAULT_SENTINEL2_SCL_MASK_BITS & (1 << 10), 0);
+    assert_ne!(DEFAULT_SENTINEL2_SCL_MASK_BITS & (1 << 0), 0);
+    assert_ne!(DEFAULT_SENTINEL2_SCL_MASK_BITS & (1 << 3), 0);
+    assert_ne!(DEFAULT_SENTINEL2_SCL_MASK_BITS & (1 << 8), 0);
+    assert_ne!(DEFAULT_SENTINEL2_SCL_MASK_BITS & (1 << 9), 0);
+
+    // 2. Non-intersecting swath slivers (100% outside viewport_bbox) are excluded
+    //    behind viewport-covering passes like 15TUG_0707, and centered CloudFreeComposite(14d)
+    //    on 2024-07-15 includes forward pass 2024-07-17 AND expands fallback to +/-14d to
+    //    backfill swath-edge holes!
+    let target = UtcDate::new(2024, 7, 15).expect("target");
+    let vp_bbox = [-93.75, 41.95, -93.45, 42.15];
+
+    let make_bbox_tick = |id: &str, dt: &str, cc: f32, nodata: f32, bbox: [f64; 4]| {
+        let mut t = make_tick_with_nodata(id, dt, Some(cc), Some(nodata), "15TUG");
+        t.bbox = Some(bbox);
+        t
+    };
+
+    let ticks = vec![
+        // Off-viewport western swath sliver (0% cloud, 100% outside vp_bbox!)
+        make_bbox_tick(
+            "S2_15TUG_0714_OFF_VP_SLIVER",
+            "2024-07-14T17:19:00Z",
+            0.0,
+            10.0,
+            [-94.50, 41.90, -93.90, 42.20],
+        ),
+        // Partial eastern swath sliver inside [-7, +7] covering only ~25% of viewport
+        make_bbox_tick(
+            "S2_15TUG_0712_PARTIAL",
+            "2024-07-12T17:19:00Z",
+            1.0,
+            40.0,
+            [-93.525, 41.95, -93.40, 42.15],
+        ),
+        // Clear forward pass inside centered [-7, +7] (2024-07-17 = +2d) covering 100% of viewport
+        make_bbox_tick(
+            "S2_15TUG_0717_FWD_CLEAR",
+            "2024-07-17T17:19:00Z",
+            4.0,
+            5.0,
+            [-94.00, 41.80, -93.20, 42.30],
+        ),
+        // Fallback full-coverage pass at -8d (2024-07-07, outside [-7,+7] but inside [-14,+14])
+        make_bbox_tick(
+            "S2_15TUG_0707_FULL_BASE",
+            "2024-07-07T17:19:00Z",
+            8.0,
+            2.0,
+            [-94.00, 41.80, -93.20, 42.30],
+        ),
+    ];
+
+    // SinglePass prefers full viewport-covering pass over closer off-viewport sliver.
+    let sp = select_scenes_for_mgrs_tile_with_cap(
+        &ticks,
+        "15TUG",
+        target,
+        SceneTemporalMode::SinglePass,
+        80.0,
+        1,
+        Some(vp_bbox),
+    );
+    assert_eq!(sp.len(), 1);
+    assert_eq!(
+        sp[0].id, "S2_15TUG_0717_FWD_CLEAR",
+        "SinglePass must choose viewport-covering pass over closer non-intersecting sliver"
+    );
+
+    // CloudFreeComposite(14d) with cap=4:
+    // - Excludes S2_15TUG_0714_OFF_VP_SLIVER completely
+    // - Includes forward pass S2_15TUG_0717_FWD_CLEAR (+2d) on top (last in painter's order)
+    // - Expands fallback to [-14d, +14d] and includes S2_15TUG_0707_FULL_BASE (-8d)
+    let cfc = select_scenes_for_mgrs_tile_with_cap(
+        &ticks,
+        "15TUG",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        80.0,
+        4,
+        Some(vp_bbox),
+    );
+    let ids: Vec<&str> = cfc.iter().map(|t| t.id.as_str()).collect();
+    assert!(
+        !ids.contains(&"S2_15TUG_0714_OFF_VP_SLIVER"),
+        "non-intersecting swath sliver must be excluded from composite stack: {ids:?}"
+    );
+    assert_eq!(
+        ids.last().copied(),
+        Some("S2_15TUG_0717_FWD_CLEAR"),
+        "centered 14d window must include and rank forward pass 2024-07-17 on top: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"S2_15TUG_0707_FULL_BASE"),
+        "fallback expansion to +-14d must pull in 2024-07-07 to backfill swath-edge holes: {ids:?}"
+    );
+
+    // 3. Antimeridian camera viewport_geo_bbox_for_camera falls back safely to None.
+    let mid_cam = Camera::at(42.03, -93.62, 22_000.0);
+    let mid_bbox = viewport_geo_bbox_for_camera(&mid_cam, 1280, 800).expect("mid-lat bbox");
+    assert!(mid_bbox[0] < -93.62 && mid_bbox[2] > -93.62);
+    assert!(mid_bbox[1] < 42.03 && mid_bbox[3] > 42.03);
+
+    let dateline_cam = Camera::at(0.0, 179.95, 50_000.0);
+    assert_eq!(
+        viewport_geo_bbox_for_camera(&dateline_cam, 1280, 800),
+        None,
+        "antimeridian-crossing viewport must return None to fall back gracefully"
     );
 }

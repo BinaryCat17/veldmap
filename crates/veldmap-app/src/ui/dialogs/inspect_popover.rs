@@ -9,17 +9,20 @@ use veldmap_core::geo::{GeoPoint, PlanarAreaWarning};
 
 use crate::format;
 use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue, LayerId};
+use crate::ui::WARN_TEXT_COLOR;
+use crate::ui::icons::IconKind;
 use crate::ui::status_bar::{
-    format_band_channel_sample, format_cursor_readout, format_diff_epoch_sample,
+    format_band_channel_sample, format_cursor_readout, format_diff_epoch_sample, friendly_qa_reason,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{
-    compact_button, elevated_card_frame, show_web_mercator_area_warning, small_mono,
+    compact_button, elevated_card_frame, icon_button_sized, show_web_mercator_area_warning,
+    small_mono,
 };
 use crate::vectors::{FeatureRef, InspectedVectorHit};
 
-const INSPECT_CARD_MAX_WIDTH_PT: f32 = 290.0;
-const INSPECT_CARD_MAX_HEIGHT_PT: f32 = 340.0;
+const INSPECT_CARD_MAX_WIDTH_PT: f32 = 304.0;
+const INSPECT_CARD_MAX_HEIGHT_PT: f32 = 500.0;
 
 /// Format an ISO 8601 / RFC 3339 timestamp (including sub-second nanoseconds
 /// such as `2024-07-14T17:12:34.123456Z`) into a calm `YYYY-MM-DD HH:MM UTC`
@@ -31,13 +34,11 @@ pub(crate) fn format_compact_utc_timestamp(raw: &str) -> String {
         return trimmed.to_owned();
     };
     if date_part.len() == 10
-        && time_part.len() >= 5
         && (time_part.ends_with('Z') || time_part.ends_with('z') || time_part.ends_with("+00:00"))
+        && let Some(hhmm) = time_part.get(..5)
+        && hhmm.as_bytes().get(2) == Some(&b':')
     {
-        let hhmm = &time_part[..5];
-        if hhmm.as_bytes().get(2) == Some(&b':') {
-            return format!("{date_part} {hhmm} UTC");
-        }
+        return format!("{date_part} {hhmm} UTC");
     }
     trimmed.to_owned()
 }
@@ -118,14 +119,15 @@ pub(crate) fn show_inspect_popover(
     egui::Window::new("Point Readout")
         .id(egui::Id::unique("inspect_point_readout_card"))
         .order(egui::Order::Middle)
-        .open(&mut open)
+        .title_bar(false)
+        .movable(true)
         .collapsible(false)
         .resizable(false)
         .default_pos(default_pos)
         .constrain_to(constrain_rect)
-        .fixed_size(egui::vec2(card_w, card_h))
-        .max_width(INSPECT_CARD_MAX_WIDTH_PT)
-        .max_height(INSPECT_CARD_MAX_HEIGHT_PT)
+        .default_width(card_w)
+        .max_width(card_w)
+        .max_height(card_h)
         .frame(
             egui::Frame::NONE
                 .fill(theme::POPUP_MENU_BG)
@@ -134,6 +136,32 @@ pub(crate) fn show_inspect_popover(
                 .inner_margin(egui::Margin::same(10)),
         )
         .show(ctx, |ui| {
+            ui.set_width((card_w - 22.0).max(200.0));
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new("Point Readout")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                },
+                |ui| {
+                    if icon_button_sized(
+                        ui,
+                        IconKind::Close,
+                        20.0,
+                        false,
+                        true,
+                        "Close Point Readout (Esc)",
+                    )
+                    .clicked()
+                    {
+                        open = false;
+                    }
+                },
+            );
+            ui.add_space(2.0);
             let dd = format::format_signed_dd(view.point.lat, view.point.lon);
             let dms = format::format_dms(view.point.lat, view.point.lon);
             let mgrs = format::format_mgrs_copy(view.point.lat, view.point.lon);
@@ -162,8 +190,9 @@ pub(crate) fn show_inspect_popover(
 
             ui.separator();
 
-            let scroll_h = (card_h - 98.0).max(96.0);
+            let scroll_h = (card_h - 118.0).max(96.0);
             egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .auto_shrink([false, true])
                 .max_height(scroll_h)
                 .show(ui, |ui| {
@@ -227,6 +256,21 @@ pub(crate) fn show_inspect_popover(
                                 ui.label(val_rich).on_hover_text(&tip);
                                 match &entry.readout.value {
                                     CursorReadoutValue::BandMath(bm) => {
+                                        if bm.qa_masked
+                                            && let Some(reason) = friendly_qa_reason(
+                                                bm.qa_label.as_deref(),
+                                                bm.qa_value,
+                                            )
+                                        {
+                                            let detail = match bm.qa_value {
+                                                Some(v) => format!("QA masked: {reason} (SCL {v})"),
+                                                None => format!("QA masked: {reason}"),
+                                            };
+                                            ui.colored_label(
+                                                WARN_TEXT_COLOR,
+                                                egui::RichText::new(detail).small(),
+                                            );
+                                        }
                                         let ch_summary = bm
                                             .channels
                                             .iter()
@@ -401,6 +445,7 @@ pub(crate) fn show_inspect_popover(
                             });
                         }
                     }
+                    ui.add_space(4.0);
                 });
         });
 

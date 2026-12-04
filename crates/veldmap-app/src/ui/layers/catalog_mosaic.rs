@@ -1,15 +1,14 @@
 //! Live catalog-backed temporal mosaic (`CatalogMosaic`) helpers:
 //! sensor-driven lens list, calm user-facing status + detailed telemetry tooltip,
-//! cloud-cover slider, and dual-epoch comparison style controls.
+//! and dual-epoch comparison style controls.
 
 use eframe::egui;
 use veldmap_core::domain::{builtin_product_recipes_ref, find_product_recipe, find_sensor_profile};
 
 use crate::layers::{
-    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicSummary, LayerId,
-    OverlayEdit,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicSummary,
+    CatalogStreamKind, LayerId, OverlayEdit,
 };
-use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
 use super::timeline_compare::{
@@ -41,6 +40,66 @@ pub(super) fn mosaic_lenses_for_profile(sensor_profile_id: Option<&str>) -> Vec<
     lenses
 }
 
+/// Return a plain-English, contradiction-free message stating the actual
+/// reason a `CatalogMosaic` layer is currently `too_coarse`.
+pub(in crate::ui) fn catalog_too_coarse_reason(
+    viewport_mpp: f64,
+    required_mpp: f64,
+    visible_mgrs_count: usize,
+    max_tiles: usize,
+) -> &'static str {
+    if viewport_mpp.is_finite()
+        && viewport_mpp > 0.0
+        && viewport_mpp <= required_mpp
+        && visible_mgrs_count > max_tiles
+    {
+        "Zoom in closer to load 10 m Sentinel-2 (too many tiles in view)"
+    } else {
+        "Zoom in closer to stream 10 m Sentinel-2"
+    }
+}
+
+/// Return a detailed tooltip explaining the active zoom/tile-count streaming
+/// threshold without contradicting the current viewport GSD.
+pub(in crate::ui) fn catalog_too_coarse_tooltip(
+    viewport_mpp: f64,
+    required_mpp: f64,
+    visible_mgrs_count: usize,
+    max_tiles: usize,
+) -> String {
+    if viewport_mpp.is_finite()
+        && viewport_mpp > 0.0
+        && viewport_mpp <= required_mpp
+        && visible_mgrs_count > max_tiles
+    {
+        format!(
+            "Currently viewing {visible_mgrs_count} MGRS tiles at {viewport_mpp:.0} m/px (limit: ≤{max_tiles} tiles)."
+        )
+    } else if viewport_mpp.is_finite() && viewport_mpp > 0.0 {
+        format!(
+            "Live Sentinel-2 L2A streams at ≤{required_mpp:.0} m/px and ≤{max_tiles} visible MGRS tiles (currently {viewport_mpp:.0} m/px)."
+        )
+    } else {
+        format!(
+            "Live Sentinel-2 L2A streams at ≤{required_mpp:.0} m/px and ≤{max_tiles} visible MGRS tiles."
+        )
+    }
+}
+
+/// Human-readable label for a [`CatalogStreamKind`] (never leaks raw Rust
+/// `Debug` formatting like `BandMath("true_color")`).
+pub(in crate::ui) fn catalog_stream_kind_label(
+    stream: &CatalogStreamKind,
+    lens: &CatalogMosaicLens,
+) -> String {
+    match stream {
+        CatalogStreamKind::Visual => "True Color".to_owned(),
+        CatalogStreamKind::BandMath(recipe_id) => find_product_recipe(recipe_id)
+            .map(|r| r.short_label)
+            .unwrap_or_else(|| lens.label()),
+    }
+}
+
 /// Calm user-facing status text + detailed pool telemetry tooltip for a
 /// `CatalogMosaic` layer card. `tiles_in_flight` reflects active tile fetches
 /// on the visible mosaic so the status line and loading shimmer never disagree.
@@ -50,13 +109,24 @@ pub(super) fn catalog_mosaic_calm_status(
 ) -> (String, String, bool) {
     let telemetry = format_catalog_mosaic_status(cm);
     if cm.too_coarse {
-        ("Zoom in to stream 10 m".to_owned(), telemetry, true)
+        let short = if cm.viewport_mpp.is_finite()
+            && cm.viewport_mpp > 0.0
+            && cm.viewport_mpp <= cm.required_mpp
+            && cm.visible_mgrs_count > cm.max_tiles
+        {
+            "Zoom in closer (too many tiles)".to_owned()
+        } else {
+            "Zoom in closer to stream 10 m".to_owned()
+        };
+        (short, telemetry, true)
     } else if cm.discovering_pages > 0
         || cm.hydrating_items > 0
         || cm.loading_scenes > 0
         || tiles_in_flight
     {
         ("Streaming 10 m Sentinel-2…".to_owned(), telemetry, false)
+    } else if cm.no_clear_imagery {
+        ("No clear imagery on this date".to_owned(), telemetry, true)
     } else if cm.visible_open_scenes > 0 {
         ("Ready · 10 m Sentinel-2".to_owned(), telemetry, false)
     } else {
@@ -68,11 +138,11 @@ pub(super) fn catalog_mosaic_calm_status(
 /// `▸ Clouds & Scenes` shelf.
 pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> String {
     if cm.too_coarse {
-        format!(
-            "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
+        catalog_too_coarse_tooltip(
+            cm.viewport_mpp,
             cm.required_mpp,
+            cm.visible_mgrs_count,
             cm.max_tiles,
-            cm.lens.label()
         )
     } else {
         let mut parts = vec![format!(
@@ -80,7 +150,7 @@ pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> 
             cm.visible_open_scenes, cm.visible_mgrs_count
         )];
         if let Some(stream) = &cm.active_stream_kind {
-            parts.push(format!("{stream:?}"));
+            parts.push(catalog_stream_kind_label(stream, &cm.lens));
         }
         if cm.discovering_pages > 0 {
             parts.push(format!("{} catalog", cm.discovering_pages));
@@ -93,33 +163,6 @@ pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> 
         }
         parts.join(" · ")
     }
-}
-
-/// Render the `Max cloud` percentage slider for a `CatalogMosaic` layer.
-pub(super) fn show_catalog_mosaic_cloud_slider(
-    ui: &mut egui::Ui,
-    id: LayerId,
-    drag_salt: &'static str,
-    max_cloud_cover: f32,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Max cloud").small());
-        let mut max_cc = max_cloud_cover;
-        let r = ui.add(
-            egui::Slider::new(&mut max_cc, 0.0..=100.0)
-                .step_by(5.0)
-                .suffix("%")
-                .fixed_decimals(0),
-        );
-        if let Some(commit) = track_response_drag_commit(ui, (drag_salt, id), &r).into_commit() {
-            actions.push(LayerUiAction::edit_raster_drag(
-                id,
-                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetMaxCloudCover(max_cc)),
-                commit,
-            ));
-        }
-    });
 }
 
 /// Distinct `egui` widget ID salts passed into

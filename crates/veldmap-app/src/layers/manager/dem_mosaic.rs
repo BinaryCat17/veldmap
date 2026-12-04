@@ -34,6 +34,7 @@ impl OverlayManager {
     }
 
     /// Return the active Terrain Drape modifier layer ID, if one is loaded.
+    #[cfg(test)]
     pub(crate) fn terrain_drape_layer_id(&self) -> Option<LayerId> {
         self.stack
             .layers()
@@ -47,6 +48,7 @@ impl OverlayManager {
     /// existing Terrain Drape `DemMosaic` layer by toggling visibility, or
     /// lazily opening zero-auth COP-DEM GLO-30 `Hillshade Multiply` when
     /// enabled for the first time).
+    #[cfg(test)]
     pub(crate) fn set_terrain_drape_enabled(
         &mut self,
         enabled: bool,

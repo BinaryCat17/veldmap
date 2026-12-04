@@ -105,6 +105,7 @@ pub(super) fn push_temporal_diff_uniforms(
         n,
         diff.qa_mask,
         mrt_a,
+        false,
     );
     let mut epoch_a = Vec::with_capacity(scenes_a.len());
     for scene in scenes_a {
@@ -132,6 +133,7 @@ pub(super) fn push_temporal_diff_uniforms(
         n,
         diff.qa_mask,
         mrt_b,
+        false,
     );
     if epoch_a.is_empty() || epoch_b.is_empty() {
         return PreparedTemporalDiff {
@@ -153,7 +155,7 @@ pub(super) fn push_temporal_diff_uniforms(
             invert_colormap: diff.invert_colormap,
             diff_slot: n as u32,
             diff_sign: diff.diff_sign,
-            ..CompositeUniformSpec::from_mode(&DrawBandMathMode::scalar(diff.expr), opacity)
+            ..CompositeUniformSpec::from_mode(&DrawBandMathMode::scalar(diff.expr), false, opacity)
         },
     );
 
@@ -171,6 +173,7 @@ struct RgbCrossFadeUniformInputs<'a> {
     rgb_min: [f32; 3],
     rgb_max: [f32; 3],
     rgb_gamma: f32,
+    rgb_input_is_srgb: bool,
     qa_mask: DrawQaMaskConfig,
     epoch_a: &'a [DrawBandEpoch],
     epoch_b: &'a [DrawBandEpoch],
@@ -189,7 +192,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
         rgb_min: inputs.rgb_min,
         rgb_max: inputs.rgb_max,
         rgb_gamma: inputs.rgb_gamma,
-        ..CompositeUniformSpec::from_mode(&DrawBandMathMode::Rgb, 1.0)
+        ..CompositeUniformSpec::from_mode(&DrawBandMathMode::Rgb, inputs.rgb_input_is_srgb, 1.0)
     };
     let mut prep_a = push_visible_band_scenes(
         ctx,
@@ -199,6 +202,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
         3,
         inputs.qa_mask,
         inputs.use_mrt.0,
+        true,
     );
     push_scene_bake_uniforms(arena, &mut prep_a, rgb_bake_spec);
 
@@ -210,6 +214,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
         3,
         inputs.qa_mask,
         inputs.use_mrt.1,
+        true,
     );
     push_scene_bake_uniforms(arena, &mut prep_b, rgb_bake_spec);
 
@@ -311,6 +316,7 @@ pub(super) fn push_temporal_cross_fade_uniforms(
             rgb_min,
             rgb_max,
             rgb_gamma,
+            rgb_input_is_srgb,
             qa_mask,
             epoch_a,
             epoch_b,
@@ -322,6 +328,7 @@ pub(super) fn push_temporal_cross_fade_uniforms(
                 rgb_min: *rgb_min,
                 rgb_max: *rgb_max,
                 rgb_gamma: *rgb_gamma,
+                rgb_input_is_srgb: *rgb_input_is_srgb,
                 qa_mask: *qa_mask,
                 epoch_a,
                 epoch_b,

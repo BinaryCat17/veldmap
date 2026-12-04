@@ -35,15 +35,17 @@ use crate::tile_writer::TileWriteHandle;
 const BUNDLED_ATTRIBUTION: &str = "Imagery: NASA Blue Marble Next Generation (Public Domain)";
 
 /// Resolve the active Pass-1 [`LiveBasemapSpec`] from a borrowed
-/// [`BasemapConfigView`], returning `Ok(None)` for offline (`BundledBlueMarble`)
-/// or `EllipsoidOnly` modes.
-fn spec_from_config(config: BasemapConfigView<'_>) -> Result<Option<LiveBasemapSpec>, NetError> {
+/// [`BasemapConfigView`] and current `SceneClock` UTC date (`gibs_date`),
+/// returning `Ok(None)` for offline (`BundledBlueMarble`) or `EllipsoidOnly`
+/// modes.
+fn spec_from_config(
+    config: BasemapConfigView<'_>,
+    gibs_date: &str,
+) -> Result<Option<LiveBasemapSpec>, NetError> {
     match config.active_basemap {
         BasemapSelection::BundledBlueMarble | BasemapSelection::EllipsoidOnly => Ok(None),
         BasemapSelection::NasaGibsBlueMarble => Ok(Some(LiveBasemapSpec::nasa_gibs_blue_marble())),
-        BasemapSelection::NasaGibsViirs => {
-            LiveBasemapSpec::nasa_gibs_viirs(config.gibs_date).map(Some)
-        }
+        BasemapSelection::NasaGibsViirs => LiveBasemapSpec::nasa_gibs_viirs(gibs_date).map(Some),
         BasemapSelection::EoxSentinel2Cloudless => {
             Ok(Some(LiveBasemapSpec::eox_sentinel2_cloudless()))
         }
@@ -60,6 +62,8 @@ fn spec_from_config(config: BasemapConfigView<'_>) -> Result<Option<LiveBasemapS
 /// [`TileStreamManager::new`].
 pub(crate) struct TileStreamManagerDeps<'a> {
     pub(crate) config: BasemapConfigView<'a>,
+    /// Initial ISO UTC date (`YYYY-MM-DD`) sourced from global `SceneClock`.
+    pub(crate) gibs_date: &'a str,
     pub(crate) disk_cache: Option<Arc<TileDiskCache>>,
     pub(crate) tile_writer: Option<TileWriteHandle>,
     pub(crate) net: Option<Arc<NetContext>>,
@@ -76,6 +80,7 @@ pub(crate) struct TileStreamManagerDeps<'a> {
 /// shared CPU decode threads, GPU cache, or upload queue state.
 pub(crate) struct TileStreamManager {
     active_basemap: BasemapSelection,
+    gibs_date: String,
     pub(super) offline_mode: bool,
     pub(super) streaming_paused: bool,
     pub(super) bundled_provider: BundledBasemapProvider,
@@ -108,6 +113,7 @@ impl TileStreamManager {
     pub(crate) fn new(deps: TileStreamManagerDeps<'_>) -> Self {
         let TileStreamManagerDeps {
             config,
+            gibs_date,
             disk_cache,
             tile_writer,
             net,
@@ -162,6 +168,7 @@ impl TileStreamManager {
 
         let mut manager = Self {
             active_basemap: config.active_basemap,
+            gibs_date: gibs_date.to_owned(),
             offline_mode,
             streaming_paused: false,
             bundled_provider,
@@ -225,6 +232,42 @@ impl TileStreamManager {
         pipeline.set_active_specs(specs);
     }
 
+    /// Pre-seed `scheme` root tiles (`z = 0` + North/South `PolarCap z = 0`)
+    /// on the bundled provider and track them in `wanted_bundled` immediately
+    /// so `drain_tile_uploads` admits them on the very next frame after a
+    /// basemap transition.
+    fn seed_bundled_roots(&mut self) {
+        let scheme = self.quadtree_config().scheme;
+        let planetary = scheme.into_planetary();
+        if let Some((cols, rows)) = planetary.grid_dims(0) {
+            for y in 0..rows {
+                for x in 0..cols {
+                    self.wanted_bundled.insert(TileKey::display_quad(
+                        SourceId::BUNDLED_BASEMAP,
+                        QuadTileId {
+                            scheme: planetary,
+                            level: 0,
+                            x,
+                            y,
+                        },
+                    ));
+                }
+            }
+        }
+        for north in [true, false] {
+            self.wanted_bundled.insert(TileKey::display_quad(
+                SourceId::BUNDLED_BASEMAP,
+                QuadTileId {
+                    scheme: PlanetaryScheme::PolarCap { north },
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                },
+            ));
+        }
+        self.bundled_provider.seed_roots(scheme);
+    }
+
     /// Reset Pass-1 polar/wanted state and re-seed bundled roots whenever the
     /// active Pass-1 [`SourceId`] changes. Returns `(evict_source, changed)`.
     fn finish_pass1_source_transition(
@@ -240,11 +283,13 @@ impl TileStreamManager {
         self.observed_live_tile_bytes = 0;
         self.polar_revs = [0, 0];
         self.polar_fallback_revs = [0, 0];
-        self.wanted_live.clear();
+        // Retain Pass-2 transparent XYZ overlay wanted keys across Pass-1
+        // basemap switches so active reference overlays never blink or stall.
+        self.wanted_live
+            .retain(|k| k.decode_rev == PASS2_XYZ_DECODE_REV);
         self.wanted_bundled.clear();
         if self.is_textured() {
-            self.bundled_provider
-                .seed_roots(self.quadtree_config().scheme);
+            self.seed_bundled_roots();
         }
         (evict_source, true)
     }
@@ -487,8 +532,10 @@ impl TileStreamManager {
 
     /// Synchronize the active `NASA GIBS VIIRS` date with global `SceneClock`,
     /// returning explicit eviction intent when the active live source changes.
-    /// No-op when another basemap preset is active.
+    /// Always updates the stored date so switching to `NasaGibsViirs` later
+    /// immediately uses the latest `SceneClock` date.
     pub(crate) fn sync_gibs_date(&mut self, date: &str) -> BasemapSyncOutcome {
+        self.gibs_date = date.to_owned();
         if self.active_basemap != BasemapSelection::NasaGibsViirs {
             return BasemapSyncOutcome {
                 changed: false,
@@ -502,7 +549,6 @@ impl TileStreamManager {
         let empty_xyz = XyzSettings::default();
         self.sync_active_spec(BasemapConfigView {
             active_basemap: BasemapSelection::NasaGibsViirs,
-            gibs_date: date,
             xyz: &empty_xyz,
         });
         let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
@@ -529,8 +575,7 @@ impl TileStreamManager {
 
         let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
         if !evict_polar_revs && prev_mode != self.active_basemap && self.is_textured() {
-            self.bundled_provider
-                .seed_roots(self.quadtree_config().scheme);
+            self.seed_bundled_roots();
         }
 
         BasemapSyncOutcome {
@@ -545,7 +590,7 @@ impl TileStreamManager {
     }
 
     fn sync_active_spec(&mut self, config: BasemapConfigView<'_>) {
-        match spec_from_config(config) {
+        match spec_from_config(config, &self.gibs_date) {
             Ok(spec) => {
                 self.config_error = None;
                 if self.live_pipeline.is_some() {

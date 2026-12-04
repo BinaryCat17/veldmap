@@ -269,6 +269,10 @@ impl TimelineLayerData {
         self.epochs.get(idx)
     }
 
+    pub(super) fn epoch_count(&self) -> usize {
+        self.epochs.len()
+    }
+
     pub(super) fn epoch_content(&self, idx: usize) -> Option<&SceneContent> {
         self.slots.get_ready(&idx)
     }
@@ -293,6 +297,7 @@ impl TimelineLayerData {
 
     /// Return the inclusive `(min_date, max_date)` span across all ISO-dated
     /// epochs in this timeline, if any.
+    #[cfg(test)]
     pub(super) fn date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
         let mut min_d: Option<UtcDate> = None;
         let mut max_d: Option<UtcDate> = None;

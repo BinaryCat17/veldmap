@@ -56,6 +56,10 @@ pub(crate) enum OmnibarTarget {
         lat_deg: f64,
         lon_deg: f64,
         radius_deg: f64,
+        /// Optional maximum fly-to altitude cap in metres (e.g. `22_000 m` for
+        /// cities/towns/landmarks so users land inside 10 m Sentinel-2
+        /// streaming altitude).
+        max_height_m: Option<f64>,
         label: String,
     },
 }

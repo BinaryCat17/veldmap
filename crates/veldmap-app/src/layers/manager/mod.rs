@@ -544,7 +544,6 @@ impl OverlayManager {
         let (flat_stats, snapshot_flight_rev) =
             self.runtime.layer_flight_stats_with_rev(all_stream_keys);
         let mut stats_iter = flat_stats.into_iter();
-        let len = layers.len();
         let summaries: Arc<Vec<LayerSummary>> = Arc::new(
             layers
                 .iter()
@@ -563,7 +562,14 @@ impl OverlayManager {
                         consumed, count,
                         "layer active_stream_count() must match streams().count()"
                     );
-                    layer.to_summary(in_flight, pass_active, idx + 1 < len, idx > 0)
+                    let can_move_up = if layer.is_terrain_drape() {
+                        false
+                    } else {
+                        layers[idx + 1..]
+                            .iter()
+                            .any(|above| !above.is_terrain_drape())
+                    };
+                    layer.to_summary(in_flight, pass_active, can_move_up, idx > 0)
                 })
                 .collect(),
         );
@@ -849,6 +855,7 @@ impl OverlayManager {
     /// Return the combined `(min_date, max_date)` UTC date span across all
     /// loaded ISO-dated `Timeline` and live `CatalogTemporalMosaic` layers, if
     /// any.
+    #[cfg(test)]
     pub(crate) fn timeline_date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
         let mut min_d: Option<UtcDate> = None;
         let mut max_d: Option<UtcDate> = None;

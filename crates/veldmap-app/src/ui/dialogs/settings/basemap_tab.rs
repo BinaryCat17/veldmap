@@ -1,54 +1,59 @@
-//! Basemap tab inside the unified Settings modal (Offline Mode, NASA GIBS
-//! daily date, and named Custom Tile Layer (XYZ / TMS) source profiles).
+//! `Basemaps & Tiles` tab inside the unified 4-tab Settings modal:
+//! - Default basemap selection
+//! - Named Custom Tile Layer (XYZ / TMS) source profiles + `Use Custom Tile Layer`
+//!   and `+ Add as Map Overlay` triggers.
 
 use eframe::egui;
 
-use crate::storage::settings::{
-    AppSettings, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, validate_gibs_date,
-};
-use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use crate::storage::settings::{AppSettings, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
+use crate::ui::ERROR_TEXT_COLOR;
 
-use super::SettingsWindowState;
+use super::{SettingsAction, SettingsWindowState};
 
 pub(super) struct BasemapTabValidation {
-    pub(super) date_valid: bool,
     pub(super) custom_valid: bool,
-    pub(super) active_custom_configured: bool,
 }
 
-fn show_gibs_section(ui: &mut egui::Ui, state: &mut SettingsWindowState) -> bool {
-    ui.heading("NASA GIBS Daily Imagery");
-    ui.horizontal(|ui| {
-        ui.label("VIIRS Date (UTC YYYY-MM-DD):");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.draft.gibs_date)
-                .desired_width(110.0)
-                .hint_text("2024-07-01"),
-        );
-    });
-    let date_valid = validate_gibs_date(&state.draft.gibs_date);
-    if !date_valid {
-        ui.label(
-            egui::RichText::new("Enter a valid YYYY-MM-DD date (e.g. 2024-07-01).")
-                .color(WARN_TEXT_COLOR)
-                .small(),
-        );
-    }
-    date_valid
-}
-
-fn show_custom_xyz_section(
+pub(super) fn show_basemap_tab(
     ui: &mut egui::Ui,
     settings: &AppSettings,
+    stac_and_general_valid: bool,
     state: &mut SettingsWindowState,
-) -> (bool, bool) {
+    actions: &mut Vec<SettingsAction>,
+) -> BasemapTabValidation {
+    ui.heading("Default Basemap");
+    ui.horizontal(|ui| {
+        ui.label("Basemap:");
+        let prev = state.draft.active_basemap;
+        egui::ComboBox::from_id_salt("settings_default_basemap")
+            .selected_text(state.draft.active_basemap.label())
+            .width(320.0)
+            .show_ui(ui, |ui| {
+                for sel in BasemapSelection::ALL {
+                    ui.selectable_value(&mut state.draft.active_basemap, sel, sel.label())
+                        .on_hover_text(sel.tooltip());
+                }
+            });
+        if state.draft.active_basemap != prev {
+            state.basemap_selected = true;
+            if state.draft.active_basemap == BasemapSelection::CustomXyz
+                && state.draft.xyz.profiles.is_empty()
+            {
+                state.draft.xyz.add_profile();
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+
     ui.heading("Custom Tile Layer (XYZ / TMS)");
     if state.draft.active_basemap == BasemapSelection::CustomXyz
         && (state.basemap_selected || settings.active_basemap != BasemapSelection::CustomXyz)
     {
         ui.label(
             egui::RichText::new(
-                "Add or configure a tile URL template below, then click Apply & Save or Use Custom Tile Layer.",
+                "Add or configure a tile URL template below, then click Save & Close or Use Custom Tile Layer.",
             )
             .weak()
             .small(),
@@ -82,10 +87,9 @@ fn show_custom_xyz_section(
             )
             .small(),
         );
-        return (
-            state.draft.active_basemap != BasemapSelection::CustomXyz,
-            false,
-        );
+        return BasemapTabValidation {
+            custom_valid: state.draft.active_basemap != BasemapSelection::CustomXyz,
+        };
     }
 
     ui.add_space(4.0);
@@ -97,7 +101,7 @@ fn show_custom_xyz_section(
             ui.label("Profile name:");
             ui.add(
                 egui::TextEdit::singleline(&mut profile.name)
-                    .desired_width(260.0)
+                    .desired_width(290.0)
                     .hint_text("Cadastral Labels"),
             );
             ui.end_row();
@@ -105,7 +109,7 @@ fn show_custom_xyz_section(
             ui.label("URL template:");
             ui.add(
                 egui::TextEdit::singleline(&mut profile.url_template)
-                    .desired_width(260.0)
+                    .desired_width(290.0)
                     .hint_text("https://{s}.host/{z}/{x}/{y}.webp?key={key}"),
             );
             ui.end_row();
@@ -114,7 +118,7 @@ fn show_custom_xyz_section(
             ui.add(
                 egui::TextEdit::singleline(&mut profile.api_key)
                     .password(true)
-                    .desired_width(260.0)
+                    .desired_width(290.0)
                     .hint_text("Stored locally in settings.json; substitutes {key}/{api_key}"),
             );
             ui.end_row();
@@ -122,7 +126,7 @@ fn show_custom_xyz_section(
             ui.label("Attribution:");
             ui.add(
                 egui::TextEdit::singleline(&mut profile.attribution)
-                    .desired_width(260.0)
+                    .desired_width(290.0)
                     .hint_text("Data provider credit"),
             );
             ui.end_row();
@@ -152,38 +156,41 @@ fn show_custom_xyz_section(
             false
         }
     };
-    (custom_valid, active_configured && custom_valid)
-}
 
-pub(super) fn show_basemap_tab(
-    ui: &mut egui::Ui,
-    settings: &AppSettings,
-    offline_locked: bool,
-    state: &mut SettingsWindowState,
-) -> BasemapTabValidation {
-    ui.heading("Network & Offline Mode");
-    if offline_locked {
-        let mut locked_val = true;
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut locked_val, "Offline Mode (air-gap locked)"),
-        )
-        .on_disabled_hover_text(
-            "Launched with --offline or VELDMAP_OFFLINE=1; networking is permanently disabled for this session.",
-        );
-    } else {
-        ui.checkbox(
-            &mut state.draft.offline_mode,
-            "Offline Mode (disable network fetches, use local cached tiles only)",
-        );
-    }
-    ui.separator();
-    let date_valid = show_gibs_section(ui, state);
-    ui.separator();
-    let (custom_valid, active_custom_configured) = show_custom_xyz_section(ui, settings, state);
-    BasemapTabValidation {
-        date_valid,
-        custom_valid,
-        active_custom_configured,
-    }
+    let active_custom_ready = active_configured && custom_valid;
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                active_custom_ready && stac_and_general_valid,
+                egui::Button::new("Use Custom Tile Layer"),
+            )
+            .clicked()
+        {
+            let mut next = state.draft.clone();
+            next.active_basemap = BasemapSelection::CustomXyz;
+            actions.push(SettingsAction::ApplyDraft {
+                draft: Box::new(next),
+                apply_basemap_selection: true,
+                close_after_save: false,
+            });
+        }
+        if state.draft.xyz.active_profile().is_some()
+            && ui
+                .add_enabled(
+                    active_custom_ready && stac_and_general_valid,
+                    egui::Button::new("+ Add as Map Overlay"),
+                )
+                .on_hover_text(
+                    "Save Custom Tile Layer profiles and add this profile as a transparent Map Overlay",
+                )
+                .clicked()
+        {
+            actions.push(SettingsAction::AddActiveXyzAsOverlay(Box::new(
+                state.draft.clone(),
+            )));
+        }
+    });
+
+    BasemapTabValidation { custom_valid }
 }

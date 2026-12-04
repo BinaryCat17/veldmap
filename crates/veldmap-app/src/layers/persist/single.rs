@@ -20,6 +20,8 @@ use super::{default_one_f32, default_true};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedLocalRasterEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
     pub(crate) path: PathBuf,
     #[serde(default = "default_true")]
     pub(crate) visible: bool,
@@ -40,6 +42,7 @@ pub(crate) struct SavedLocalRasterEntry {
 impl Default for SavedLocalRasterEntry {
     fn default() -> Self {
         Self {
+            id: None,
             path: PathBuf::new(),
             visible: true,
             opacity: 1.0,
@@ -73,6 +76,8 @@ impl SavedLocalRasterEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedRemoteCogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
     #[serde(flatten)]
     pub(crate) remote: SavedRemoteAssetRef,
     pub(crate) title: String,
@@ -89,6 +94,7 @@ pub(crate) struct SavedRemoteCogEntry {
 impl Default for SavedRemoteCogEntry {
     fn default() -> Self {
         Self {
+            id: None,
             remote: SavedRemoteAssetRef::default(),
             title: String::new(),
             visible: true,

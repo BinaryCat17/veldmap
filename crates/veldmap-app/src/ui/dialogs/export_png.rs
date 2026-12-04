@@ -18,6 +18,7 @@ pub(crate) enum ExportPngUiAction {
 /// Read-only status inputs for [`show_export_png_window`].
 #[derive(Clone, Copy)]
 pub(crate) struct ExportPngWindowInputs<'a> {
+    pub(crate) viewport_px: Option<(u32, u32)>,
     pub(crate) has_colorbar: bool,
     pub(crate) has_legend: bool,
     pub(crate) has_kpi_table: bool,
@@ -74,10 +75,18 @@ pub(crate) fn show_export_png_window(
             ui.add_space(4.0);
             let is_template = options.layout == ExportMapLayout::PrintableTemplate;
             ui.weak(if is_template {
-                "Framed sheet blitting the map 1:1 with non-overlapping cards:"
+                "Framed map sheet with non-overlapping legend and metadata cards:"
             } else {
-                "Cartographic overlays composited off the UI thread:"
+                "Map overlays drawn directly onto the exported view:"
             });
+            if let Some((w, h)) = inputs.viewport_px {
+                ui.label(
+                    egui::RichText::new(format!("Viewport size: {w} × {h} px"))
+                        .small()
+                        .monospace()
+                        .color(theme::TEXT_MUTED),
+                );
+            }
             ui.add_space(4.0);
 
             ui.checkbox(&mut options.include_scale_bar, "Metric scale bar");

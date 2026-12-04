@@ -260,27 +260,18 @@ pub(in crate::layers) struct ResolvedProbe<'a> {
     pub(super) kind: ResolvedProbeTarget<'a>,
 }
 
+/// Return `true` only for multi-temporal scalar layers (`CatalogMosaic` on an
+/// analytical scalar lens, or multi-epoch `Timeline` with scalar output), so
+/// static DEMs and single-epoch rasters never offer `Plot 1D Time-Series →`.
 fn layer_supports_scalar_time_series(layer: &OverlayLayer) -> bool {
     match layer.kind() {
-        LayerKind::SingleRaster {
-            asset, local_lens, ..
-        } => match local_lens.as_deref() {
-            Some(lens) => lens.style().is_scalar(),
-            None => match asset.meta().spec.band {
-                veldmap_core::tile::BandKey::Index(_) | veldmap_core::tile::BandKey::Named(_) => {
-                    true
-                }
-                veldmap_core::tile::BandKey::Display => {
-                    asset.source().description().data_bands().next().is_some()
-                }
-            },
-        },
-        LayerKind::BandMath(bm) => bm.style.is_scalar(),
-        LayerKind::Timeline(tl) => tl.band_math_style().is_none_or(|s| s.is_scalar()),
-        LayerKind::DemMosaic(_) => true,
+        LayerKind::Timeline(tl) => {
+            tl.epoch_count() > 1 && tl.band_math_style().is_none_or(|s| s.is_scalar())
+        }
         LayerKind::CatalogMosaic(cm) => {
             cm.lens().is_analytical() && cm.band_math_style().is_scalar()
         }
+        LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => false,
     }
 }
 

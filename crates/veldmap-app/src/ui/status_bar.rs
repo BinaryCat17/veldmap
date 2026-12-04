@@ -2,7 +2,7 @@
 //! compact MGRS, zoom-invariant native overlay pixel readouts, camera center,
 //! altitude, heading, viewport GSD, native source pixel size (with plain-English
 //! hover tooltips), compact clickable `© Credits` attribution popover, and ONE
-//! unified `[Online / Metered / Offline ▾]` Network pill housing streaming
+//! unified `[Online / Metered / Offline ▴]` Network pill housing streaming
 //! activity, session MB, Metered pause, and Offline mode.
 
 use eframe::egui;
@@ -18,6 +18,7 @@ use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 const STATUS_MONO_PT: f32 = 10.5;
 const NETWORK_POPOVER_WIDTH_PT: f32 = 248.0;
+const CREDITS_POPOVER_WIDTH_PT: f32 = 320.0;
 
 /// User intent emitted by the bottom GIS status bar (unified Network pill).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub(crate) struct StatusBarInputs<'a> {
     /// dev-remote bridge is active; `None` in normal production runs.
     pub(crate) dev_remote_endpoint: Option<&'a str>,
     /// Live bounding rect of the contextual bottom-center Timeline pill, used
-    /// so the `Online ▾` Network popover clears `timeline_rect.top() - 8 pt`.
+    /// so the `Online ▴` Network popover clears `timeline_rect.top() - 8 pt`.
     pub(crate) timeline_rect: Option<egui::Rect>,
 }
 
@@ -70,6 +71,22 @@ fn format_pixel_suffix(pixel: Option<(u32, u32)>) -> String {
     }
 }
 
+pub(crate) fn friendly_qa_reason(qa_label: Option<&str>, qa_value: Option<u32>) -> Option<String> {
+    if let Some(raw_name) = qa_label.map(str::trim).filter(|s| !s.is_empty()) {
+        let concise = match raw_name {
+            "No Data" => "No data",
+            "Cloud Shadows" => "Cloud shadow",
+            "Cloud High Prob." | "Cloud Medium Prob." => "Cloud",
+            "Thin Cirrus" => "Thin cirrus",
+            "Saturated / Defective" => "Saturated",
+            "Dark Area / Cast Shadows" => "Cast shadow",
+            other => other,
+        };
+        return Some(concise.to_owned());
+    }
+    qa_value.map(|val| format!("QA {val}"))
+}
+
 fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (String, String) {
     let detailed_channels = bm
         .channels
@@ -89,20 +106,52 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
         format_pixel_suffix(readout.pixel)
     );
 
-    let masked_tag = if bm.qa_masked { " [masked]" } else { "" };
-    let short_qa = bm
-        .qa_value
-        .map(|val| format!(" · QA {val}"))
-        .unwrap_or_default();
+    let reason = friendly_qa_reason(bm.qa_label.as_deref(), bm.qa_value);
+    if bm.qa_masked {
+        let masked_str = match reason {
+            Some(r) => format!("Masked ({r})"),
+            None => "Masked".to_owned(),
+        };
+        let main_str = if bm.is_scalar {
+            match bm.computed {
+                Some(v) => {
+                    let unit = format_unit_suffix(readout.units.as_deref());
+                    format!(
+                        "{}: {}{unit} · {masked_str}",
+                        bm.formula_label,
+                        format::format_scalar(v)
+                    )
+                }
+                None => format!("{}: {masked_str}", bm.formula_label),
+            }
+        } else {
+            let all_missing = bm.channels.iter().all(|(_, s)| {
+                matches!(
+                    s,
+                    BandChannelSample::Nodata | BandChannelSample::Unavailable
+                )
+            });
+            if all_missing {
+                format!("{}: {masked_str}", bm.formula_label)
+            } else {
+                let compact_vals = bm
+                    .channels
+                    .iter()
+                    .map(|(_, sample)| format_band_channel_sample(*sample))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}: ({compact_vals}) · {masked_str}", bm.formula_label)
+            }
+        };
+        return (main_str, hover_extra);
+    }
+
+    let short_qa = reason.map(|r| format!(" · {r}")).unwrap_or_default();
     let main_str = if bm.is_scalar {
         match bm.computed {
             Some(v) => {
                 let unit = format_unit_suffix(readout.units.as_deref());
-                format!(
-                    "{}: {}{unit}{masked_tag}",
-                    bm.formula_label,
-                    format::format_scalar(v)
-                )
+                format!("{}: {}{unit}", bm.formula_label, format::format_scalar(v))
             }
             None => {
                 let missing = if bm
@@ -114,7 +163,7 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
                 } else {
                     "nodata"
                 };
-                format!("{}: {missing}{masked_tag}", bm.formula_label)
+                format!("{}: {missing}", bm.formula_label)
             }
         }
     } else {
@@ -124,7 +173,7 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
             .map(|(_, sample)| format_band_channel_sample(*sample))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{}: ({compact_vals}){masked_tag}", bm.formula_label)
+        format!("{}: ({compact_vals})", bm.formula_label)
     };
     (format!("{main_str}{short_qa}"), hover_extra)
 }
@@ -206,7 +255,7 @@ pub(crate) fn format_cursor_readout(
                         format::format_scalar(d)
                     )
                 }
-                None if any_masked => format!("{}: [masked]", td.formula_label),
+                None if any_masked => format!("{}: Masked", td.formula_label),
                 None if td.has_unavailable => format!("{}: n/a", td.formula_label),
                 None => format!("{}: nodata", td.formula_label),
             }
@@ -464,17 +513,58 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
     });
 }
 
-fn show_credits_popover(ui: &mut egui::Ui, attribution: Option<&str>) {
+fn upward_bottom_right_anchor(
+    content_rect: egui::Rect,
+    btn_rect: egui::Rect,
+    popup_width: f32,
+    timeline_rect: Option<egui::Rect>,
+) -> egui::Pos2 {
+    let right_x = btn_rect.right().min(content_rect.right() - 8.0);
+    let left_x = (right_x - popup_width).max(content_rect.left() + 8.0);
+    let anchor_bottom_y = match timeline_rect {
+        Some(tl) if tl.right() > left_x - 6.0 && tl.left() < right_x + 6.0 => {
+            (tl.top() - 8.0).min(btn_rect.top() - 4.0)
+        }
+        _ => btn_rect.top() - 4.0,
+    };
+    egui::pos2(right_x, anchor_bottom_y)
+}
+
+fn show_credits_popover(
+    ui: &mut egui::Ui,
+    attribution: Option<&str>,
+    timeline_rect: Option<egui::Rect>,
+) {
     let text = attribution
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("VeldMap WGS84 Globe · Bundled NASA Blue Marble Next Generation");
-    ui.menu_button(
-        egui::RichText::new("© Credits")
-            .small()
-            .color(theme::TEXT_MUTED),
-        |ui| {
-            ui.set_max_width(340.0);
+    let btn_resp = ui.add(
+        egui::Button::new(
+            egui::RichText::new("© Credits")
+                .small()
+                .color(theme::TEXT_MUTED),
+        )
+        .small()
+        .frame_when_inactive(false),
+    );
+    let content_rect = ui.ctx().content_rect();
+    let popup_w = CREDITS_POPOVER_WIDTH_PT.min((content_rect.width() - 16.0).max(200.0));
+    let anchor = upward_bottom_right_anchor(content_rect, btn_resp.rect, popup_w, timeline_rect);
+
+    egui::Popup::from_toggle_button_response(&btn_resp)
+        .id(egui::Id::unique("status_bar_credits_popover"))
+        .anchor(egui::PopupAnchor::Position(anchor))
+        .align(egui::RectAlign::TOP_END)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::POPUP_MENU_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .width(popup_w)
+        .show(|ui| {
             section_header(ui, "DATA & IMAGERY CREDITS");
             ui.separator();
             ui.label(egui::RichText::new(text).small().color(theme::TEXT_PRIMARY));
@@ -486,8 +576,7 @@ fn show_credits_popover(ui: &mut egui::Ui, attribution: Option<&str>) {
                 .small()
                 .color(theme::TEXT_MUTED),
             );
-        },
-    );
+        });
 }
 
 fn show_unified_network_pill(
@@ -506,19 +595,19 @@ fn show_unified_network_pill(
     let (pill_label, pill_color) = if inputs.offline_locked {
         ("Offline (locked)".to_owned(), WARN_TEXT_COLOR)
     } else if effective_offline {
-        ("Offline ▾".to_owned(), WARN_TEXT_COLOR)
+        ("Offline ▴".to_owned(), WARN_TEXT_COLOR)
     } else if effective_paused {
-        ("Metered ▾".to_owned(), WARN_TEXT_COLOR)
+        ("Metered ▴".to_owned(), WARN_TEXT_COLOR)
     } else if live_has_error {
-        ("Net error ▾".to_owned(), ERROR_TEXT_COLOR)
+        ("Net error ▴".to_owned(), ERROR_TEXT_COLOR)
     } else if inputs.active_basemap_live && net.offline {
-        ("Offline (fallback) ▾".to_owned(), WARN_TEXT_COLOR)
+        ("Offline (fallback) ▴".to_owned(), WARN_TEXT_COLOR)
     } else if inputs.active_basemap_live && net.failed_count > 0 {
-        ("Tile error ▾".to_owned(), WARN_TEXT_COLOR)
+        ("Tile error ▴".to_owned(), WARN_TEXT_COLOR)
     } else if active_transfers > 0 {
-        (format!("Online ({active_transfers}) ▾"), BADGE_RECIPE_COLOR)
+        (format!("Online ({active_transfers}) ▴"), BADGE_RECIPE_COLOR)
     } else {
-        ("Online ▾".to_owned(), theme::TEXT_PRIMARY)
+        ("Online ▴".to_owned(), theme::TEXT_PRIMARY)
     };
 
     if inputs.offline_locked {
@@ -539,21 +628,16 @@ fn show_unified_network_pill(
             .frame_when_inactive(false),
     );
     let content_rect = ui.ctx().content_rect();
-    let right_x = btn_resp.rect.right().min(content_rect.right() - 8.0);
-    let left_x = (right_x - NETWORK_POPOVER_WIDTH_PT).max(content_rect.left() + 8.0);
-    let anchor_bottom_y = match inputs.timeline_rect {
-        Some(tl) if tl.right() > left_x - 6.0 && tl.left() < right_x + 6.0 => {
-            (tl.top() - 8.0).min(btn_resp.rect.top() - 4.0)
-        }
-        _ => btn_resp.rect.top() - 4.0,
-    };
+    let anchor = upward_bottom_right_anchor(
+        content_rect,
+        btn_resp.rect,
+        NETWORK_POPOVER_WIDTH_PT,
+        inputs.timeline_rect,
+    );
 
     egui::Popup::from_toggle_button_response(&btn_resp)
         .id(egui::Id::unique("unified_network_popover"))
-        .anchor(egui::PopupAnchor::Position(egui::pos2(
-            right_x,
-            anchor_bottom_y,
-        )))
+        .anchor(egui::PopupAnchor::Position(anchor))
         .align(egui::RectAlign::TOP_END)
         .frame(
             egui::Frame::NONE
@@ -635,7 +719,7 @@ fn show_unified_network_pill(
 /// Render the slim `24 pt` bottom GIS status bar in a strictly single-line
 /// layout (never wrapping or resizing the globe viewport), housing monospace
 /// coordinates/GSD/Src readouts, clickable `© Credits` popover, and ONE unified
-/// `[Online / Metered / Offline ▾]` Network pill.
+/// `[Online / Metered / Offline ▴]` Network pill.
 pub(crate) fn show_status_bar(
     ui: &mut egui::Ui,
     inputs: StatusBarInputs<'_>,
@@ -644,7 +728,7 @@ pub(crate) fn show_status_bar(
     let frame = egui::Frame::NONE
         .fill(theme::STATUS_BAR_BG)
         .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
-        .inner_margin(egui::Margin::symmetric(8, 2));
+        .inner_margin(egui::Margin::symmetric(10, 2));
     egui::Panel::bottom("gis_status_bar")
         .frame(frame)
         .exact_size(24.0)
@@ -664,7 +748,7 @@ pub(crate) fn show_status_bar(
                         let emitted = show_unified_network_pill(ui, inputs);
 
                         ui.separator();
-                        show_credits_popover(ui, inputs.basemap_attribution);
+                        show_credits_popover(ui, inputs.basemap_attribution, inputs.timeline_rect);
 
                         if let Some(endpoint) = inputs.dev_remote_endpoint {
                             ui.separator();

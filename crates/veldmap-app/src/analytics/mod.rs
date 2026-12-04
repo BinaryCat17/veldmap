@@ -38,6 +38,7 @@ pub(crate) use kpi::{
     AnalyticsViewConfig, BurnSeverityClass, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
     FieldAlertStatus, ZonalAlertConfig, ZonalSortColumn, build_zonal_choropleth_colors,
     build_zonal_summary_rows, find_slope_secondary_metric, sort_zonal_summary_rows,
+    sync_ref_epoch_with_compare_epoch_a,
 };
 #[cfg(test)]
 pub(crate) use kpi::{DEFAULT_ZONAL_ALERT_DELTA, QaMaskPercent};

@@ -60,6 +60,7 @@ fn format_place_count(n: usize) -> String {
 pub(crate) struct OmnibarUiState {
     pub(crate) query: String,
     pub(crate) popup_open: bool,
+    pub(crate) has_focus: bool,
     pub(crate) selected_index: usize,
     pub(crate) local_notice: Option<String>,
     pub(crate) request_focus: bool,
@@ -162,8 +163,10 @@ pub(crate) fn show_omnibar(
         .response;
 
     let Some(edit_resp) = edit_resp_opt else {
+        state.has_focus = false;
         return well_resp.rect;
     };
+    state.has_focus = edit_resp.has_focus();
 
     if edit_resp.has_focus() {
         ui.painter().rect_stroke(
@@ -185,11 +188,13 @@ pub(crate) fn show_omnibar(
         state.selected_index = 0;
         state.local_notice = None;
         state.pending_submit = false;
-        state.popup_open = !state.query.trim().is_empty();
+        state.popup_open = !state.query.trim().is_empty() || !inputs.suggestions.is_empty();
         actions.push(OmnibarAction::QueryChanged(state.query.clone()));
     }
 
-    if edit_resp.gained_focus() && !state.query.trim().is_empty() {
+    if edit_resp.gained_focus()
+        && (!state.query.trim().is_empty() || !inputs.suggestions.is_empty())
+    {
         state.popup_open = true;
     }
 
@@ -237,33 +242,32 @@ pub(crate) fn show_omnibar(
         }
     } else if enter_pressed || std::mem::take(&mut state.pending_submit) {
         let trimmed = state.query.trim().to_owned();
-        if !trimmed.is_empty() {
-            if let Some(chosen) = inputs
-                .suggestions
-                .get(state.selected_index)
-                .or_else(|| inputs.suggestions.first())
-            {
-                actions.push(OmnibarAction::SelectSuggestion(chosen.target.clone()));
-                state.close_popup();
+        if let Some(chosen) = inputs
+            .suggestions
+            .get(state.selected_index)
+            .or_else(|| inputs.suggestions.first())
+            && (!trimmed.is_empty() || state.popup_open)
+        {
+            actions.push(OmnibarAction::SelectSuggestion(chosen.target.clone()));
+            state.close_popup();
+        } else if !trimmed.is_empty() {
+            state.popup_open = true;
+            if inputs.online_enabled && !inputs.offline_mode {
+                state.local_notice = None;
+                actions.push(OmnibarAction::SubmitOnlineSearch(trimmed));
+            } else if inputs.offline_mode {
+                state.local_notice = Some(format!(
+                    "No local match · Offline gazetteer covers {} world places \
+                     (try coordinates/MGRS or loaded parcels; Online Search blocked in \
+                     Offline Mode).",
+                    format_place_count(inputs.gazetteer_count),
+                ));
             } else {
-                state.popup_open = true;
-                if inputs.online_enabled && !inputs.offline_mode {
-                    state.local_notice = None;
-                    actions.push(OmnibarAction::SubmitOnlineSearch(trimmed));
-                } else if inputs.offline_mode {
-                    state.local_notice = Some(format!(
-                        "No local match · Offline gazetteer covers {} world places \
-                         (try coordinates/MGRS or loaded parcels; Online Search blocked in \
-                         Offline Mode).",
-                        format_place_count(inputs.gazetteer_count),
-                    ));
-                } else {
-                    state.local_notice = Some(format!(
-                        "No local match · Offline gazetteer covers {} world places. \
-                         Try coordinates/MGRS or enable Online Search below.",
-                        format_place_count(inputs.gazetteer_count),
-                    ));
-                }
+                state.local_notice = Some(format!(
+                    "No local match · Offline gazetteer covers {} world places. \
+                     Try coordinates/MGRS or enable Online Search below.",
+                    format_place_count(inputs.gazetteer_count),
+                ));
             }
         }
     }
@@ -271,7 +275,7 @@ pub(crate) fn show_omnibar(
     let trimmed_query = state.query.trim().to_owned();
     let mut popup_rect: Option<egui::Rect> = None;
 
-    if state.popup_open && !trimmed_query.is_empty() {
+    if state.popup_open && (!trimmed_query.is_empty() || !inputs.suggestions.is_empty()) {
         let content_rect = ui.ctx().content_rect();
         let popup_width = total_width
             .max(340.0)
@@ -296,6 +300,16 @@ pub(crate) fn show_omnibar(
                         ui.set_width(popup_width - 16.0);
                         ui.set_max_width(popup_width - 16.0);
 
+                        if trimmed_query.is_empty() {
+                            ui.label(
+                                egui::RichText::new("SAVED BOOKMARKS")
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(2.0);
+                        }
+
                         if !inputs.suggestions.is_empty() {
                             let max_list_h =
                                 (content_rect.bottom() - popup_top - 110.0).clamp(120.0, 420.0);
@@ -318,6 +332,10 @@ pub(crate) fn show_omnibar(
                                         }
                                     }
                                 });
+                        }
+
+                        if trimmed_query.is_empty() {
+                            return;
                         }
 
                         let has_online_results = inputs

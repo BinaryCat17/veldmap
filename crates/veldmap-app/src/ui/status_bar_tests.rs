@@ -86,14 +86,19 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
                 timeline_rect: None,
             };
 
-        // 1. Online: renders "Online ▾" and "© Credits", opening popover toggles Metered & Offline.
+        // 1. Online: renders "Online ▴" and "© Credits", opening popover toggles Metered & Offline.
         let settled = harness
             .run_two_frames(|ui| show_status_bar(ui, make_inputs(false, false, false, None)));
-        assert!(output_contains_text(&settled.output.shapes, "Online ▾"));
+        assert!(output_contains_text(&settled.output.shapes, "Online ▴"));
         assert!(output_contains_text(&settled.output.shapes, "© Credits"));
+        let cursor_rect = find_text_rect(&settled.output.shapes, "Cursor:").expect("Cursor: label");
+        assert!(
+            cursor_rect.left() >= 8.0,
+            "Status bar Cursor: label must have >= 8 pt left margin, got {cursor_rect:?}"
+        );
 
-        // Click "Online ▾" to open unified network popover, then click Metered toggle.
-        let _ = harness.click_text("Online ▾", |ui| {
+        // Click "Online ▴" to open unified network popover, then click Metered toggle.
+        let _ = harness.click_text("Online ▴", |ui| {
             show_status_bar(ui, make_inputs(false, false, false, None))
         });
         let metered_act = harness.click_text("Metered (Pause background streaming)", |ui| {
@@ -105,7 +110,7 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
         );
 
         // Reopen unified network popover and click Offline toggle -> emits SetOfflineMode(true).
-        let _ = harness.click_text("Online ▾", |ui| {
+        let _ = harness.click_text("Online ▴", |ui| {
             show_status_bar(ui, make_inputs(false, false, false, None))
         });
         let offline_act = harness.click_text("Offline Mode (Cache only)", |ui| {
@@ -125,12 +130,12 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
             "Imagery © NASA GIBS"
         ));
 
-        // 2. Metered state displays "Metered ▾".
+        // 2. Metered state displays "Metered ▴".
         let metered_settled =
             harness.run_two_frames(|ui| show_status_bar(ui, make_inputs(false, false, true, None)));
         assert!(output_contains_text(
             &metered_settled.output.shapes,
-            "Metered ▾"
+            "Metered ▴"
         ));
 
         // 3. Air-gap locked displays disabled "Offline (locked)" + optional [REMOTE] badge.
@@ -263,7 +268,7 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
         dev_remote_endpoint: None,
         timeline_rect: Some(tl_rect),
     };
-    let _ = desktop.click_text("Online ▾", |ui| show_status_bar(ui, make_tl_inputs()));
+    let _ = desktop.click_text("Online ▴", |ui| show_status_bar(ui, make_tl_inputs()));
     let pop = desktop.run_frame(Vec::new(), |ui| show_status_bar(ui, make_tl_inputs()));
     let offline_cb_rect = find_text_rect(&pop.output.shapes, "Offline Mode (Cache only)")
         .expect("network popover checkbox must render");
@@ -271,4 +276,92 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
         offline_cb_rect.bottom() <= tl_rect.top(),
         "Network popover ({offline_cb_rect:?}) must sit cleanly above overlapping Timeline ({tl_rect:?})"
     );
+
+    // 4. `© Credits` popover also anchors cleanly upward above an overlapping Timeline.
+    let _ = desktop.click_text("© Credits", |ui| show_status_bar(ui, make_tl_inputs()));
+    let credits_pop = desktop.run_frame(Vec::new(), |ui| show_status_bar(ui, make_tl_inputs()));
+    let credits_hdr = find_text_rect(&credits_pop.output.shapes, "DATA & IMAGERY CREDITS")
+        .expect("credits popover header must render");
+    let credits_body = find_text_rect(&credits_pop.output.shapes, "Natural Earth")
+        .expect("credits popover body must render");
+    assert!(
+        credits_body.bottom() <= tl_rect.top(),
+        "Credits popover ({credits_body:?}) must sit cleanly above overlapping Timeline ({tl_rect:?})"
+    );
+    assert!(credits_hdr.right() <= VIEWPORT_DESKTOP.x);
+}
+
+#[test]
+fn status_bar_formats_human_readable_scl_mask_reasons() {
+    let base = CursorReadout {
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        is_remote: true,
+        pixel: Some((12, 34)),
+        source_pixel_size_m: Some((10.0, 10.0)),
+        units: None,
+        has_affine_scaling: false,
+        log10_db: false,
+        provenance: None,
+        value: CursorReadoutValue::Unavailable,
+    };
+
+    // SCL 0 (No Data) -> "NDVI: Masked (No data)" (never cryptic "nodata [masked] · QA 0").
+    let no_data = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: None,
+            channels: vec![
+                ("NIR".to_owned(), BandChannelSample::Nodata),
+                ("Red".to_owned(), BandChannelSample::Nodata),
+            ],
+            qa_value: Some(0),
+            qa_label: Some("No Data".to_owned()),
+            qa_masked: true,
+            has_unavailable: false,
+        }),
+        ..base.clone()
+    };
+    let (txt_nd, tip_nd) = format_cursor_readout(&no_data, true);
+    assert_eq!(txt_nd, "NDVI: Masked (No data)");
+    assert!(!txt_nd.contains("QA 0"));
+    assert!(tip_nd.contains("QA 0: No Data"));
+
+    // SCL 9 (Cloud High Prob.) with computed scalar -> "NDVI: 0.12 · Masked (Cloud)".
+    let cloud = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: Some(0.12),
+            channels: vec![
+                ("NIR".to_owned(), BandChannelSample::Value(0.8)),
+                ("Red".to_owned(), BandChannelSample::Value(0.6)),
+            ],
+            qa_value: Some(9),
+            qa_label: Some("Cloud High Prob.".to_owned()),
+            qa_masked: true,
+            has_unavailable: false,
+        }),
+        ..base.clone()
+    };
+    let (txt_cloud, _) = format_cursor_readout(&cloud, true);
+    assert!(txt_cloud.contains("Masked (Cloud)"), "got {txt_cloud}");
+    assert!(!txt_cloud.contains("[masked]"));
+
+    // SCL 3 (Cloud Shadows) -> "Masked (Cloud shadow)".
+    let shadow = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: None,
+            channels: vec![],
+            qa_value: Some(3),
+            qa_label: Some("Cloud Shadows".to_owned()),
+            qa_masked: true,
+            has_unavailable: false,
+        }),
+        ..base
+    };
+    let (txt_shadow, _) = format_cursor_readout(&shadow, true);
+    assert_eq!(txt_shadow, "NDVI: Masked (Cloud shadow)");
 }

@@ -45,6 +45,13 @@ pub(in crate::layers) struct CatalogSceneOpenPayload {
     pub(in crate::layers) outcome: Result<OpenedSceneData, OpenSlotError>,
 }
 
+fn missing_catalog_provider_error(sensor_profile_id: Option<&str>) -> String {
+    match sensor_profile_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("No catalog provider is registered for sensor profile `{id}`"),
+        None => "No catalog provider is configured".to_owned(),
+    }
+}
+
 impl RemoteOpenTracker {
     /// Spawn a non-blocking Tier-1 catalog month-tick discovery onto
     /// `NetContext` (still serving warm `catalog.sqlite3` hits when runtime
@@ -60,8 +67,11 @@ impl RemoteOpenTracker {
         let Some(net) = runtime.net() else {
             return Err("Offline Mode is enabled".to_owned());
         };
-        let Some(provider) = runtime.catalog_provider() else {
-            return Err("No catalog provider is configured".to_owned());
+        let Some(provider) = runtime.resolve_catalog_provider(req.sensor_profile_id.as_deref())
+        else {
+            return Err(missing_catalog_provider_error(
+                req.sensor_profile_id.as_deref(),
+            ));
         };
         let Some(cell) = CatalogCell::mgrs_tile(&req.mgrs_tile) else {
             return Err(format!("invalid MGRS tile `{}`", req.mgrs_tile));
@@ -99,8 +109,11 @@ impl RemoteOpenTracker {
         req: PendingCatalogHydrate,
     ) -> Result<(), String> {
         let net = runtime.online_net()?;
-        let Some(provider) = runtime.catalog_provider() else {
-            return Err("No catalog provider is configured".to_owned());
+        let Some(provider) = runtime.resolve_catalog_provider(req.sensor_profile_id.as_deref())
+        else {
+            return Err(missing_catalog_provider_error(
+                req.sensor_profile_id.as_deref(),
+            ));
         };
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);

@@ -900,6 +900,7 @@ pub(crate) fn preview_geotiff_export(
                 layer_id: target.layer_id,
                 layer_name: target.layer_name.clone(),
                 description,
+                units: target.kind.output_units(),
                 crs_label: "EPSG:4326".to_owned(),
                 is_remote: true,
                 will_write_prj: false,
@@ -919,6 +920,7 @@ pub(crate) fn preview_geotiff_export(
                 description: err
                     .description_override
                     .unwrap_or_else(|| target.kind.description()),
+                units: target.kind.output_units(),
                 crs_label: unresolved_preview_crs_label(&target.kind),
                 is_remote: target.is_remote(),
                 will_write_prj: false,
@@ -937,6 +939,7 @@ pub(crate) fn preview_geotiff_export(
 
     let is_remote = target.is_remote();
     let description = target.kind.description();
+    let units = target.kind.output_units();
     let (crs_label, will_write_prj) = match target.export_georef() {
         Some(FrameExportGeoref::Affine { crs, .. }) => {
             (crs.label().to_owned(), crs.companion_wkt().is_some())
@@ -966,6 +969,7 @@ pub(crate) fn preview_geotiff_export(
                 layer_id: target.layer_id,
                 layer_name: target.layer_name.clone(),
                 description,
+                units,
                 crs_label,
                 is_remote,
                 will_write_prj,
@@ -981,6 +985,7 @@ pub(crate) fn preview_geotiff_export(
             layer_id: target.layer_id,
             layer_name: target.layer_name.clone(),
             description,
+            units,
             crs_label,
             is_remote,
             will_write_prj,
@@ -997,6 +1002,7 @@ pub(crate) fn preview_geotiff_export(
             layer_id: target.layer_id,
             layer_name: target.layer_name.clone(),
             description,
+            units,
             crs_label,
             is_remote,
             will_write_prj,

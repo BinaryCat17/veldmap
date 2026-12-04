@@ -22,6 +22,8 @@ fn default_max_cloud_cover() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedCatalogMosaicEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
     pub(crate) title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sensor_profile_id: Option<String>,
@@ -44,6 +46,7 @@ pub(crate) struct SavedCatalogMosaicEntry {
 impl Default for SavedCatalogMosaicEntry {
     fn default() -> Self {
         Self {
+            id: None,
             title: "Sentinel-2 L2A Live Mosaic".to_owned(),
             sensor_profile_id: None,
             lens: Some(CatalogMosaicLens::TrueColor),

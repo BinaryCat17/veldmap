@@ -153,3 +153,30 @@ fn nearest_date_index_prefers_exact_then_closest_with_earlier_tie_break() {
     // All undated returns None.
     assert_eq!(nearest_date_index(mid, &[None, None]), None);
 }
+
+#[test]
+fn recent_live_anchors_two_days_behind_with_14d_cloud_free_composite() {
+    let sample_now = UtcDate::new(2026, 6, 10).expect("now").to_unix_secs_noon();
+    let live = SceneClock::recent_live_from_unix_secs(sample_now);
+    assert_eq!(
+        live.active_date(),
+        UtcDate::new(2026, 6, 8).expect("two days behind")
+    );
+    assert_eq!(
+        live.mode(),
+        SceneTemporalMode::CloudFreeComposite {
+            window_days: DEFAULT_COMPOSITE_WINDOW_DAYS,
+        }
+    );
+    assert!(live.comparison().is_none());
+    assert!(!live.auto_stream_paused());
+
+    // Live wall-clock helper agrees with `today_utc().add_days(-2)`.
+    let real_live = SceneClock::recent_live();
+    let expected = UtcDate::today_utc().add_days(-2);
+    assert!((real_live.active_date().days_since(expected)).abs() <= 1);
+    assert_eq!(
+        real_live.mode(),
+        SceneTemporalMode::CloudFreeComposite { window_days: 14 }
+    );
+}

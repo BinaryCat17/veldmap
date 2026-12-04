@@ -13,7 +13,8 @@ struct BandMathCompositeUniform {
     rgb_inv_range: vec4<f32>,
     stretch_min: f32,
     stretch_inv_range: f32,
-    /// `0` = `ScalarExpr`, `1` = `RgbComposite`.
+    /// `0` = `ScalarExpr`, `1` = `RgbComposite` (linear reflectance -> hardware sRGB),
+    /// `2` = `RgbCompositeSrgbInput` (8-bit display sRGB -> linear -> hardware sRGB).
     mode: u32,
     op_len: u32,
     invert_colormap: u32,
@@ -33,7 +34,7 @@ struct BandMathCompositeUniform {
 @group(1) @binding(0) var<uniform> params: BandMathCompositeUniform;
 @group(2) @binding(0) var<uniform> palette: PaletteUniform;
 
-fn stretch_band_rgb_linear(px: vec2<i32>) -> vec4<f32> {
+fn stretch_band_rgb_linear(px: vec2<i32>, input_is_srgb: bool) -> vec4<f32> {
     if is_qa_masked(mask_tex, px, params.mask_enabled) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
@@ -52,12 +53,15 @@ fn stretch_band_rgb_linear(px: vec2<i32>) -> vec4<f32> {
         sg = select(0.0, pow(max(sg, 1e-12), inv_gamma), sg > 0.0);
         sb = select(0.0, pow(max(sb, 1e-12), inv_gamma), sb > 0.0);
     }
-    return vec4<f32>(
-        srgb_to_linear_channel(sr),
-        srgb_to_linear_channel(sg),
-        srgb_to_linear_channel(sb),
-        1.0,
-    );
+    if input_is_srgb {
+        return vec4<f32>(
+            srgb_to_linear_channel(sr),
+            srgb_to_linear_channel(sg),
+            srgb_to_linear_channel(sb),
+            1.0,
+        );
+    }
+    return vec4<f32>(sr, sg, sb, 1.0);
 }
 
 fn load_diff_epoch_a(px: vec2<i32>, slot: u32) -> ScalarEval {
@@ -79,8 +83,11 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
 
     var out_color: vec4<f32>;
 
-    if params.mode == COMPOSITE_MODE_RGB_COMPOSITE {
-        out_color = stretch_band_rgb_linear(px);
+    if params.mode == COMPOSITE_MODE_RGB_COMPOSITE
+        || params.mode == COMPOSITE_MODE_RGB_SRGB_INPUT
+    {
+        let input_is_srgb = params.mode == COMPOSITE_MODE_RGB_SRGB_INPUT;
+        out_color = stretch_band_rgb_linear(px, input_is_srgb);
     } else {
         if is_qa_masked(mask_tex, px, params.mask_enabled) {
             discard;

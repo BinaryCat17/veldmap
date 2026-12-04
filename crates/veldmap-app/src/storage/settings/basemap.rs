@@ -1,14 +1,13 @@
-//! Persisted planetary basemap selection, NASA GIBS date, named BYOK Custom
-//! XYZ / TMS profiles (stored privately in `0600` `settings.json`), origin-
-//! fenced API-key resolution, and UI-safe validators.
+//! Persisted planetary basemap selection, named BYOK Custom XYZ / TMS
+//! profiles (stored privately in `0600` `settings.json`), origin-fenced
+//! API-key resolution, and UI-safe validators.
 
 use std::fmt;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 use veldmap_net::{
-    CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN, CustomBasemapConfig, is_valid_gibs_date,
-    same_xyz_template_origin,
+    CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN, CustomBasemapConfig, same_xyz_template_origin,
 };
 
 use super::{ProfileCollection, SettingsProfile};
@@ -16,15 +15,6 @@ use super::{ProfileCollection, SettingsProfile};
 /// Allowed slider range for Custom XYZ / TMS maximum zoom levels.
 pub(crate) const CUSTOM_MAX_LEVEL_RANGE: RangeInclusive<u8> =
     CUSTOM_MAX_LEVEL_MIN..=CUSTOM_MAX_LEVEL_MAX;
-
-/// Default explicit UTC date (`YYYY-MM-DD`) for NASA GIBS daily reflectance
-/// layers.
-pub(super) const DEFAULT_GIBS_DATE: &str = "2024-07-01";
-
-/// Validate an explicit `YYYY-MM-DD` UTC date string for NASA GIBS daily layers.
-pub(crate) fn validate_gibs_date(date: &str) -> bool {
-    is_valid_gibs_date(date.trim())
-}
 
 /// Validate a user-supplied Custom XYZ / TMS URL template without exposing
 /// `veldmap-net` directly to UI widgets.
@@ -68,15 +58,40 @@ impl BasemapSelection {
         Self::EllipsoidOnly,
     ];
 
-    /// Short human-readable label for toolbar dropdowns and settings UI.
+    /// Full human-readable label for basemap dropdown menus and settings UI
+    /// (explicitly noting Non-Commercial license terms where applicable).
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::BundledBlueMarble => "Offline Blue Marble",
-            Self::NasaGibsBlueMarble => "NASA GIBS Blue Marble",
-            Self::NasaGibsViirs => "NASA GIBS VIIRS True Color",
+            Self::BundledBlueMarble => "Blue Marble (Offline)",
+            Self::NasaGibsBlueMarble => "NASA GIBS Relief",
+            Self::NasaGibsViirs => "NASA GIBS Daily (VIIRS)",
             Self::EoxSentinel2Cloudless => "EOX Sentinel-2 Cloudless (Non-Commercial)",
-            Self::CustomXyz => "Custom XYZ / TMS",
+            Self::CustomXyz => "Custom Tile Layer",
             Self::EllipsoidOnly => "Ellipsoid-only",
+        }
+    }
+
+    /// Compact single-line label for closed dropdown trigger buttons, matching
+    /// [`Self::label`] verbatim except omitting the parenthetical license note
+    /// so narrow drawers never clip.
+    pub(crate) const fn short_label(self) -> &'static str {
+        match self {
+            Self::EoxSentinel2Cloudless => "EOX Sentinel-2 Cloudless",
+            other => other.label(),
+        }
+    }
+
+    /// Detailed attribution / license hover tooltip for basemap selectors.
+    pub(crate) const fn tooltip(self) -> &'static str {
+        match self {
+            Self::BundledBlueMarble => "Bundled offline NASA Blue Marble Next Generation",
+            Self::NasaGibsBlueMarble => "Live NASA GIBS Blue Marble Shaded Relief + Bathymetry",
+            Self::NasaGibsViirs => "Live daily NASA GIBS VIIRS True Color (dated)",
+            Self::EoxSentinel2Cloudless => {
+                "Live EOX Sentinel-2 Cloudless (CC BY-NC-SA 4.0 Non-Commercial)"
+            }
+            Self::CustomXyz => "User-configured Custom Tile Layer (XYZ / TMS)",
+            Self::EllipsoidOnly => "Untextured WGS84 reference ellipsoid",
         }
     }
 
@@ -277,6 +292,5 @@ pub(crate) fn sanitize_imported_xyz_overlay_profile(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BasemapConfigView<'a> {
     pub(crate) active_basemap: BasemapSelection,
-    pub(crate) gibs_date: &'a str,
     pub(crate) xyz: &'a XyzSettings,
 }

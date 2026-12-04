@@ -3,6 +3,7 @@
 //! `DemMosaic`/`CatalogMosaic` workspace persistence
 //! (`config_dir/session.json` via `write_json_durable_private()`).
 
+use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
@@ -186,10 +187,19 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn normalize_opt_layer_id(slot: &mut Option<String>) {
+    *slot = slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+}
+
 /// Persisted split-screen swipe curtain configuration referencing raster layers
-/// by index inside `open_layers` (supporting both two-layer comparison and
-/// zero-extra-VRAM intra-layer `Epoch A <-> B` swipe).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// primarily by stable layer ID inside `open_layers`, with positional index
+/// fallback for older `v1` snapshots that omit layer IDs (supporting both
+/// two-layer comparison and zero-extra-VRAM intra-layer `Epoch A <-> B` swipe).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedSwipeState {
     pub(crate) active: bool,
@@ -201,6 +211,12 @@ pub(crate) struct SavedSwipeState {
         deserialize_with = "deserialize_lossy_str_default"
     )]
     pub(crate) mode: SavedSwipeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) left_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) right_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_layer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) left_layer_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +233,9 @@ impl Default for SavedSwipeState {
             active: false,
             split_t: 0.5,
             mode: SavedSwipeMode::BetweenLayers,
+            left_layer_id: None,
+            right_layer_id: None,
+            target_layer_id: None,
             left_layer_index: None,
             right_layer_index: None,
             target_layer_index: None,
@@ -226,15 +245,29 @@ impl Default for SavedSwipeState {
 }
 
 impl SavedSwipeState {
+    #[cfg(test)]
     pub(crate) fn between_layers(
         split_t: f32,
         left_layer_index: Option<usize>,
         right_layer_index: Option<usize>,
     ) -> Self {
+        Self::between_layers_with_ids(split_t, left_layer_index, right_layer_index, None, None)
+    }
+
+    pub(crate) fn between_layers_with_ids(
+        split_t: f32,
+        left_layer_index: Option<usize>,
+        right_layer_index: Option<usize>,
+        left_layer_id: Option<String>,
+        right_layer_id: Option<String>,
+    ) -> Self {
         Self {
             active: true,
             split_t: clamp_unit_ratio(split_t),
             mode: SavedSwipeMode::BetweenLayers,
+            left_layer_id,
+            right_layer_id,
+            target_layer_id: None,
             left_layer_index,
             right_layer_index,
             target_layer_index: None,
@@ -242,15 +275,28 @@ impl SavedSwipeState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn intra_layer_epochs(
         split_t: f32,
         target_layer_index: usize,
+        swapped: bool,
+    ) -> Self {
+        Self::intra_layer_epochs_with_id(split_t, target_layer_index, None, swapped)
+    }
+
+    pub(crate) fn intra_layer_epochs_with_id(
+        split_t: f32,
+        target_layer_index: usize,
+        target_layer_id: Option<String>,
         swapped: bool,
     ) -> Self {
         Self {
             active: true,
             split_t: clamp_unit_ratio(split_t),
             mode: SavedSwipeMode::IntraLayerEpochs,
+            left_layer_id: None,
+            right_layer_id: None,
+            target_layer_id,
             left_layer_index: None,
             right_layer_index: None,
             target_layer_index: Some(target_layer_index),
@@ -260,23 +306,38 @@ impl SavedSwipeState {
 
     pub(super) fn normalize(&mut self, layer_count: usize) -> bool {
         self.split_t = clamp_unit_ratio(self.split_t);
+        normalize_opt_layer_id(&mut self.left_layer_id);
+        normalize_opt_layer_id(&mut self.right_layer_id);
+        normalize_opt_layer_id(&mut self.target_layer_id);
         match self.mode {
             SavedSwipeMode::BetweenLayers => {
+                self.target_layer_id = None;
                 self.target_layer_index = None;
                 self.swapped = false;
                 if self.left_layer_index.is_some_and(|i| i >= layer_count) {
                     self.left_layer_index = None;
                 }
+                if self.left_layer_index.is_none() {
+                    self.left_layer_id = None;
+                }
                 if self.right_layer_index.is_some_and(|i| i >= layer_count) {
                     self.right_layer_index = None;
+                }
+                if self.right_layer_index.is_none() {
+                    self.right_layer_id = None;
                 }
                 self.active && layer_count > 0
             }
             SavedSwipeMode::IntraLayerEpochs => {
+                self.left_layer_id = None;
+                self.right_layer_id = None;
                 self.left_layer_index = None;
                 self.right_layer_index = None;
                 if self.target_layer_index.is_some_and(|i| i >= layer_count) {
                     self.target_layer_index = None;
+                }
+                if self.target_layer_index.is_none() {
+                    self.target_layer_id = None;
                 }
                 self.active && self.target_layer_index.is_some()
             }
@@ -332,51 +393,144 @@ pub(crate) struct CameraBookmark {
     pub(crate) pose: SavedCameraPose,
 }
 
-/// Remap positional layer indices inside [`SavedSwipeState`] through
-/// `index_map` (`old_index -> Option<new_index>`), clearing `swipe` whenever a
-/// referenced layer was skipped (unknown future `"kind"`) or dropped during
-/// sanitization.
-fn remap_saved_swipe(swipe: &mut Option<SavedSwipeState>, index_map: &[Option<usize>]) {
-    let Some(mut sw) = *swipe else {
+/// Resolve one swipe slot against `open_layers` by stable layer ID FIRST
+/// (immune to reordering, filtering, or missing sibling layers), falling back
+/// to positional `index_map` ONLY when the saved fixture omits a stable ID.
+/// Returns `false` if a referenced layer was skipped or dropped.
+fn resolve_swipe_slot(
+    slot_id: &mut Option<String>,
+    slot_index: &mut Option<usize>,
+    open_layers: &[SavedLayerEntry],
+    index_map: &[Option<usize>],
+) -> bool {
+    normalize_opt_layer_id(slot_id);
+    if let Some(id) = slot_id.as_deref() {
+        let Some(new_idx) = open_layers
+            .iter()
+            .position(|entry| entry.id().map(str::trim) == Some(id))
+        else {
+            return false;
+        };
+        *slot_index = Some(new_idx);
+        return true;
+    }
+    if let Some(old_idx) = *slot_index {
+        match index_map.get(old_idx).copied().flatten() {
+            Some(new_idx) => *slot_index = Some(new_idx),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Remap layer references inside [`SavedSwipeState`] against `open_layers` by
+/// stable layer ID first, falling back to positional `index_map`
+/// (`old_index -> Option<new_index>`) only when a legacy `v1` fixture omits
+/// layer IDs. Clears `swipe` whenever a referenced layer was skipped (unknown
+/// future `"kind"`) or dropped during sanitization.
+fn remap_saved_swipe(
+    swipe: &mut Option<SavedSwipeState>,
+    open_layers: &[SavedLayerEntry],
+    index_map: &[Option<usize>],
+) {
+    let Some(mut sw) = swipe.take() else {
         return;
     };
-    let remap_slot =
-        |old_idx: usize| -> Option<usize> { index_map.get(old_idx).copied().flatten() };
     match sw.mode {
         SavedSwipeMode::BetweenLayers => {
-            if let Some(old_left) = sw.left_layer_index {
-                match remap_slot(old_left) {
-                    Some(new_idx) => sw.left_layer_index = Some(new_idx),
-                    None => {
-                        *swipe = None;
-                        return;
-                    }
-                }
+            if !resolve_swipe_slot(
+                &mut sw.left_layer_id,
+                &mut sw.left_layer_index,
+                open_layers,
+                index_map,
+            ) {
+                return;
             }
-            if let Some(old_right) = sw.right_layer_index {
-                match remap_slot(old_right) {
-                    Some(new_idx) => sw.right_layer_index = Some(new_idx),
-                    None => {
-                        *swipe = None;
-                        return;
-                    }
-                }
+            if !resolve_swipe_slot(
+                &mut sw.right_layer_id,
+                &mut sw.right_layer_index,
+                open_layers,
+                index_map,
+            ) {
+                return;
             }
             *swipe = Some(sw);
         }
         SavedSwipeMode::IntraLayerEpochs => {
-            if let Some(old_target) = sw.target_layer_index {
-                match remap_slot(old_target) {
-                    Some(new_idx) => {
-                        sw.target_layer_index = Some(new_idx);
-                        *swipe = Some(sw);
-                    }
-                    None => {
-                        *swipe = None;
-                    }
-                }
-            } else {
-                *swipe = None;
+            normalize_opt_layer_id(&mut sw.target_layer_id);
+            if sw.target_layer_id.is_none() && sw.target_layer_index.is_none() {
+                return;
+            }
+            if resolve_swipe_slot(
+                &mut sw.target_layer_id,
+                &mut sw.target_layer_index,
+                open_layers,
+                index_map,
+            ) {
+                *swipe = Some(sw);
+            }
+        }
+    }
+}
+
+/// Ensure every layer in `open_layers` carries a unique deterministic stable ID
+/// (preserving existing unique IDs and assigning `"layer-1"`, `"layer-2"`, ...
+/// for any unset/colliding entries) and synchronize `swipe`'s stable ID fields
+/// (`left_layer_id`, `right_layer_id`, `target_layer_id`) from its resolved
+/// positional indices.
+pub(crate) fn assign_stable_layer_ids(
+    open_layers: &mut [SavedLayerEntry],
+    swipe: Option<&mut SavedSwipeState>,
+) {
+    let mut used: HashSet<String> = HashSet::with_capacity(open_layers.len());
+    // Pass 1: preserve and normalize unique existing IDs, clearing empty or
+    // duplicate IDs so Pass 2 never steals an explicit ID from a later entry.
+    for entry in open_layers.iter_mut() {
+        let existing = entry
+            .id()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = existing
+            && used.insert(id.clone())
+        {
+            entry.set_id(Some(id));
+        } else {
+            entry.set_id(None);
+        }
+    }
+
+    // Pass 2: allocate deterministic sequential IDs for any unassigned entries.
+    let mut next_seq: usize = 1;
+    for entry in open_layers.iter_mut() {
+        if entry.id().is_some() {
+            continue;
+        }
+        let id = loop {
+            let candidate = format!("layer-{next_seq}");
+            next_seq = next_seq.saturating_add(1);
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        entry.set_id(Some(id));
+    }
+
+    if let Some(sw) = swipe {
+        let id_at = |idx: Option<usize>| -> Option<String> {
+            idx.and_then(|i| open_layers.get(i))
+                .and_then(|entry| entry.id().map(str::to_owned))
+        };
+        match sw.mode {
+            SavedSwipeMode::BetweenLayers => {
+                sw.left_layer_id = id_at(sw.left_layer_index);
+                sw.right_layer_id = id_at(sw.right_layer_index);
+                sw.target_layer_id = None;
+            }
+            SavedSwipeMode::IntraLayerEpochs => {
+                sw.left_layer_id = None;
+                sw.right_layer_id = None;
+                sw.target_layer_id = id_at(sw.target_layer_index);
             }
         }
     }
@@ -437,7 +591,7 @@ impl<'de> Deserialize<'de> for WorkspaceSnapshot {
             }
         }
         let mut swipe = wire.swipe;
-        remap_saved_swipe(&mut swipe, &index_map);
+        remap_saved_swipe(&mut swipe, &open_layers, &index_map);
         Ok(Self {
             basemap: wire.basemap,
             open_layers,
@@ -453,7 +607,7 @@ impl<'de> Deserialize<'de> for WorkspaceSnapshot {
 
 impl WorkspaceSnapshot {
     /// Normalize bounds, sanitize all remote URLs, drop invalid entries, and
-    /// remap (or clear) [`SavedSwipeState`] positional layer indices.
+    /// remap (or clear) [`SavedSwipeState`] layer references.
     pub(crate) fn normalize(&mut self) {
         let mut kept_layers = Vec::with_capacity(self.open_layers.len());
         let mut index_map = Vec::with_capacity(self.open_layers.len());
@@ -467,7 +621,7 @@ impl WorkspaceSnapshot {
             }
         }
         self.open_layers = kept_layers;
-        remap_saved_swipe(&mut self.swipe, &index_map);
+        remap_saved_swipe(&mut self.swipe, &self.open_layers, &index_map);
         self.open_vectors.retain_mut(|v| {
             v.layer_name = v
                 .layer_name
@@ -492,12 +646,10 @@ impl WorkspaceSnapshot {
             self.last_camera = None;
         }
         let layer_count = self.open_layers.len();
-        if let Some(mut sw) = self.swipe {
-            if sw.normalize(layer_count) {
-                self.swipe = Some(sw);
-            } else {
-                self.swipe = None;
-            }
+        if let Some(mut sw) = self.swipe.take()
+            && sw.normalize(layer_count)
+        {
+            self.swipe = Some(sw);
         }
     }
 }

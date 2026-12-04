@@ -15,9 +15,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Default Sentinel-2 L2A `SCL` cloud/shadow/nodata mask bitmask
-/// (classes `0, 1, 3, 8, 9, 10`).
+/// (classes `0, 1, 3, 8, 9`; Thin Cirrus `10` and Snow/Ice `11` are opt-in).
 pub const DEFAULT_SENTINEL2_SCL_MASK_BITS: u32 =
-    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 8) | (1 << 9) | (1 << 10);
+    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 8) | (1 << 9);
 
 /// Default Landsat Collection 2 `QA_PIXEL` cloud/shadow/fill mask bitmask
 /// (bits `0` Fill, `1` Dilated Cloud, `2` Cirrus, `3` Cloud, `4` Cloud Shadow).

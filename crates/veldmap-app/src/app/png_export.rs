@@ -486,12 +486,12 @@ fn find_layer_name(layers: &[LayerSummary], id: LayerId) -> Option<&str> {
 ///   `visible && !too_coarse`.
 /// - Surfaces `SinglePass` vs `CloudFreeComposite { window_days }`, `Timeline`
 ///   dates/diffs, and `Swipe` A↔B provenance.
-/// - Emits `gibs_date` strictly when `active_basemap == BasemapSelection::NasaGibsViirs`.
+/// - Emits the active `SceneClock` UTC date strictly when
+///   `active_basemap == BasemapSelection::NasaGibsViirs`.
 pub(super) fn build_default_export_caption_and_provenance(
     layers: &[LayerSummary],
     clock: &SceneClock,
     active_basemap: BasemapSelection,
-    gibs_date: &str,
     swipe: Option<AppSwipeTarget>,
 ) -> (String, Option<String>) {
     let primary = match swipe {
@@ -508,12 +508,12 @@ pub(super) fn build_default_export_caption_and_provenance(
     });
 
     let Some(layer) = primary else {
-        let trimmed_gibs = gibs_date.trim();
-        if active_basemap == BasemapSelection::NasaGibsViirs && !trimmed_gibs.is_empty() {
+        if active_basemap == BasemapSelection::NasaGibsViirs {
+            let gibs_date = clock.active_date_iso();
             return (
-                format!("VeldMap \u{00B7} NASA GIBS VIIRS \u{00B7} {trimmed_gibs}"),
+                format!("VeldMap \u{00B7} NASA GIBS VIIRS \u{00B7} {gibs_date}"),
                 Some(format!(
-                    "NASA GIBS VIIRS True Color \u{00B7} {trimmed_gibs} UTC"
+                    "NASA GIBS VIIRS True Color \u{00B7} {gibs_date} UTC"
                 )),
             );
         }
@@ -724,8 +724,10 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:+.2}")),
                         r.slope_mean_deg
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:.1}\u{00B0}")),
-                        r.severity
-                            .map_or_else(|| r.qa_masked.format_cell(), |s| s.label().to_owned()),
+                        r.severity.map_or_else(
+                            || r.qa_masked.format_valid_cell(),
+                            |s| s.label().to_owned(),
+                        ),
                     ]
                 })
                 .collect();
@@ -745,6 +747,7 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                     let alert_cell = match &r.alert {
                         FieldAlertStatus::Normal => "OK".to_owned(),
                         FieldAlertStatus::Alert(msg) => msg.clone(),
+                        FieldAlertStatus::NoData => "No Data".to_owned(),
                     };
                     vec![
                         r.name,
@@ -753,7 +756,7 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:.2}")),
                         r.delta_vs_ref
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:+.2}")),
-                        r.qa_masked.format_cell(),
+                        r.qa_masked.format_valid_cell(),
                         alert_cell,
                     ]
                 })
@@ -763,7 +766,7 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                 kpi_col("Area ha", true, true),
                 kpi_col("Mean", true, true),
                 kpi_col("\u{0394} Ref", true, true),
-                kpi_col("QA%", true, true),
+                kpi_col("Valid%", true, true),
                 kpi_col("Alert", true, false),
             ];
             ("Zonal Statistics Summary", columns, projected)

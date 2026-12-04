@@ -1,5 +1,6 @@
-//! Standalone STAC Catalog Search dialog (`Order::Middle`, `460 pt` max width,
-//! single `×` title bar).
+//! Right-docked dark-glass STAC Catalog Search panel (`Order::Background`,
+//! mutually exclusive with `Inspector`, `~396 pt` default / `420 pt` max width,
+//! single `×` header close button).
 //!
 //! Opens directly to AOI + Search (zero hardcoded sample scenes), auto-collapses
 //! while `draw_aoi_active == true` so the 3D globe is unobstructed during box
@@ -22,8 +23,12 @@ use crate::stac::{
     StacSearchRequest, StacSortOption, StacTimelineGroupView, StacTimelineMode, StacViewSnapshot,
     rolling_days_utc_interval,
 };
+use crate::ui::icons::IconKind;
+use crate::ui::shell::{SHELL_MARGIN_PT, TOP_CHROME_OFFSET_PT, floating_right_panel_width};
 use crate::ui::theme;
-use crate::ui::widgets::{compact_button, submitted_with_enter};
+use crate::ui::widgets::{
+    compact_button, floating_card_frame, icon_button_sized, submitted_with_enter,
+};
 use crate::ui::{BADGE_RECIPE_COLOR, WorkspaceCommand};
 use crate::vectors::VectorLayerSummary;
 
@@ -31,8 +36,11 @@ use aoi_section::show_aoi_section;
 use item_card::show_item_card;
 use search_form::show_search_form;
 
-/// Hard maximum width (logical points) for the standalone STAC Catalog Search dialog.
-pub(crate) const STAC_DIALOG_MAX_WIDTH_PT: f32 = 460.0;
+/// Default logical width for the right-docked STAC Catalog Search panel.
+pub(crate) const STAC_PANEL_DEFAULT_WIDTH_PT: f32 = 396.0;
+
+/// Hard maximum width (logical points) for the right-docked STAC Catalog Search panel.
+pub(crate) const STAC_DIALOG_MAX_WIDTH_PT: f32 = 420.0;
 
 /// Selected 1-click date range preset chip in the STAC search form.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -199,7 +207,7 @@ fn show_direct_cog_section(
             });
             ui.checkbox(&mut state.direct_cog_use_custom_auth, "Use Custom STAC auth")
                 .on_hover_text(
-                    "Attach credentials configured in Settings → STAC / Cloud (leave off for public URLs)",
+                    "Attach credentials configured in Settings → STAC Catalogs (leave off for public URLs)",
                 );
         });
 }
@@ -307,14 +315,16 @@ fn show_timeline_builder_bar(
     });
 }
 
-/// Render the standalone `Order::Middle` **STAC Catalog Search** dialog
-/// (`<= 460 pt` wide, single title-bar `×`).
+/// Render the right-docked dark-glass **STAC Catalog Search** panel
+/// (`Order::Background` + `.interactable(true)`, mutually exclusive with
+/// `Inspector`, `~396 pt` clamped `<= 420 pt`).
 ///
 /// Automatically hides while `draw_aoi_active == true` (leaving `*open == true`)
 /// so the user can drag a box cleanly on the unobstructed globe, then restores
 /// immediately on box completion or `Esc`.
 pub(crate) fn show_stac_dialog(
     ctx: &egui::Context,
+    viewport_rect: egui::Rect,
     open: &mut bool,
     stac: &StacViewSnapshot<'_>,
     vectors: &[VectorLayerSummary],
@@ -325,97 +335,143 @@ pub(crate) fn show_stac_dialog(
         return (Vec::new(), None);
     }
 
-    let screen = ctx.content_rect();
-    let max_w = STAC_DIALOG_MAX_WIDTH_PT.min((screen.width() - 24.0).max(280.0));
-    let inner_w = (max_w - 24.0).max(240.0);
-    let max_h = (screen.height() - 96.0).clamp(320.0, 640.0);
+    let width = floating_right_panel_width(viewport_rect.width(), STAC_PANEL_DEFAULT_WIDTH_PT)
+        .min(STAC_DIALOG_MAX_WIDTH_PT);
+    let top_y = viewport_rect.top() + TOP_CHROME_OFFSET_PT;
+    let height = (viewport_rect.bottom() - top_y - SHELL_MARGIN_PT).max(200.0);
+    let pos = egui::pos2(
+        (viewport_rect.right() - SHELL_MARGIN_PT - width)
+            .max(viewport_rect.left() + SHELL_MARGIN_PT),
+        top_y,
+    );
+    let inner_w = (width - 22.0).max(240.0);
+    let inner_h = (height - 22.0).max(160.0);
+
     let mut actions = Vec::new();
-    let mut window_open = *open;
+    let mut close_clicked = false;
 
-    let resp = egui::Window::new("STAC Catalog Search")
-        .id(egui::Id::unique("standalone_stac_search_dialog"))
-        .order(egui::Order::Middle)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut window_open)
-        .collapsible(false)
-        .auto_sized()
-        .max_width(inner_w)
-        .max_height(max_h)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(12)),
-        )
+    let area_resp = egui::Area::new(egui::Id::unique("floating_right_stac_panel"))
+        .order(egui::Order::Background)
+        .fixed_pos(pos)
+        .constrain_to(viewport_rect)
+        .interactable(true)
         .show(ctx, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            egui::ScrollArea::vertical()
-                .id_salt("stac_dialog_scroll")
-                .max_height((max_h - 48.0).max(220.0))
-                .auto_shrink([false, true])
+            floating_card_frame()
                 .show(ui, |ui| {
-                    ui.set_max_width((inner_w - 14.0).max(220.0));
-                    show_aoi_section(ui, stac, vectors, draw_aoi_active, state, &mut actions);
-                    ui.separator();
-                    show_search_form(ui, stac, state, &mut actions);
+                    ui.set_min_size(egui::vec2(inner_w, inner_h));
+                    ui.set_max_size(egui::vec2(inner_w, inner_h));
 
-                    if !stac.items.is_empty() {
-                        ui.separator();
-                        show_timeline_builder_bar(ui, stac.timeline_groups, state, &mut actions);
-                        let header = match stac.matched {
-                            Some(total) => format!("Results ({} of {total})", stac.items.len()),
-                            None => format!("Results ({})", stac.items.len()),
-                        };
-                        ui.strong(header);
-                        ui.add_space(4.0);
-                        let mut hovered_any = None;
-                        for (idx, item) in stac.items.iter().enumerate() {
-                            show_item_card(
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("STAC Catalog Search")
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        },
+                        |ui| {
+                            if icon_button_sized(
                                 ui,
-                                idx,
-                                item,
-                                stac.selected_idx == Some(idx),
+                                IconKind::Close,
+                                22.0,
+                                false,
+                                true,
+                                "Close STAC Search (Esc)",
+                            )
+                            .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        },
+                    );
+                    ui.separator();
+
+                    let scroll_h = (ui.available_height()).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("stac_dialog_scroll")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width((inner_w - 14.0).max(220.0));
+                            show_aoi_section(
+                                ui,
+                                stac,
+                                vectors,
+                                draw_aoi_active,
                                 state,
-                                &mut hovered_any,
                                 &mut actions,
                             );
-                            ui.add_space(4.0);
-                        }
-                        if hovered_any != stac.hovered_idx {
-                            actions.push(StacUiAction::HoverItem(hovered_any));
-                        }
-                        if stac.is_loading_more {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.weak(egui::RichText::new("Loading next page…").small());
-                            });
-                        } else if stac.can_load_more {
-                            if ui
-                                .button("Load More")
-                                .on_hover_text("Fetch next STAC page")
-                                .clicked()
-                            {
-                                actions.push(StacUiAction::LoadMore);
-                            }
-                        } else if stac.reached_page_cap {
-                            ui.weak(
-                                egui::RichText::new(
-                                    "Page cap reached (500 items). Narrow AOI or date range.",
-                                )
-                                .small(),
-                            );
-                        }
-                    }
+                            ui.separator();
+                            show_search_form(ui, stac, state, &mut actions);
 
-                    ui.separator();
-                    show_direct_cog_section(ui, state, &mut actions);
-                });
+                            if !stac.items.is_empty() {
+                                ui.separator();
+                                show_timeline_builder_bar(
+                                    ui,
+                                    stac.timeline_groups,
+                                    state,
+                                    &mut actions,
+                                );
+                                let header = match stac.matched {
+                                    Some(total) => {
+                                        format!("Results ({} of {total})", stac.items.len())
+                                    }
+                                    None => format!("Results ({})", stac.items.len()),
+                                };
+                                ui.strong(header);
+                                ui.add_space(4.0);
+                                let mut hovered_any = None;
+                                for (idx, item) in stac.items.iter().enumerate() {
+                                    show_item_card(
+                                        ui,
+                                        idx,
+                                        item,
+                                        stac.selected_idx == Some(idx),
+                                        state,
+                                        &mut hovered_any,
+                                        &mut actions,
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                                if hovered_any != stac.hovered_idx {
+                                    actions.push(StacUiAction::HoverItem(hovered_any));
+                                }
+                                if stac.is_loading_more {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.weak(egui::RichText::new("Loading next page…").small());
+                                    });
+                                } else if stac.can_load_more {
+                                    if ui
+                                        .button("Load More")
+                                        .on_hover_text("Fetch next STAC page")
+                                        .clicked()
+                                    {
+                                        actions.push(StacUiAction::LoadMore);
+                                    }
+                                } else if stac.reached_page_cap {
+                                    ui.weak(
+                                        egui::RichText::new(
+                                            "Page cap reached (500 items). Narrow AOI or date range.",
+                                        )
+                                        .small(),
+                                    );
+                                }
+                            }
+
+                            ui.separator();
+                            show_direct_cog_section(ui, state, &mut actions);
+                        });
+                })
+                .response
+                .rect
         });
 
-    *open = window_open;
-    (actions, resp.map(|r| r.response.rect))
+    if close_clicked {
+        *open = false;
+    }
+    (actions, Some(area_resp.inner))
 }
 
 #[cfg(test)]

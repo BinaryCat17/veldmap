@@ -2,12 +2,11 @@
 //! 5-tier Omnibar, and bottom Status Bar) for [`VeldmapApp`].
 
 use crate::format;
-use crate::layers::DemMosaicOpenRequest;
+use crate::layers::{DemMosaicOpenRequest, LayerSummaryKind, MAX_DEM_MOSAIC_LOAD_MPP, OverlayEdit};
 use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
-use crate::storage::settings::BasemapSelection;
 use crate::ui::WorkspaceCommand;
-use crate::ui::dialogs::settings::{SettingsAction, SettingsTab};
+use crate::ui::dialogs::settings::SettingsAction;
 use crate::ui::omnibar::OmnibarAction;
 use crate::ui::status_bar::StatusBarAction;
 use crate::ui::tools::DataToolKind;
@@ -69,13 +68,36 @@ impl VeldmapApp {
     }
 
     fn attach_cop_dem_glo30(&mut self) -> bool {
-        let has_dem = self
-            .scene
-            .overlays()
-            .layer_summaries_arc()
-            .iter()
-            .any(|l| matches!(l.kind, crate::layers::LayerSummaryKind::DemMosaic(_)));
-        if has_dem {
+        let existing_dem =
+            self.scene
+                .overlays()
+                .layer_summaries_arc()
+                .iter()
+                .find_map(|l| match &l.kind {
+                    LayerSummaryKind::DemMosaic(dm) => Some((l.id, l.visible, dm.too_coarse)),
+                    _ => None,
+                });
+        if let Some((id, visible, too_coarse)) = existing_dem {
+            self.open_layers_panel();
+            if !visible {
+                let changed = self.scene.edit_overlay(id, OverlayEdit::SetVisible(true));
+                if too_coarse {
+                    self.zoom_in_to_streaming_altitude(Some(id));
+                }
+                self.set_status_notice("Enabled Global Terrain (COP-DEM 30 m).".to_owned());
+                return changed;
+            }
+            if too_coarse {
+                self.zoom_in_to_streaming_altitude(Some(id));
+                self.set_status_notice(
+                    "Global Terrain (COP-DEM 30 m) active — flying to streaming altitude."
+                        .to_owned(),
+                );
+            } else {
+                self.set_status_notice(
+                    "Global Terrain (COP-DEM 30 m) is already visible.".to_owned(),
+                );
+            }
             return false;
         }
         match self
@@ -83,10 +105,16 @@ impl VeldmapApp {
             .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
         {
             Ok(_) => {
-                self.set_status_notice(
+                self.open_layers_panel();
+                let viewport_mpp = self
+                    .camera
+                    .metres_per_pixel(self.viewport.viewport_height_px());
+                let notice = if viewport_mpp > MAX_DEM_MOSAIC_LOAD_MPP {
                     "Added Global Terrain (COP-DEM 30 m). Zoom in to stream terrain tiles."
-                        .to_owned(),
-                );
+                } else {
+                    "Added Global Terrain (COP-DEM 30 m)."
+                };
+                self.set_status_notice(notice.to_owned());
                 true
             }
             Err(err) => {
@@ -174,15 +202,20 @@ impl VeldmapApp {
         &mut self,
         ctx: &eframe::egui::Context,
         action: SettingsAction,
+        frame: &eframe::Frame,
     ) -> bool {
-        let mut needs_repaint = false;
         match action {
             SettingsAction::ApplyDraft {
                 draft,
                 apply_basemap_selection,
+                close_after_save,
             } => {
-                needs_repaint |= self.apply_settings_draft(&draft, apply_basemap_selection);
-                needs_repaint |= self.reload_fallback_font_if_changed(ctx);
+                let _ = self.apply_settings_draft(&draft, apply_basemap_selection);
+                let _ = self.reload_fallback_font_if_changed(ctx);
+                if close_after_save {
+                    self.panels.settings.close();
+                }
+                self.set_status_notice("Settings saved".to_owned());
             }
             SettingsAction::AddActiveXyzAsOverlay(draft) => {
                 let xyz_valid = draft.xyz.validation_error().is_none();
@@ -201,14 +234,15 @@ impl VeldmapApp {
                         self.open_layers_panel();
                     }
                 }
-                needs_repaint = true;
+            }
+            SettingsAction::BrowseFallbackFont => {
+                self.trigger_pick_fallback_font_dialog(frame);
             }
             SettingsAction::ClearDiskCache => {
                 self.storage.request_clear_disk_cache();
-                needs_repaint = true;
             }
         }
-        needs_repaint
+        true
     }
 
     pub(in crate::app) fn apply_top_bar_actions(
@@ -260,7 +294,7 @@ impl VeldmapApp {
                     if self.panels.inspector.open {
                         self.close_inspector();
                     } else {
-                        self.panels.inspector.open = true;
+                        self.open_inspector();
                     }
                     needs_repaint = true;
                 }
@@ -276,21 +310,6 @@ impl VeldmapApp {
                     self.restore_tracker.unhide_notices();
                     self.open_layers_panel();
                     needs_repaint = true;
-                }
-                TopBarAction::SelectBasemap(selection) => {
-                    needs_repaint |= self.apply_active_basemap(selection);
-                }
-                TopBarAction::ConfigureCustomXyz => {
-                    self.open_settings_tab(SettingsTab::Basemap);
-                    self.panels
-                        .settings
-                        .stage_basemap_selection(BasemapSelection::CustomXyz);
-                    needs_repaint = true;
-                }
-                TopBarAction::SetGraticule(show_graticule) => {
-                    needs_repaint |= self
-                        .storage
-                        .mutate_settings(|s| s.show_graticule = show_graticule);
                 }
                 TopBarAction::SaveBookmark(raw_name) => {
                     let pose = SavedCameraPose::from_camera(&self.camera);
@@ -347,6 +366,7 @@ impl VeldmapApp {
                             "Flying camera to Omnibar parsed coordinate"
                         );
                         self.focus_in_safe_rect(loc.lat_deg, loc.lon_deg, loc.radius_deg);
+                        self.omnibar_anchor = Some((loc.lat_deg, loc.lon_deg));
                     }
                     OmnibarTarget::Bookmark(bm) => {
                         self.camera.fly_to_pose(
@@ -355,6 +375,7 @@ impl VeldmapApp {
                             bm.pose.height_m,
                             bm.pose.heading_deg,
                         );
+                        self.omnibar_anchor = Some((bm.pose.lat_deg, bm.pose.lon_deg));
                     }
                     OmnibarTarget::VectorFeature {
                         feature_ref,
@@ -364,22 +385,31 @@ impl VeldmapApp {
                         self.panels.inspector.table_vector_id = Some(feature_ref.layer_id);
                         if let Some(b) = bounds {
                             self.focus_footprint(b);
+                            self.omnibar_anchor = Some((b.lat, b.lon));
                         }
                     }
                     OmnibarTarget::Coordinates {
                         lat_deg,
                         lon_deg,
                         radius_deg,
+                        max_height_m,
                         label,
                     } => {
                         tracing::info!(
                             lat = lat_deg,
                             lon = lon_deg,
                             radius_deg,
+                            ?max_height_m,
                             label = %label,
                             "Flying camera to Omnibar place"
                         );
-                        self.focus_in_safe_rect(lat_deg, lon_deg, radius_deg);
+                        self.focus_in_safe_rect_with_max_height(
+                            lat_deg,
+                            lon_deg,
+                            radius_deg,
+                            max_height_m,
+                        );
+                        self.omnibar_anchor = Some((lat_deg, lon_deg));
                     }
                 }
                 true
@@ -402,6 +432,7 @@ impl VeldmapApp {
             }
             OmnibarAction::Clear => {
                 self.scene.clear_online_geocode();
+                self.omnibar_anchor = None;
                 true
             }
         }
