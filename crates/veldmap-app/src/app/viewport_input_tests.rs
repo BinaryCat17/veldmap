@@ -938,3 +938,130 @@ fn edit_vector_three_clicks_and_double_click_on_new_fourth_vertex_commits_four_v
         "batched double-click must include the 4th corner vertex before committing"
     );
 }
+
+#[test]
+fn bracket_and_alt_arrow_shortcuts_emit_timeline_step_without_panning_globe() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let vp = ViewportInteraction::default();
+
+    let dispatch = |key: egui::Key,
+                    modifiers: egui::Modifiers,
+                    timeline_active: bool,
+                    editing_pre_a: bool|
+     -> (Option<TimelineAction>, bool, Camera) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let mut cam = Camera::at(45.0, 10.0, 50_000.0);
+        let mut nav_active = false;
+        let mut emitted = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                nav_active = vp.handle_keyboard_navigation(ui.ctx(), &mut cam, 0.016);
+                emitted = timeline_step_action_from_input(ui.ctx(), timeline_active, editing_pre_a);
+            },
+        );
+        out.textures_delta.clear();
+        (emitted, nav_active, cam)
+    };
+
+    let base_cam = Camera::at(45.0, 10.0, 50_000.0);
+
+    // 1. `[` and `]` emit StepAcquisition(-1 / +1) without panning the globe.
+    let (act_prev, nav_prev, cam_prev) =
+        dispatch(egui::Key::OpenBracket, egui::Modifiers::NONE, true, false);
+    assert_eq!(act_prev, Some(TimelineAction::StepAcquisition(-1)));
+    assert!(!nav_prev);
+    assert_eq!(cam_prev, base_cam);
+
+    let (act_next, nav_next, cam_next) =
+        dispatch(egui::Key::CloseBracket, egui::Modifiers::NONE, true, false);
+    assert_eq!(act_next, Some(TimelineAction::StepAcquisition(1)));
+    assert!(!nav_next);
+    assert_eq!(cam_next, base_cam);
+
+    // 2. `Alt+Left` and `Alt+Right` emit StepAcquisition(-1 / +1) and MUST NOT pan globe.
+    let (act_alt_l, nav_alt_l, cam_alt_l) =
+        dispatch(egui::Key::ArrowLeft, egui::Modifiers::ALT, true, false);
+    assert_eq!(act_alt_l, Some(TimelineAction::StepAcquisition(-1)));
+    assert!(!nav_alt_l);
+    assert_eq!(cam_alt_l, base_cam);
+
+    let (act_alt_r, nav_alt_r, cam_alt_r) =
+        dispatch(egui::Key::ArrowRight, egui::Modifiers::ALT, true, false);
+    assert_eq!(act_alt_r, Some(TimelineAction::StepAcquisition(1)));
+    assert!(!nav_alt_r);
+    assert_eq!(cam_alt_r, base_cam);
+
+    // 3. Unmodified ArrowLeft still pans the globe and does NOT emit a timeline step.
+    let (act_plain_l, nav_plain_l, cam_plain_l) =
+        dispatch(egui::Key::ArrowLeft, egui::Modifiers::NONE, true, false);
+    assert_eq!(act_plain_l, None);
+    assert!(nav_plain_l);
+    assert_ne!(cam_plain_l, base_cam);
+
+    // 4. Compare PreA focus emits StepEpochAAcquisition(-1 / +1).
+    let (act_pre_a, _, _) = dispatch(egui::Key::OpenBracket, egui::Modifiers::NONE, true, true);
+    assert_eq!(act_pre_a, Some(TimelineAction::StepEpochAAcquisition(-1)));
+
+    // 5. When Timeline is inactive, `[` / `]` emit nothing.
+    let (act_inactive, _, _) =
+        dispatch(egui::Key::OpenBracket, egui::Modifiers::NONE, false, false);
+    assert_eq!(act_inactive, None);
+
+    // 6. When a TextEdit holds keyboard focus, `[` / `]` must NOT trigger timeline stepping.
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let mut text = String::new();
+    let mut out1 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.0),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let r = ui.text_edit_singleline(&mut text);
+                r.request_focus();
+            });
+        },
+    );
+    out1.textures_delta.clear();
+    let mut emitted_while_typing = None;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.016),
+            events: vec![egui::Event::Key {
+                key: egui::Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = ui.text_edit_singleline(&mut text);
+            });
+            emitted_while_typing = timeline_step_action_from_input(ui.ctx(), true, false);
+        },
+    );
+    out2.textures_delta.clear();
+    assert_eq!(
+        emitted_while_typing, None,
+        "`[` must not step Timeline while a TextEdit holds keyboard focus"
+    );
+}

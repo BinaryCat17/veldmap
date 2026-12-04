@@ -13,7 +13,7 @@ use crate::format::{self, format_bytes};
 use crate::layers::{BandChannelSample, BandMathReadout, CursorReadout, CursorReadoutValue};
 
 use super::theme;
-use super::widgets::{compact_button, section_header};
+use super::widgets::{compact_button, section_header, small_mono};
 use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 const STATUS_MONO_PT: f32 = 10.5;
@@ -813,15 +813,10 @@ pub(crate) fn show_status_bar(
 
                         if let Some(endpoint) = inputs.dev_remote_endpoint {
                             ui.separator();
-                            ui.label(
-                                egui::RichText::new("[REMOTE]")
-                                    .small()
-                                    .monospace()
-                                    .color(WARN_TEXT_COLOR),
-                            )
-                            .on_hover_text(format!(
-                                "Dev remote control active on {endpoint} (--dev-remote / VELDMAP_DEV_REMOTE=1)."
-                            ));
+                            ui.label(small_mono("[REMOTE]").color(WARN_TEXT_COLOR))
+                                .on_hover_text(format!(
+                                    "Dev remote control active on {endpoint} (--dev-remote / VELDMAP_DEV_REMOTE=1)."
+                                ));
                         }
 
                         if let Some(notice) = inputs.status_notice {
@@ -829,13 +824,8 @@ pub(crate) fn show_status_bar(
                             ui.scope(|ui| {
                                 ui.set_max_width(260.0);
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(notice)
-                                            .color(BADGE_RECIPE_COLOR)
-                                            .monospace()
-                                            .small(),
-                                    )
-                                    .truncate(),
+                                    egui::Label::new(small_mono(notice).color(BADGE_RECIPE_COLOR))
+                                        .truncate(),
                                 )
                                 .on_hover_text(notice);
                             });

@@ -384,3 +384,35 @@ fn fallback_font_loader_validates_fonts_and_wires_egui_fallback_families() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn no_small_monospace_typography_override_in_ui_sources() {
+    let ui_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let mut files = Vec::new();
+    collect_rs_files(&ui_root, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "expected Rust source files in src/ui/");
+
+    let mut offenders = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        // Strip line comments so explanatory doc comments (e.g. `widgets::small_mono`)
+        // don't trigger false positives, then collapse whitespace to catch multi-line chains.
+        let code_only: String = content
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains(".small().monospace()") || compact.contains(".monospace().small()") {
+            let rel = path.strip_prefix(&ui_root).unwrap_or(&path);
+            offenders.push(rel.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "use `widgets::small_mono(...)` instead of `.small().monospace()` / `.monospace().small()` in src/ui/:\n{}",
+        offenders.join("\n")
+    );
+}

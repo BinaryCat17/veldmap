@@ -11,7 +11,7 @@ use veldmap_core::geo::{AttributeType, AttributeValue, PlanarAreaWarning};
 
 use crate::format;
 use crate::ui::theme;
-use crate::ui::widgets::{primary_button, show_web_mercator_area_warning};
+use crate::ui::widgets::{primary_button, show_web_mercator_area_warning, small_mono};
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 use crate::vectors::{EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerId};
 
@@ -244,15 +244,11 @@ pub(crate) fn show_feature_properties_card(
                 );
                 if let (Some(area_m2), Some(perim_m)) = (m.geodesic_area_m2, m.geodesic_perimeter_m)
                 {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Geodesic: {} · Perim {}",
-                            format::format_area_m2(area_m2),
-                            format::format_distance_m(perim_m)
-                        ))
-                        .small()
-                        .monospace(),
-                    );
+                    ui.label(small_mono(format!(
+                        "Geodesic: {} · Perim {}",
+                        format::format_area_m2(area_m2),
+                        format::format_distance_m(perim_m)
+                    )));
                 }
                 if let (Some(p_area), Some(p_perim)) = (m.planar_area_m2, m.planar_perimeter_m) {
                     let line = format!(
@@ -261,34 +257,23 @@ pub(crate) fn show_feature_properties_card(
                         format::format_distance_m(p_perim)
                     );
                     if m.planar_warning == Some(PlanarAreaWarning::WebMercatorDistortion) {
-                        ui.colored_label(
-                            WARN_TEXT_COLOR,
-                            egui::RichText::new(line).small().monospace(),
-                        );
+                        ui.colored_label(WARN_TEXT_COLOR, small_mono(line));
                         show_web_mercator_area_warning(ui);
                     } else {
-                        ui.label(egui::RichText::new(line).small().monospace());
+                        ui.label(small_mono(line));
                     }
                 }
                 if let Some(len_m) = m.geodesic_length_m {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Length: {}",
-                            format::format_distance_m(len_m)
-                        ))
-                        .small()
-                        .monospace(),
-                    );
+                    ui.label(small_mono(format!(
+                        "Length: {}",
+                        format::format_distance_m(len_m)
+                    )));
                 }
                 if let Some(pt) = m.point_coords {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "WGS84: {}",
-                            format::format_lat_lon(pt.lat, pt.lon)
-                        ))
-                        .small()
-                        .monospace(),
-                    );
+                    ui.label(small_mono(format!(
+                        "WGS84: {}",
+                        format::format_lat_lon(pt.lat, pt.lon)
+                    )));
                 }
             }
 
@@ -366,11 +351,7 @@ pub(crate) fn show_feature_properties_card(
                         for (idx, field) in summary.selected_attributes.iter().enumerate() {
                             if let Some((_, draft)) = state.attr_drafts.get_mut(idx) {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{}:", field.name))
-                                            .small()
-                                            .monospace(),
-                                    );
+                                    ui.label(small_mono(format!("{}:", field.name)));
                                     if field.data_type == AttributeType::Bool {
                                         let mut checked = field.value.as_bool().unwrap_or(false);
                                         if ui.checkbox(&mut checked, "").changed() {

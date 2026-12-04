@@ -46,8 +46,8 @@ pub(crate) const STAC_DIALOG_MAX_WIDTH_PT: f32 = 420.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum StacDatePreset {
     Any,
-    Days30,
     #[default]
+    Days30,
     Days90,
     Year1,
     Custom,
@@ -112,8 +112,8 @@ impl Default for StacUiState {
         Self {
             preset: StacCatalogPreset::default(),
             collection_override: String::new(),
-            date_preset: StacDatePreset::Days90,
-            datetime_input: rolling_days_utc_interval(90),
+            date_preset: StacDatePreset::Days30,
+            datetime_input: rolling_days_utc_interval(30),
             filter_clouds: true,
             max_cloud_cover: 20.0,
             sort_by: StacSortOption::Newest,

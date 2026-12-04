@@ -6,7 +6,7 @@ use eframe::egui;
 
 use crate::export::{CartographicExportOptions, ExportMapLayout};
 use crate::ui::theme;
-use crate::ui::widgets::primary_button;
+use crate::ui::widgets::{primary_button, small_mono};
 
 /// User action emitted by [`show_export_png_window`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,10 +81,7 @@ pub(crate) fn show_export_png_window(
             });
             if let Some((w, h)) = inputs.viewport_px {
                 ui.label(
-                    egui::RichText::new(format!("Viewport size: {w} × {h} px"))
-                        .small()
-                        .monospace()
-                        .color(theme::TEXT_MUTED),
+                    small_mono(format!("Viewport size: {w} × {h} px")).color(theme::TEXT_MUTED),
                 );
             }
             ui.add_space(4.0);

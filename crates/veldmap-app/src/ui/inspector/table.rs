@@ -13,7 +13,7 @@ use crate::format;
 use crate::ui::layers::LayerUiAction;
 use crate::ui::theme;
 use crate::ui::widgets::{
-    WEB_MERCATOR_AREA_WARNING, elevated_card_frame, show_web_mercator_area_warning,
+    WEB_MERCATOR_AREA_WARNING, elevated_card_frame, show_web_mercator_area_warning, small_mono,
 };
 use crate::ui::{BADGE_CLOUD_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 use crate::vectors::FeatureRef;
@@ -176,12 +176,7 @@ pub(super) fn show_table_tab(
             .source_crs_label
             .as_deref()
             .unwrap_or("EPSG:4326 (WGS84)");
-        ui.colored_label(
-            BADGE_CLOUD_COLOR,
-            egui::RichText::new(format!("CRS: {crs_text}"))
-                .small()
-                .monospace(),
-        );
+        ui.colored_label(BADGE_CLOUD_COLOR, small_mono(format!("CRS: {crs_text}")));
         ui.label(
             egui::RichText::new(format!("· {} features", summary.feature_count))
                 .small()
@@ -404,12 +399,8 @@ pub(super) fn show_table_tab(
                         table_cell(ui, cols.geodesic, ROW_HEIGHT, |ui| {
                             if let Some(geo_m2) = row.geodesic_area_m2 {
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format::format_area_m2(geo_m2))
-                                            .monospace()
-                                            .small(),
-                                    )
-                                    .truncate(),
+                                    egui::Label::new(small_mono(format::format_area_m2(geo_m2)))
+                                        .truncate(),
                                 );
                             } else {
                                 ui.weak(egui::RichText::new("—").small());
@@ -426,21 +417,13 @@ pub(super) fn show_table_tab(
                                     {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(txt)
-                                                    .color(WARN_TEXT_COLOR)
-                                                    .monospace()
-                                                    .small(),
+                                                small_mono(txt).color(WARN_TEXT_COLOR),
                                             )
                                             .truncate(),
                                         )
                                         .on_hover_text(WEB_MERCATOR_AREA_WARNING);
                                     } else {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(txt).monospace().small(),
-                                            )
-                                            .truncate(),
-                                        );
+                                        ui.add(egui::Label::new(small_mono(txt)).truncate());
                                     }
                                 } else {
                                     ui.weak(egui::RichText::new("—").small())

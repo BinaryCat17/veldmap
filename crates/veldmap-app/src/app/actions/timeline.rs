@@ -1,15 +1,17 @@
 //! Contextual floating Timeline action dispatch for [`VeldmapApp`].
 
-use veldmap_core::clock::SceneEpochComparison;
+use veldmap_core::clock::{SceneEpochComparison, SceneTemporalMode, UtcDate};
 
 use crate::layers::{
-    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerId, LayerSummary, LayerSummaryKind,
-    OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineSummary, find_primary_temporal_layer,
+    BandMathEdit, CatalogMosaicCompareMode, CatalogMosaicEdit, LayerId, LayerSummary,
+    LayerSummaryKind, OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineSummary,
+    find_primary_temporal_layer,
 };
 use crate::scene::SceneState;
 use crate::ui::hud::CompareDatesChoice;
 use crate::ui::timeline::{
-    TimelineAction, collect_unique_acquisition_dates, step_acquisition_date,
+    CompareStepBound, TimelineAction, TimelineSourceKind, archive_bounds_for_context,
+    clamp_step_epoch_a_days, project_timeline_context, resolve_step_acquisition_with_bound,
 };
 
 use super::super::VeldmapApp;
@@ -85,19 +87,114 @@ pub(super) fn restore_or_pin_compare_dates(
     try_pin_compare_on_scene(scene)
 }
 
-impl VeldmapApp {
-    fn nearest_timeline_epoch_idx(
-        tl: &TimelineSummary,
-        target: veldmap_core::clock::UtcDate,
-    ) -> Option<usize> {
-        let dates: Vec<Option<veldmap_core::clock::UtcDate>> = tl
-            .epochs
-            .iter()
-            .map(|ep| veldmap_core::clock::UtcDate::parse_iso(&ep.date_label))
-            .collect();
-        veldmap_core::clock::nearest_date_index(target, &dates)
-    }
+fn nearest_timeline_epoch_idx(tl: &TimelineSummary, target: UtcDate) -> Option<usize> {
+    let dates: Vec<Option<UtcDate>> = tl
+        .epochs
+        .iter()
+        .map(|ep| UtcDate::parse_iso(&ep.date_label))
+        .collect();
+    veldmap_core::clock::nearest_date_index(target, &dates)
+}
 
+/// Reconcile [`veldmap_core::clock::SceneClock`] (`active_date` and
+/// `comparison`) back from the primary `LocalTimeline`'s actual
+/// `(ref_idx, active_idx)` epoch dates so the Timeline dock and rendered globe
+/// never desync (for example when an explicit calendar pick targets the same
+/// epoch as the opposite compare handle and `TimelineLayerData` swaps or keeps
+/// a distinct `ref_idx`).
+fn reconcile_clock_comparison_with_local_timeline(scene: &mut SceneState) -> bool {
+    let Some(cmp) = scene.scene_clock().comparison() else {
+        return false;
+    };
+    let summaries = scene.overlays().layer_summaries_arc();
+    let Some(primary) = find_primary_temporal_layer(&summaries) else {
+        return false;
+    };
+    let LayerSummaryKind::Timeline(tl) = &primary.kind else {
+        return false;
+    };
+    let Some(ref_idx) = tl.compare.ref_idx() else {
+        return false;
+    };
+    let Some(actual_a) = tl
+        .epochs
+        .get(ref_idx)
+        .and_then(|ep| UtcDate::parse_iso(&ep.date_label))
+    else {
+        return false;
+    };
+    let Some(actual_b) = tl
+        .epochs
+        .get(tl.active_idx)
+        .and_then(|ep| UtcDate::parse_iso(&ep.date_label))
+    else {
+        return false;
+    };
+    let mut reconciled = false;
+    if scene.scene_clock().active_date() != actual_b {
+        reconciled |= scene.set_scene_clock_date(actual_b);
+    }
+    if (cmp.epoch_a_date(), cmp.epoch_b_date()) != (actual_a, actual_b) {
+        reconciled |= scene.pin_scene_clock_comparison(actual_a, actual_b);
+    }
+    reconciled
+}
+
+fn apply_ribbon_active_date_on_scene(scene: &mut SceneState, target: UtcDate) -> bool {
+    let prev_active = scene.scene_clock().active_date();
+    let prev_cmp = scene.scene_clock().comparison();
+    let mut changed = scene.set_scene_clock_date(target);
+    if let Some(cmp) = scene.scene_clock().comparison()
+        && cmp.epoch_b_date() != target
+    {
+        changed |= scene.pin_scene_clock_comparison(cmp.epoch_a_date(), target);
+    }
+    let _ = reconcile_clock_comparison_with_local_timeline(scene);
+    changed
+        || scene.scene_clock().active_date() != prev_active
+        || scene.scene_clock().comparison() != prev_cmp
+}
+
+fn apply_ribbon_epoch_a_on_scene(scene: &mut SceneState, next_a: UtcDate) -> bool {
+    let Some(prev_cmp) = scene.scene_clock().comparison() else {
+        return false;
+    };
+    if !scene.pin_scene_clock_comparison(next_a, prev_cmp.epoch_b_date()) {
+        return false;
+    }
+    let mut layer_changed = false;
+    let summaries = scene.overlays().layer_summaries_arc();
+    if let Some(primary) = find_primary_temporal_layer(&summaries)
+        && let LayerSummaryKind::Timeline(tl) = &primary.kind
+        && let Some(next_ref) = nearest_timeline_epoch_idx(tl, next_a)
+    {
+        let next_mode = match tl.compare {
+            TimelineCompareMode::Single => None,
+            TimelineCompareMode::EpochSwipe { .. } => {
+                Some(TimelineCompareMode::EpochSwipe { ref_idx: next_ref })
+            }
+            TimelineCompareMode::ScalarDiff { .. } => {
+                Some(TimelineCompareMode::ScalarDiff { ref_idx: next_ref })
+            }
+            TimelineCompareMode::CrossFade { blend_t, .. } => {
+                Some(TimelineCompareMode::CrossFade {
+                    ref_idx: next_ref,
+                    blend_t,
+                })
+            }
+        };
+        if let Some(mode) = next_mode {
+            layer_changed = scene.edit_overlay(
+                primary.id,
+                OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
+            );
+        }
+    }
+    let _ = reconcile_clock_comparison_with_local_timeline(scene);
+    layer_changed || scene.scene_clock().comparison() != Some(prev_cmp)
+}
+
+impl VeldmapApp {
     /// Pin (or restore suspended) `scene_clock.comparison()` and activate
     /// intra-layer `Dates` Epoch Swipe on `layer_id`.
     pub(in crate::app) fn activate_temporal_epoch_swipe(&mut self, layer_id: LayerId) -> bool {
@@ -125,7 +222,7 @@ impl VeldmapApp {
                     .scene
                     .scene_clock()
                     .comparison()
-                    .and_then(|cmp| Self::nearest_timeline_epoch_idx(tl, cmp.epoch_a_date()))
+                    .and_then(|cmp| nearest_timeline_epoch_idx(tl, cmp.epoch_a_date()))
                     .or_else(|| tl.compare.ref_idx())
                     .or_else(|| tl.active_idx.checked_sub(1))
                     .or_else(|| (tl.epochs.len() > 1).then_some(0));
@@ -138,6 +235,7 @@ impl VeldmapApp {
                         TimelineCompareMode::EpochSwipe { ref_idx },
                     )),
                 );
+                let _ = reconcile_clock_comparison_with_local_timeline(&mut self.scene);
                 self.activate_intra_layer_swipe(layer_id);
                 self.scene_clock_user_set = true;
                 true
@@ -188,7 +286,7 @@ impl VeldmapApp {
                     .scene
                     .scene_clock()
                     .comparison()
-                    .and_then(|cmp| Self::nearest_timeline_epoch_idx(tl, cmp.epoch_a_date()))
+                    .and_then(|cmp| nearest_timeline_epoch_idx(tl, cmp.epoch_a_date()))
                     .or_else(|| tl.compare.ref_idx())
                     .or_else(|| tl.active_idx.checked_sub(1))
                     .or_else(|| (tl.epochs.len() > 1).then_some(0));
@@ -209,6 +307,7 @@ impl VeldmapApp {
                     layer_id,
                     OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
                 );
+                let _ = reconcile_clock_comparison_with_local_timeline(&mut self.scene);
                 let _ = self
                     .scene
                     .edit_overlay(layer_id, OverlayEdit::SetVisible(true));
@@ -220,63 +319,20 @@ impl VeldmapApp {
         }
     }
 
-    pub(in crate::app) fn apply_ribbon_active_date(
-        &mut self,
-        target: veldmap_core::clock::UtcDate,
-    ) -> bool {
-        let mut changed = self.scene.set_scene_clock_date(target);
-        if let Some(cmp) = self.scene.scene_clock().comparison()
-            && cmp.epoch_b_date() != target
-        {
-            changed |= self
-                .scene
-                .pin_scene_clock_comparison(cmp.epoch_a_date(), target);
-        }
+    pub(in crate::app) fn apply_ribbon_active_date(&mut self, target: UtcDate) -> bool {
+        let changed = apply_ribbon_active_date_on_scene(&mut self.scene, target);
         if changed {
             self.scene_clock_user_set = true;
         }
         changed
     }
 
-    fn apply_ribbon_epoch_a(&mut self, next_a: veldmap_core::clock::UtcDate) -> bool {
-        let Some(cmp) = self.scene.scene_clock().comparison() else {
-            return false;
-        };
-        if !self
-            .scene
-            .pin_scene_clock_comparison(next_a, cmp.epoch_b_date())
-        {
-            return false;
+    fn apply_ribbon_epoch_a(&mut self, next_a: UtcDate) -> bool {
+        let changed = apply_ribbon_epoch_a_on_scene(&mut self.scene, next_a);
+        if changed {
+            self.scene_clock_user_set = true;
         }
-        self.scene_clock_user_set = true;
-        let summaries = self.scene.overlays().layer_summaries_arc();
-        if let Some(primary) = find_primary_temporal_layer(&summaries)
-            && let LayerSummaryKind::Timeline(tl) = &primary.kind
-            && let Some(next_ref) = Self::nearest_timeline_epoch_idx(tl, next_a)
-        {
-            let next_mode = match tl.compare {
-                TimelineCompareMode::Single => None,
-                TimelineCompareMode::EpochSwipe { .. } => {
-                    Some(TimelineCompareMode::EpochSwipe { ref_idx: next_ref })
-                }
-                TimelineCompareMode::ScalarDiff { .. } => {
-                    Some(TimelineCompareMode::ScalarDiff { ref_idx: next_ref })
-                }
-                TimelineCompareMode::CrossFade { blend_t, .. } => {
-                    Some(TimelineCompareMode::CrossFade {
-                        ref_idx: next_ref,
-                        blend_t,
-                    })
-                }
-            };
-            if let Some(mode) = next_mode {
-                let _ = self.scene.edit_overlay(
-                    primary.id,
-                    OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
-                );
-            }
-        }
-        true
+        changed
     }
 
     pub(in crate::app) fn apply_timeline_actions(&mut self, actions: Vec<TimelineAction>) -> bool {
@@ -296,19 +352,40 @@ impl VeldmapApp {
                         needs_repaint = true;
                     }
                 }
-                TimelineAction::StepDays(delta) => {
-                    let next = self.scene.scene_clock().active_date().add_days(delta);
-                    if self.apply_ribbon_active_date(next) {
-                        session_dirty = true;
-                        needs_repaint = true;
-                    }
-                }
                 TimelineAction::StepAcquisition(direction) => {
                     let summaries = self.scene.overlays().layer_summaries_arc();
-                    let ticks = collect_unique_acquisition_dates(&summaries);
-                    let current = self.scene.scene_clock().active_date();
-                    let next = step_acquisition_date(current, &ticks, direction);
-                    if self.apply_ribbon_active_date(next) {
+                    let context = project_timeline_context(&summaries);
+                    let clock = self.scene.scene_clock();
+                    let current = clock.active_date();
+                    let today = UtcDate::today_utc();
+                    let archive_bounds = archive_bounds_for_context(&context, current, today);
+                    let is_catalog = context.source_kind == TimelineSourceKind::CatalogMosaic;
+                    let effective_mode = if is_catalog {
+                        clock.mode()
+                    } else {
+                        SceneTemporalMode::SinglePass
+                    };
+                    let step_winning = if is_catalog {
+                        context.winning_center_date
+                    } else {
+                        None
+                    };
+                    let compare_bound = clock
+                        .comparison()
+                        .map(|cmp| CompareStepBound::StrictAfter(cmp.epoch_a_date()));
+                    if let Some(next) = resolve_step_acquisition_with_bound(
+                        context.source_kind,
+                        effective_mode,
+                        current,
+                        step_winning,
+                        &context.ticks,
+                        archive_bounds,
+                        context.too_coarse,
+                        direction,
+                        false,
+                        compare_bound,
+                    ) && self.apply_ribbon_active_date(next)
+                    {
                         session_dirty = true;
                         needs_repaint = true;
                     }
@@ -345,8 +422,21 @@ impl VeldmapApp {
                 }
                 TimelineAction::StepEpochADays(delta) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
-                        let next_a = cmp.epoch_a_date().add_days(delta);
-                        if self.apply_ribbon_epoch_a(next_a) {
+                        let summaries = self.scene.overlays().layer_summaries_arc();
+                        let context = project_timeline_context(&summaries);
+                        let today = UtcDate::today_utc();
+                        let archive_bounds = archive_bounds_for_context(
+                            &context,
+                            self.scene.scene_clock().active_date(),
+                            today,
+                        );
+                        if let Some(next_a) = clamp_step_epoch_a_days(
+                            cmp.epoch_a_date(),
+                            cmp.epoch_b_date(),
+                            delta,
+                            archive_bounds,
+                        ) && self.apply_ribbon_epoch_a(next_a)
+                        {
                             session_dirty = true;
                             needs_repaint = true;
                         }
@@ -355,9 +445,23 @@ impl VeldmapApp {
                 TimelineAction::StepEpochAAcquisition(direction) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
                         let summaries = self.scene.overlays().layer_summaries_arc();
-                        let ticks = collect_unique_acquisition_dates(&summaries);
-                        let next_a = step_acquisition_date(cmp.epoch_a_date(), &ticks, direction);
-                        if self.apply_ribbon_epoch_a(next_a) {
+                        let context = project_timeline_context(&summaries);
+                        let today = UtcDate::today_utc();
+                        let archive_bounds =
+                            archive_bounds_for_context(&context, cmp.epoch_a_date(), today);
+                        if let Some(next_a) = resolve_step_acquisition_with_bound(
+                            context.source_kind,
+                            SceneTemporalMode::SinglePass,
+                            cmp.epoch_a_date(),
+                            None,
+                            &context.ticks,
+                            archive_bounds,
+                            context.too_coarse,
+                            direction,
+                            false,
+                            Some(CompareStepBound::StrictBefore(cmp.epoch_b_date())),
+                        ) && self.apply_ribbon_epoch_a(next_a)
+                        {
                             session_dirty = true;
                             needs_repaint = true;
                         }
@@ -380,6 +484,54 @@ impl VeldmapApp {
                     needs_repaint |= changed;
                     if commit {
                         session_dirty = true;
+                    }
+                }
+                TimelineAction::SetQaMaskEnabled {
+                    layer_id,
+                    is_catalog,
+                    enabled,
+                } => {
+                    let bm = BandMathEdit::SetQaMaskEnabled(enabled);
+                    let edit = if is_catalog {
+                        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(bm))
+                    } else {
+                        OverlayEdit::Timeline(TimelineEdit::BandMath(bm))
+                    };
+                    if self.scene.edit_overlay(layer_id, edit) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
+                }
+                TimelineAction::SetQaMaskBits {
+                    layer_id,
+                    is_catalog,
+                    mask_bits,
+                } => {
+                    let bm = BandMathEdit::SetQaMaskBits(mask_bits);
+                    let edit = if is_catalog {
+                        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(bm))
+                    } else {
+                        OverlayEdit::Timeline(TimelineEdit::BandMath(bm))
+                    };
+                    if self.scene.edit_overlay(layer_id, edit) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
+                }
+                TimelineAction::SetQaDilationPx {
+                    layer_id,
+                    is_catalog,
+                    dilation_px,
+                } => {
+                    let bm = BandMathEdit::SetQaDilationPx(dilation_px);
+                    let edit = if is_catalog {
+                        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(bm))
+                    } else {
+                        OverlayEdit::Timeline(TimelineEdit::BandMath(bm))
+                    };
+                    if self.scene.edit_overlay(layer_id, edit) {
+                        session_dirty = true;
+                        needs_repaint = true;
                     }
                 }
                 TimelineAction::ZoomToStreamingAltitude(layer_id) => {
@@ -405,12 +557,23 @@ mod timeline_action_tests {
     use veldmap_storage::StoragePaths;
     use veldmap_storage::test_support::TestTempDir;
 
-    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
+    use crate::layers::{
+        BandMathEdit, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        DiscoveredTick, LayerSummaryKind, OverlayEdit, TimelineCompareMode,
+        TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    };
     use crate::scene::{OfflinePolicy, SceneState};
     use crate::storage::AppStorage;
-    use crate::ui::timeline::step_acquisition_date;
+    use crate::ui::timeline::{
+        CompareStepBound, GIBS_VIIRS_ARCHIVE_MIN, SENTINEL2_ARCHIVE_MIN, TimelineSourceKind,
+        clamp_step_epoch_a_days, project_timeline_context, resolve_step_acquisition,
+        resolve_step_acquisition_with_bound,
+    };
 
-    use super::{restore_or_pin_compare_dates, suspend_compare_dates, try_pin_compare_on_scene};
+    use super::{
+        apply_ribbon_active_date_on_scene, apply_ribbon_epoch_a_on_scene,
+        restore_or_pin_compare_dates, suspend_compare_dates, try_pin_compare_on_scene,
+    };
 
     #[test]
     fn toggle_compare_guard_refuses_to_pin_when_no_temporal_layer_loaded() {
@@ -455,26 +618,176 @@ mod timeline_action_tests {
     }
 
     #[test]
-    fn acquisition_tick_stepping_snaps_to_unique_dates_and_falls_back_to_one_day() {
-        let d1 = UtcDate::new(2024, 7, 5).expect("d1");
-        let d2 = UtcDate::new(2024, 7, 15).expect("d2");
-        let d3 = UtcDate::new(2024, 7, 25).expect("d3");
-        let ticks = [d1, d2, d3];
+    fn zero_dead_click_step_skips_same_winning_pass_and_disables_at_bounds() {
+        use veldmap_core::clock::SceneTemporalMode;
 
-        // Snap backward/forward from exact ticks.
-        assert_eq!(step_acquisition_date(d2, &ticks, -1), d1);
-        assert_eq!(step_acquisition_date(d2, &ticks, 1), d3);
+        let d1 = UtcDate::new(2026, 11, 18).expect("d1");
+        let d2 = UtcDate::new(2026, 11, 23).expect("d2");
+        let d_cloudy = UtcDate::new(2026, 11, 25).expect("d_cloudy");
+        let d3 = UtcDate::new(2026, 11, 28).expect("d3");
+        let active_after_latest = UtcDate::new(2026, 12, 2).expect("active");
+        let today = UtcDate::new(2026, 12, 4).expect("today");
+        let bounds = (SENTINEL2_ARCHIVE_MIN, today);
+        let ticks = [
+            DiscoveredTick::new(d1, Some(4.0), None, true),
+            DiscoveredTick::new(d2, Some(12.0), None, true),
+            DiscoveredTick::new(d_cloudy, Some(95.0), None, false),
+            DiscoveredTick::new(d3, Some(0.0), Some(93.0), true),
+        ];
 
-        // Snap from dates between ticks.
-        let between = UtcDate::new(2024, 7, 10).expect("between");
-        assert_eq!(step_acquisition_date(between, &ticks, -1), d1);
-        assert_eq!(step_acquisition_date(between, &ticks, 1), d2);
+        // 1. In CloudFreeComposite when active_date=Dec 02 but winning_center_date=Nov 28:
+        //    Prev skips Nov 28 (already shown!) straight to Nov 23, and Next returns None
+        //    (NEVER crawling onto empty Dec 03).
+        let cf = SceneTemporalMode::cloud_free_composite(14);
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                active_after_latest,
+                Some(d3),
+                &ticks,
+                bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(d2)
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                active_after_latest,
+                Some(d3),
+                &ticks,
+                bounds,
+                false,
+                1,
+                false,
+            ),
+            None
+        );
 
-        // Fall back to ±1 calendar day past the earliest/latest tick or with zero ticks.
-        assert_eq!(step_acquisition_date(d1, &ticks, -1), d1.add_days(-1));
-        assert_eq!(step_acquisition_date(d3, &ticks, 1), d3.add_days(1));
-        assert_eq!(step_acquisition_date(d2, &[], -1), d2.add_days(-1));
-        assert_eq!(step_acquisition_date(d2, &[], 1), d2.add_days(1));
+        // 2. From d2, Next skips ineligible cloudy pass (Nov 25) straight to d3 (Nov 28).
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d2,
+                Some(d2),
+                &ticks,
+                bounds,
+                false,
+                1,
+                false,
+            ),
+            Some(d3)
+        );
+
+        // 3. SinglePass steps over eligible passes by default, or all passes when Shift is held.
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d3,
+                Some(d3),
+                &ticks,
+                bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(d2)
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d3,
+                Some(d3),
+                &ticks,
+                bounds,
+                false,
+                -1,
+                true,
+            ),
+            Some(d_cloudy)
+        );
+        // Past earliest/latest discovered pass -> None (never empty calendar days).
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d1,
+                None,
+                &ticks,
+                bounds,
+                false,
+                -1,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d3,
+                None,
+                &ticks,
+                bounds,
+                false,
+                1,
+                false,
+            ),
+            None
+        );
+        // Orbital too_coarse with zero ticks -> disabled in both directions.
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d2,
+                None,
+                &[],
+                bounds,
+                true,
+                -1,
+                false,
+            ),
+            None
+        );
+
+        // 4. NASA GIBS VIIRS daily basemap steps ±1 day clamped inside archive bounds.
+        let gibs_bounds = (GIBS_VIIRS_ARCHIVE_MIN, today);
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::GibsViirsOnly,
+                SceneTemporalMode::SinglePass,
+                today,
+                None,
+                &[],
+                gibs_bounds,
+                false,
+                1,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::GibsViirsOnly,
+                SceneTemporalMode::SinglePass,
+                today,
+                None,
+                &[],
+                gibs_bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(today.add_days(-1))
+        );
     }
 
     #[test]
@@ -613,6 +926,426 @@ mod timeline_action_tests {
             resolve_toggle_compare_epoch_a(&with_ticks(&[]), date_b),
             Some(date_b.add_days(-30))
         );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    #[test]
+    fn cloud_free_composite_directional_anchor_prevents_backward_next_jumps() {
+        use veldmap_core::clock::SceneTemporalMode;
+
+        let d_nov05 = UtcDate::new(2026, 11, 5).expect("nov05");
+        let d_nov10 = UtcDate::new(2026, 11, 10).expect("nov10");
+        let d_nov15 = UtcDate::new(2026, 11, 15).expect("nov15");
+        let d_nov18 = UtcDate::new(2026, 11, 18).expect("nov18");
+        let d_nov28 = UtcDate::new(2026, 11, 28).expect("nov28");
+        let d_dec01 = UtcDate::new(2026, 12, 1).expect("dec01");
+        let d_dec02 = UtcDate::new(2026, 12, 2).expect("dec02");
+        let today = UtcDate::new(2026, 12, 4).expect("today");
+        let bounds = (SENTINEL2_ARCHIVE_MIN, today);
+        let cf = SceneTemporalMode::cloud_free_composite(14);
+
+        // 1. active = Nov 18, win = Nov 10 (with an interior eligible tick at Nov 15):
+        //    Next must strictly advance past active_date (Nov 18) -> Some(Nov 28),
+        //    never stepping backwards onto Nov 15; Prev skips past win (Nov 10) -> Some(Nov 05).
+        let ticks_case1 = [
+            DiscoveredTick::new(d_nov05, Some(5.0), None, true),
+            DiscoveredTick::new(d_nov10, Some(0.0), None, true),
+            DiscoveredTick::new(d_nov15, Some(22.0), None, true),
+            DiscoveredTick::new(d_nov28, Some(4.0), None, true),
+        ];
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d_nov18,
+                Some(d_nov10),
+                &ticks_case1,
+                bounds,
+                false,
+                1,
+                false,
+            ),
+            Some(d_nov28),
+            "CloudFreeComposite Next must anchor at max(win, active) so it never jumps backwards to an interior pass"
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d_nov18,
+                Some(d_nov10),
+                &ticks_case1,
+                bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(d_nov05),
+            "CloudFreeComposite Prev must anchor at min(win, active) so it skips past the already-shown winning pass"
+        );
+
+        // 2. active = Dec 02, win = Nov 28, eligible tick at Dec 01 (inside window):
+        //    Next must return None (never jumping backwards from Dec 02 to Dec 01!).
+        let ticks_case2 = [
+            DiscoveredTick::new(d_nov18, Some(8.0), None, true),
+            DiscoveredTick::new(d_nov28, Some(0.0), None, true),
+            DiscoveredTick::new(d_dec01, Some(30.0), None, true),
+        ];
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d_dec02,
+                Some(d_nov28),
+                &ticks_case2,
+                bounds,
+                false,
+                1,
+                false,
+            ),
+            None,
+            "CloudFreeComposite Next at Dec 02 with win=Nov 28 and interior tick Dec 01 must disable (None)"
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::CatalogMosaic,
+                cf,
+                d_dec02,
+                Some(d_nov28),
+                &ticks_case2,
+                bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(d_nov18)
+        );
+
+        // 3. GibsViirsOnly +1 from before archive_min snaps straight to archive_min
+        //    (and -1 from after archive_max snaps straight to archive_max).
+        let gibs_bounds = (GIBS_VIIRS_ARCHIVE_MIN, today);
+        let pre_archive = UtcDate::new(2014, 6, 1).expect("pre_archive");
+        let post_archive = UtcDate::new(2027, 1, 15).expect("post_archive");
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::GibsViirsOnly,
+                SceneTemporalMode::SinglePass,
+                pre_archive,
+                None,
+                &[],
+                gibs_bounds,
+                false,
+                1,
+                false,
+            ),
+            Some(GIBS_VIIRS_ARCHIVE_MIN)
+        );
+        assert_eq!(
+            resolve_step_acquisition(
+                TimelineSourceKind::GibsViirsOnly,
+                SceneTemporalMode::SinglePass,
+                post_archive,
+                None,
+                &[],
+                gibs_bounds,
+                false,
+                -1,
+                false,
+            ),
+            Some(today)
+        );
+    }
+
+    #[test]
+    fn true_color_catalog_mosaic_keeps_qa_context_when_qa_mask_disabled() {
+        let dir = TestTempDir::new("timeline-true-color-qa-availability");
+        let paths = StoragePaths::with_root(dir.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+
+        // Sentinel-2 TrueColor opens with QA schema support even before any tile hydrates.
+        let s2_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open S2 true color");
+
+        let summaries_on = scene.overlays().layer_summaries_arc();
+        let ctx_on = project_timeline_context(&summaries_on);
+        let qa_on = ctx_on
+            .qa
+            .as_ref()
+            .expect("Sentinel-2 TrueColor must expose QA context before/during loading");
+        assert!(qa_on.mask_enabled);
+
+        // Unchecking "Pixel Quality Mask" on TrueColor switches stream to Visual (TCI.tif),
+        // yet `ctx.qa` MUST stay `Some(...)` with `mask_enabled == false` so users can re-enable it.
+        assert!(scene.edit_overlay(
+            s2_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(
+                BandMathEdit::SetQaMaskEnabled(false),
+            )),
+        ));
+        let summaries_off = scene.overlays().layer_summaries_arc();
+        let ctx_off = project_timeline_context(&summaries_off);
+        let qa_off = ctx_off
+            .qa
+            .as_ref()
+            .expect("SetQaMaskEnabled(false) on TrueColor must NOT vanish ctx.qa");
+        assert!(!qa_off.mask_enabled);
+
+        // Re-enabling QA restores `mask_enabled == true`.
+        assert!(scene.edit_overlay(
+            s2_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(
+                BandMathEdit::SetQaMaskEnabled(true),
+            )),
+        ));
+        let summaries_re = scene.overlays().layer_summaries_arc();
+        let ctx_re = project_timeline_context(&summaries_re);
+        assert!(ctx_re.qa.as_ref().is_some_and(|q| q.mask_enabled));
+
+        // QA-less sensor profiles (e.g. Sentinel-1 RTC SAR) must still report `ctx.qa == None`.
+        let sar_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                sensor_profile_id: Some("sentinel-1-rtc".to_owned()),
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open SAR mosaic");
+        let summaries_sar = scene.overlays().layer_summaries_arc();
+        let ctx_sar = project_timeline_context(&summaries_sar);
+        assert_eq!(ctx_sar.active_temporal_layer, Some((sar_id, true)));
+        assert!(
+            ctx_sar.qa.is_none(),
+            "QA-less sensor profile must not fabricate QA controls"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    #[test]
+    fn compare_stepping_enforces_strict_pre_a_lt_post_b_and_reconciles_local_timeline() {
+        use std::path::PathBuf;
+        use veldmap_core::clock::SceneTemporalMode;
+
+        let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+        let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+        let d_cloudy = UtcDate::new(2024, 7, 20).expect("d_cloudy");
+        let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+        let bounds = (d1, d3);
+        let ticks = [
+            DiscoveredTick::new(d1, Some(5.0), None, true),
+            DiscoveredTick::new(d2, Some(10.0), None, true),
+            DiscoveredTick::new(d_cloudy, Some(90.0), None, false),
+            DiscoveredTick::new(d3, Some(8.0), None, true),
+        ];
+
+        // 1. PreA at d1, PostB at d2: Next for PreA cannot land on or cross d2;
+        //    Prev for PostB cannot land on or cross d1.
+        assert_eq!(
+            resolve_step_acquisition_with_bound(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d1,
+                None,
+                &ticks,
+                bounds,
+                false,
+                1,
+                false,
+                Some(CompareStepBound::StrictBefore(d2)),
+            ),
+            None,
+            "PreA Next must disable instead of landing on epoch_b"
+        );
+        assert_eq!(
+            resolve_step_acquisition_with_bound(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d2,
+                None,
+                &ticks,
+                bounds,
+                false,
+                -1,
+                false,
+                Some(CompareStepBound::StrictAfter(d1)),
+            ),
+            None,
+            "PostB Prev must disable instead of landing on epoch_a"
+        );
+        // When an eligible interior pass exists (A=d1, B=d3), both sides can step onto d2
+        // without crossing the opposite epoch.
+        assert_eq!(
+            resolve_step_acquisition_with_bound(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d1,
+                None,
+                &ticks,
+                bounds,
+                false,
+                1,
+                false,
+                Some(CompareStepBound::StrictBefore(d3)),
+            ),
+            Some(d2)
+        );
+        assert_eq!(
+            resolve_step_acquisition_with_bound(
+                TimelineSourceKind::CatalogMosaic,
+                SceneTemporalMode::SinglePass,
+                d3,
+                None,
+                &ticks,
+                bounds,
+                false,
+                -1,
+                false,
+                Some(CompareStepBound::StrictAfter(d1)),
+            ),
+            Some(d2)
+        );
+        // LocalTimeline ignores CloudFreeComposite mode and supports Shift-stepping onto ineligible passes.
+        assert_eq!(
+            resolve_step_acquisition_with_bound(
+                TimelineSourceKind::LocalTimeline,
+                SceneTemporalMode::cloud_free_composite(14),
+                d3,
+                Some(d2),
+                &ticks,
+                bounds,
+                false,
+                -1,
+                true,
+                Some(CompareStepBound::StrictAfter(d2)),
+            ),
+            Some(d_cloudy)
+        );
+
+        // 2. StepEpochADays clamping into [archive_min, archive_max] strictly excluding epoch_b_date.
+        let s2_bounds = (
+            SENTINEL2_ARCHIVE_MIN,
+            UtcDate::new(2026, 12, 4).expect("max"),
+        );
+        assert_eq!(
+            clamp_step_epoch_a_days(d1, d2, 30, s2_bounds),
+            Some(d2.add_days(-1)),
+            "+30d must clamp to epoch_b - 1d instead of crossing epoch_b"
+        );
+        assert_eq!(
+            clamp_step_epoch_a_days(d2.add_days(-7), d2, 7, s2_bounds),
+            Some(d2.add_days(-1)),
+            "+7d landing exactly on epoch_b must exclude epoch_b"
+        );
+        assert_eq!(
+            clamp_step_epoch_a_days(d2.add_days(-1), d2, 7, s2_bounds),
+            None,
+            "already at epoch_b - 1d stepping forward must be a no-op"
+        );
+        assert_eq!(
+            clamp_step_epoch_a_days(SENTINEL2_ARCHIVE_MIN.add_days(3), d2, -30, s2_bounds),
+            Some(SENTINEL2_ARCHIVE_MIN),
+            "-30d must clamp to archive_min"
+        );
+        assert_eq!(
+            clamp_step_epoch_a_days(d1, d1, -7, (d1, d3)),
+            None,
+            "when epoch_b == archive_min, no valid PreA < epoch_b exists"
+        );
+
+        // 3. LocalTimeline explicit calendar pick targeting the opposite epoch reconciles
+        //    SceneClock::comparison back to the layer's actual (ref_idx, active_idx).
+        let dir = TestTempDir::new("timeline-local-compare-reconcile");
+        let paths = StoragePaths::with_root(dir.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+
+        let make_epoch = |iso: &str| TimelineEpochSpec {
+            label: iso.to_owned(),
+            date_label: iso.to_owned(),
+            sort_key: iso.to_owned(),
+            cloud_cover: None,
+            source: TimelineEpochSourceSpec::LocalSingle {
+                path: PathBuf::from(format!("missing_{iso}.tif")),
+                crs_override: None,
+            },
+        };
+        let mut req = TimelineOpenRequest::new_default(
+            "Local Folder".to_owned(),
+            vec![
+                make_epoch("2024-07-05"),
+                make_epoch("2024-07-15"),
+                make_epoch("2024-07-25"),
+            ],
+        );
+        req.active_idx = Some(1);
+        req.compare = Some(TimelineCompareMode::EpochSwipe { ref_idx: 0 });
+        let _tl_id = scene.open_timeline(req).expect("open timeline");
+        assert!(scene.set_scene_clock_date(d2));
+        assert!(scene.pin_scene_clock_comparison(d1, d2));
+
+        // Calendar pick sets PostB onto Epoch A (d1): LocalTimeline swaps ref_idx to 1 (d2)
+        // and active_idx to 0 (d1) — SceneClock::comparison MUST reconcile to (d2, d1).
+        let _ = apply_ribbon_active_date_on_scene(&mut scene, d1);
+        let cmp_after_b_pick = scene.scene_clock().comparison().expect("cmp");
+        assert_eq!(cmp_after_b_pick.epoch_a_date(), d2);
+        assert_eq!(cmp_after_b_pick.epoch_b_date(), d1);
+        assert_eq!(scene.scene_clock().active_date(), d1);
+
+        // Calendar pick sets PreA onto current PostB (d1): LocalTimeline rejects ref_idx == active_idx
+        // and retains ref_idx=1 (d2) — SceneClock::comparison MUST stay reconciled at (d2, d1).
+        let changed = apply_ribbon_epoch_a_on_scene(&mut scene, d1);
+        assert!(
+            !changed,
+            "rejected same-epoch PreA pick must be a clean no-op"
+        );
+        let cmp_after_a_pick = scene.scene_clock().comparison().expect("cmp");
+        assert_eq!(cmp_after_a_pick.epoch_a_date(), d2);
+        assert_eq!(cmp_after_a_pick.epoch_b_date(), d1);
+
+        // Verify LocalTimeline layer summary matches SceneClock 1:1.
+        let summaries = scene.overlays().layer_summaries_arc();
+        let LayerSummaryKind::Timeline(tl) = &summaries[0].kind else {
+            panic!("expected Timeline summary");
+        };
+        assert_eq!(tl.compare.ref_idx(), Some(1));
+        assert_eq!(tl.active_idx, 0);
 
         scene.begin_shutdown();
         storage.begin_shutdown();

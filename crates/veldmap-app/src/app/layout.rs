@@ -34,8 +34,8 @@ use crate::ui::shell::{
     show_right_control_column,
 };
 use crate::ui::timeline::{
-    TimelineInputs, TimelineSourceKind, archive_bounds_for_context, project_timeline_context,
-    should_show_timeline, show_timeline,
+    CompareDateFocus, TimelineInputs, TimelineSourceKind, archive_bounds_for_context,
+    project_timeline_context, should_show_timeline, show_timeline,
 };
 use crate::ui::tools::band_math_builder::show_band_math_dialog;
 use crate::ui::tools::stac::show_stac_dialog;
@@ -46,7 +46,7 @@ use crate::vectors::VectorEditTool;
 use super::VeldmapApp;
 use super::png_export;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
-use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
+use super::viewport_input::{ViewportInputCtx, ViewportToolMode, timeline_step_action_from_input};
 
 /// Frame geometry and swipe metadata produced by [`VeldmapApp::show_globe_viewport`]
 /// and consumed immediately after `CentralPanel` by floating dark-glass chrome.
@@ -1672,6 +1672,24 @@ impl VeldmapApp {
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
                 self.panels.top_bar.omnibar.request_focus = true;
                 active = true;
+            } else {
+                let any_blocking_modal_open = self.panels.crs_picker.is_open()
+                    || self.png_export.is_modal_open()
+                    || self.panels.export_geotiff.open
+                    || self.panels.settings.is_open()
+                    || self.panels.quick_help_open;
+                let timeline_active = !any_blocking_modal_open
+                    && should_show_timeline(
+                        &self.scene.overlays().layer_summaries_arc(),
+                        self.effective_basemap(),
+                    );
+                let editing_pre_a = self.scene.scene_clock().comparison().is_some()
+                    && self.panels.timeline.compare_focus == CompareDateFocus::PreA;
+                if let Some(step_action) =
+                    timeline_step_action_from_input(ctx, timeline_active, editing_pre_a)
+                {
+                    active |= self.apply_timeline_actions(vec![step_action]);
+                }
             }
             if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {

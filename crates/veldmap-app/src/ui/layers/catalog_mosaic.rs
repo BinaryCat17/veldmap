@@ -145,7 +145,7 @@ pub(super) fn catalog_mosaic_calm_status(
 }
 
 /// Format detailed streaming telemetry for hover tooltips and the Timeline
-/// `▸ Clouds & Scenes` shelf.
+/// `Clouds & Mask` popover.
 pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> String {
     if cm.too_coarse {
         catalog_too_coarse_tooltip(

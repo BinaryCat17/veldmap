@@ -27,7 +27,7 @@ use crate::layers::{
 use crate::ui::layers::LayerUiAction;
 use crate::ui::theme;
 use crate::ui::widgets::{
-    elevated_card_frame, paint_color_swatch, primary_button, segmented_control,
+    elevated_card_frame, paint_color_swatch, primary_button, segmented_control, small_mono,
 };
 use crate::ui::{
     BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
@@ -660,9 +660,9 @@ fn show_zonal_results(
                             next_hover = Some(row.polygon_index);
                         }
 
-                        ui.monospace(egui::RichText::new(format!("{:.1} ha", row.area_ha)).small());
+                        ui.label(small_mono(format!("{:.1} ha", row.area_ha)));
                         if let Some(m) = row.mean {
-                            ui.monospace(egui::RichText::new(format!("{m:.3}")).small());
+                            ui.label(small_mono(format!("{m:.3}")));
                         } else {
                             ui.colored_label(
                                 status_color(row.status),
@@ -679,10 +679,7 @@ fn show_zonal_results(
                                 } else {
                                     theme::TEXT_PRIMARY
                                 };
-                                ui.colored_label(
-                                    col,
-                                    egui::RichText::new(format!("{d:+.3}")).monospace().small(),
-                                );
+                                ui.colored_label(col, small_mono(format!("{d:+.3}")));
                             } else {
                                 ui.weak(egui::RichText::new("—").small());
                             }
@@ -690,7 +687,7 @@ fn show_zonal_results(
 
                         if show_slope {
                             if let Some(slope) = row.slope_mean_deg {
-                                ui.monospace(egui::RichText::new(format!("{slope:.1}°")).small());
+                                ui.label(small_mono(format!("{slope:.1}°")));
                             } else if let Some(st) = row.slope_status {
                                 ui.colored_label(
                                     status_color(st),
@@ -703,12 +700,9 @@ fn show_zonal_results(
 
                         let valid_label = row.qa_masked.format_valid_cell();
                         let valid_resp = if row.qa_masked.valid_percent() == Some(0.0) {
-                            ui.colored_label(
-                                WARN_TEXT_COLOR,
-                                egui::RichText::new(valid_label).monospace().small(),
-                            )
+                            ui.colored_label(WARN_TEXT_COLOR, small_mono(valid_label))
                         } else {
-                            ui.monospace(egui::RichText::new(valid_label).small())
+                            ui.label(small_mono(valid_label))
                         };
                         valid_resp.on_hover_text("Percentage of unmasked valid pixels in the AOI");
 
@@ -766,12 +760,7 @@ fn show_pixel_results(ui: &mut egui::Ui, px: &crate::analytics::PixelSeriesResul
         .small()
         .strong(),
     );
-    ui.label(
-        egui::RichText::new(format::format_lat_lon(px.lat_deg, px.lon_deg))
-            .small()
-            .monospace()
-            .color(theme::TEXT_MUTED),
-    );
+    ui.label(small_mono(format::format_lat_lon(px.lat_deg, px.lon_deg)).color(theme::TEXT_MUTED));
     charts::paint_pixel_time_series_chart(ui, px, chart_w, chart_h);
     ui.add_space(6.0);
     egui::ScrollArea::both()

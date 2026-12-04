@@ -2558,6 +2558,18 @@ impl CatalogTemporalMosaic {
         self.frame_snapshot_with_network(false, self.clock_snapshot.auto_stream_paused())
     }
 
+    /// Return `true` when this catalog mosaic supports pixel quality masking —
+    /// either because a ready Epoch B scene currently carries a QA band OR
+    /// because the active sensor profile defines a QA schema (so unchecking
+    /// `"Pixel Quality Mask"` on `TrueColor` / switching to `Visual` `TCI.tif`,
+    /// loading states, and regional overview tiers never vanish the QA toggle).
+    fn has_qa_support(&self) -> bool {
+        let has_ready_qa = self
+            .ready_epoch_b_iter()
+            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
+        has_ready_qa || self.sensor_profile().is_some_and(|p| p.qa_schema.is_some())
+    }
+
     pub(in crate::layers) fn frame_snapshot_with_network(
         &self,
         is_offline: bool,
@@ -2572,9 +2584,7 @@ impl CatalogTemporalMosaic {
                 (false, visible_mgrs.len())
             }
         };
-        let has_qa = self
-            .ready_epoch_b_iter()
-            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
+        let has_qa = self.has_qa_support();
         let discovered_ticks_digest = self.discovered_ticks_digest();
         let allow_network = !is_offline && !auto_stream_paused;
         let (primary_hydrating_items, primary_loading_scenes) =
@@ -2648,9 +2658,7 @@ impl CatalogTemporalMosaic {
         let loading_scenes = self.slots.in_flight_count();
         let failed_scenes = self.slots.failed_count();
         let (date_a, date_b) = self.target_dates();
-        let has_qa = self
-            .ready_epoch_b_iter()
-            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
+        let has_qa = self.has_qa_support();
         let mut band_math =
             build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
         band_math.qa_default_mask_bits = self

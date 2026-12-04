@@ -6,6 +6,7 @@
 use eframe::egui;
 use veldmap_core::geo::{Camera, GeoPoint, ZOOM_PER_CLICK};
 
+use crate::ui::timeline::TimelineAction;
 use crate::vectors::{
     EDIT_HANDLE_HIT_RADIUS_PT, EDIT_SNAP_CLOSE_RADIUS_PT, EditHandleKind, ProjectedEditHandle,
     VectorEditSession,
@@ -39,6 +40,41 @@ fn zoom_steps_from_input(scroll_y: f32, zoom_delta: f32) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Consume Timeline pass-stepping keyboard shortcuts (`[` / `]` or
+/// `Alt+Left` / `Alt+Right`) when `timeline_active` is `true`, no text input
+/// wants keyboard focus, and no popup menu is open.
+///
+/// Emits [`TimelineAction::StepAcquisition`] (or
+/// [`TimelineAction::StepEpochAAcquisition`] when Compare `PreA` has focus)
+/// without interfering with globe keyboard panning.
+pub(crate) fn timeline_step_action_from_input(
+    ctx: &egui::Context,
+    timeline_active: bool,
+    editing_pre_a: bool,
+) -> Option<TimelineAction> {
+    if !timeline_active || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    let dir = ctx.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
+            || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
+        {
+            Some(-1i8)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
+            || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight)
+        {
+            Some(1i8)
+        } else {
+            None
+        }
+    })?;
+    Some(if editing_pre_a {
+        TimelineAction::StepEpochAAcquisition(dir)
+    } else {
+        TimelineAction::StepAcquisition(dir)
+    })
 }
 
 /// Active primary-pointer interaction mode on the 3D globe viewport.
@@ -346,7 +382,18 @@ impl ViewportInteraction {
         }
         let mut active = false;
         ctx.input(|i| {
-            if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+            let any_modified_key_event = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command || modifiers.alt
+                )
+            });
+            if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt || any_modified_key_event
+            {
                 return;
             }
             if i.key_pressed(egui::Key::N) && i.modifiers.is_none() {

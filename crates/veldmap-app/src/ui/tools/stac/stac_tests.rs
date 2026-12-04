@@ -158,7 +158,7 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
     let items = vec![sample_stac_item()];
     let snap = empty_stac_snapshot(&items);
 
-    assert_eq!(state.date_preset(), StacDatePreset::Days90);
+    assert_eq!(state.date_preset(), StacDatePreset::Days30);
 
     // Preset mode shows clean "YYYY-MM-DD → YYYY-MM-DD" summary and hides raw RFC3339 timestamps.
     let initial_frame = harness.run_two_frames(|ui| {

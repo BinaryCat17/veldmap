@@ -21,7 +21,7 @@ use crate::ui::theme;
 use crate::ui::tools::DataToolKind;
 use crate::ui::widgets::{
     compact_button, elevated_card_frame, icon_button_sized, paint_color_swatch,
-    paint_loading_shimmer, segmented_control, show_opacity_slider,
+    paint_loading_shimmer, segmented_control, show_opacity_slider, small_mono,
 };
 use crate::ui::{
     BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
@@ -664,12 +664,7 @@ fn show_raster_status_and_inline_controls(
                         .strong(),
                 );
                 if let Some(ep) = tl.epochs.get(tl.active_idx) {
-                    ui.label(
-                        egui::RichText::new(&ep.date_label)
-                            .small()
-                            .monospace()
-                            .color(theme::TEXT_MUTED),
-                    );
+                    ui.label(small_mono(&ep.date_label).color(theme::TEXT_MUTED));
                 }
             });
         }

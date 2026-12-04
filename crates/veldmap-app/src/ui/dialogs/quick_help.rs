@@ -10,7 +10,7 @@ use eframe::egui;
 use crate::ui::icons::IconKind;
 use crate::ui::theme;
 use crate::ui::widgets::{
-    elevated_card_frame, icon_button_sized, primary_button, segmented_control,
+    elevated_card_frame, icon_button_sized, primary_button, segmented_control, small_mono,
 };
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR};
 
@@ -163,11 +163,11 @@ pub(crate) fn show_quick_help_window(
                             ("Enter / Double-click (Edit)", "Finish polygon or line sketch"),
                             ("Delete / Backspace (Edit)", "Delete selected vertex or feature"),
                             ("Ctrl+Z / Ctrl+Y (Edit)", "Undo / Redo boundary edit"),
-                            ("Shift + ◀ / ▶ (Timeline)", "Step active date or compare epoch"),
+                            ("[ / ]  or  Alt + ← / →", "Step previous / next pass (Timeline)"),
                             ("F1", "Toggle Quick-Start & Shortcuts"),
                             ("Esc", "Close topmost dialog or exit active tool"),
                         ] {
-                            ui.monospace(egui::RichText::new(keys).small().strong());
+                            ui.label(small_mono(keys).strong());
                             ui.label(egui::RichText::new(action).small());
                             ui.end_row();
                         }
@@ -237,7 +237,7 @@ mod tests {
         ));
         assert!(output_contains_text(
             &shortcuts.output.shapes,
-            "Shift + ◀ / ▶ (Timeline)"
+            "[ / ]  or  Alt + ← / →"
         ));
 
         // Clicking bottom Close button closes the modal.

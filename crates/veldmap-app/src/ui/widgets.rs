@@ -354,7 +354,7 @@ pub(super) fn show_opacity_slider(
         {
             update = Some((opacity, commit));
         }
-        ui.monospace(egui::RichText::new(format!("{:.0}%", opacity * 100.0)).small());
+        ui.label(small_mono(format!("{:.0}%", opacity * 100.0)));
     });
     update
 }

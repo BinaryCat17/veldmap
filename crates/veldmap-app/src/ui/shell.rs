@@ -23,7 +23,8 @@ use super::icons::{IconKind, paint_icon};
 use super::theme;
 use super::tools::vector_editor::VectorEditorAction;
 use super::widgets::{
-    floating_pill_frame, icon_button_sized, segmented_control, track_response_drag_commit,
+    floating_pill_frame, icon_button_sized, segmented_control, small_mono,
+    track_response_drag_commit,
 };
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
 
@@ -618,11 +619,7 @@ fn show_measure_pill_contents(
             .small()
             .color(theme::TEXT_MUTED)
     } else {
-        egui::RichText::new(readout)
-            .small()
-            .monospace()
-            .strong()
-            .color(theme::TEXT_PRIMARY)
+        small_mono(readout).strong().color(theme::TEXT_PRIMARY)
     };
     ui.label(readout_text);
 
@@ -786,9 +783,7 @@ fn show_compare_pill_contents(
                     right_label,
                 } => {
                     ui.label(
-                        egui::RichText::new(format!("L: {}", truncate_badge_label(left_label, 12)))
-                            .small()
-                            .monospace()
+                        small_mono(format!("L: {}", truncate_badge_label(left_label, 12)))
                             .color(theme::TEXT_PRIMARY),
                     );
                     if pill_button(ui, "⇄")
@@ -798,13 +793,8 @@ fn show_compare_pill_contents(
                         actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
                     }
                     ui.label(
-                        egui::RichText::new(format!(
-                            "R: {}",
-                            truncate_badge_label(right_label, 12)
-                        ))
-                        .small()
-                        .monospace()
-                        .color(theme::TEXT_PRIMARY),
+                        small_mono(format!("R: {}", truncate_badge_label(right_label, 12)))
+                            .color(theme::TEXT_PRIMARY),
                     );
                 }
                 CompareDatesMode::Fade {
