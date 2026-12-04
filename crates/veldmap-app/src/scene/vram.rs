@@ -112,14 +112,25 @@ mod tests {
         let full_demand = ScratchDemand {
             float_bands: 4,
             needs_u8_mask: true,
+            needs_epoch_a_qa_matte: false,
             rgba_targets: 0,
         };
         let vram_4k = estimate_viewport_target_vram_bytes(3840, 2160, full_demand);
         assert_eq!(vram_4k, 3840 * 2160 * 25);
+        // Multi-scene Epoch A TemporalDiff with QA adds 1 B/px (`R8Unorm` matte) = 26 B/px.
+        let multi_a_diff = ScratchDemand {
+            needs_epoch_a_qa_matte: true,
+            ..full_demand
+        };
+        assert_eq!(
+            estimate_viewport_target_vram_bytes(3840, 2160, multi_a_diff),
+            3840 * 2160 * 26
+        );
         // BandMath RGB cross-fade: offscreen (8 B/px) + 3x R32Float (12) + 1x R8Uint (1) + 2x Rgba8 (8) = 29 B/px.
         let rgb_cf_demand = ScratchDemand {
             float_bands: 3,
             needs_u8_mask: true,
+            needs_epoch_a_qa_matte: false,
             rgba_targets: 2,
         };
         assert_eq!(
@@ -130,6 +141,7 @@ mod tests {
         let disp_cf_demand = ScratchDemand {
             float_bands: 0,
             needs_u8_mask: false,
+            needs_epoch_a_qa_matte: false,
             rgba_targets: 2,
         };
         assert_eq!(

@@ -71,10 +71,29 @@ pub fn preferred_scientific_stream_spec(
     }
 }
 
+/// Border gutter width (in QA texels) for native-resolution categorical QA mask
+/// tiles (`516×516` `R8Uint` / `R16Uint`), supporting seamless cross-tile
+/// `0 / 1 / 2 px` morphological dilation (`0 / 20 m / 40 m` on Sentinel-2 `SCL`).
+pub const QA_MASK_GUTTER_PX: u8 = 2;
+
 /// Construct the canonical `gutter = 1` terrain-relief [`TileStreamSpec`]
 /// (`R32Float`, `514×514` 1-mip tiles) for `band`.
 pub const fn relief_stream_spec_for_band(band: BandKey) -> TileStreamSpec {
     TileStreamSpec::new(band, PixelFormat::R32Float, 1, TRACK_DECODE_REV)
+}
+
+/// Construct the canonical `gutter = 2` categorical QA mask [`TileStreamSpec`]
+/// (`R8Uint` or `R16Uint`, `516×516` 1-mip tiles) for `band`.
+pub const fn qa_stream_spec_for_band(band: BandKey, format: PixelFormat) -> TileStreamSpec {
+    let gutter = match format {
+        PixelFormat::R8Uint | PixelFormat::R16Uint => QA_MASK_GUTTER_PX,
+        PixelFormat::Rgba8UnormSrgb | PixelFormat::R32Float => 0,
+    };
+    let rev = match format {
+        PixelFormat::Rgba8UnormSrgb => DISPLAY_DECODE_REV,
+        PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint => TRACK_DECODE_REV,
+    };
+    TileStreamSpec::new(band, format, gutter, rev)
 }
 
 /// Enforce [`MAX_SOURCE_SIDE`] on untiled/full-frame raster dimensions.
@@ -211,7 +230,8 @@ impl PyramidMeta {
 }
 
 /// Build the per-level serving plan (`0..level_count`) for a chunked raster in
-/// `format` with `gutter` (`0` for standard tiles, `1` for DEM relief tiles).
+/// `format` with `gutter` (`0` for standard tiles, `1` for DEM relief tiles,
+/// `2` for categorical QA mask tiles).
 ///
 /// When `allow_pass` is `false` (remote HTTP COGs), levels that cannot be
 /// served pointwise are marked `fits = false` so the scheduler never falls back

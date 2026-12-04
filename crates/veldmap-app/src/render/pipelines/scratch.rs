@@ -1,7 +1,7 @@
-//! Analytical scratch-clear, single-band/MRT float scratch, boolean-`R8Uint`
-//! `QaMaskSchema` scratch, direct-display & relief `Rgba8UnormSrgb` scratch,
-//! non-overlapping Epoch A scalar reduce, `BandMath` composite/bake, and
-//! `scratch_present.wgsl` pipelines.
+//! Analytical scratch-clear, single-band/MRT float scratch, tri-state
+//! `R8Uint` `QaMaskSchema` scratch, direct-display & relief `Rgba8UnormSrgb`
+//! scratch, non-overlapping Epoch A scalar reduce (+ `R8Unorm` multi-scene QA
+//! matte), `BandMath` composite/bake, and `scratch_present.wgsl` pipelines.
 
 use veldmap_core::tile::PixelFormat;
 
@@ -20,9 +20,10 @@ use super::{
     texture_2d_layout_entry, uniform_buffer_layout, wgsl_module,
 };
 
-/// Owned scratch-clear, single-band/MRT float scratch, boolean-`R8Uint` QA mask
-/// scratch, direct-display & relief `Rgba8UnormSrgb` scratch, Epoch A scalar
-/// reduce, `BandMath` composite/bake, and fullscreen `scratch_present` pipelines.
+/// Owned scratch-clear, single-band/MRT float scratch, tri-state `R8Uint` QA
+/// mask scratch, direct-display & relief `Rgba8UnormSrgb` scratch, Epoch A
+/// scalar reduce (+ `R8Unorm` QA matte), `BandMath` composite/bake, and
+/// fullscreen `scratch_present` pipelines.
 pub(in crate::render) struct ScratchPipelines {
     pub(in crate::render) clear_layout: wgpu::BindGroupLayout,
     clear: [wgpu::RenderPipeline; 4],
@@ -40,12 +41,22 @@ pub(in crate::render) struct ScratchPipelines {
     pub(in crate::render) relief_scratch: wgpu::RenderPipeline,
     pub(in crate::render) reduce_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) reduce: wgpu::RenderPipeline,
+    /// Companion `BlendOperation::Max` pass targeting `epoch_a_qa_matte`
+    /// (`R8Unorm`) during multi-scene Epoch A `TemporalDiff` reductions so
+    /// in-footprint QA-masked pixels across overlapping MGRS tiles / partial
+    /// swaths preserve the slate QA matte without overwriting valid fallback
+    /// scalars.
+    pub(in crate::render) reduce_qa_matte: wgpu::RenderPipeline,
     pub(in crate::render) composite_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) rgba_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) composite: wgpu::RenderPipeline,
     /// `blend: None` variant of [`Self::composite`] for baking single/multi-scene
     /// `BandMath` or `BandMathRgb` epochs into `rgba_scratch[slot]`.
     pub(in crate::render) composite_rgba_bake: wgpu::RenderPipeline,
+    /// Alpha-only (`ColorWrites::ALPHA`, `BlendOperation::Max`) companion pass
+    /// marking in-footprint QA-masked pixels with sentinel alpha `128 / 255`
+    /// during multi-scene scalar bakes without touching `.rgb` or clear pixels.
+    pub(in crate::render) composite_rgba_qa_matte: wgpu::RenderPipeline,
     /// Fullscreen alpha-blending `scratch_present.wgsl` pipeline (2 bind groups:
     /// `@group(0)` `rgba0/rgba1`, `@group(1)` `ScratchPresentUniform`).
     pub(in crate::render) present_alpha: wgpu::RenderPipeline,
@@ -373,7 +384,11 @@ fn create_reduce_pipeline(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     r32f_target: &Option<wgpu::ColorTargetState>,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+) -> (
+    wgpu::BindGroupLayout,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
     let reduce_entries: [wgpu::BindGroupLayoutEntry; 4] = [
         texture_2d_layout_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
         texture_2d_layout_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
@@ -401,7 +416,27 @@ fn create_reduce_pipeline(
         "fs_reduce",
         std::slice::from_ref(r32f_target),
     );
-    (reduce_scratch_layout, reduce)
+    let reduce_matte_target = Some(wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::R8Unorm,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        }),
+        write_mask: wgpu::ColorWrites::RED,
+    });
+    let reduce_qa_matte = create_fullscreen_pipeline(
+        device,
+        "band-math Epoch A R8Unorm QA matte max pipeline",
+        &reduce_pipeline_layout,
+        &reduce_shader,
+        "fs_reduce_qa_matte",
+        &[reduce_matte_target],
+    );
+    (reduce_scratch_layout, reduce, reduce_qa_matte)
 }
 
 struct CompositeAndPresentSet {
@@ -409,6 +444,7 @@ struct CompositeAndPresentSet {
     rgba_scratch_layout: wgpu::BindGroupLayout,
     composite: wgpu::RenderPipeline,
     composite_rgba_bake: wgpu::RenderPipeline,
+    composite_rgba_qa_matte: wgpu::RenderPipeline,
     present_alpha: wgpu::RenderPipeline,
     present_multiply: wgpu::RenderPipeline,
 }
@@ -417,11 +453,11 @@ fn create_composite_and_present_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
 ) -> CompositeAndPresentSet {
-    let composite_entries: [wgpu::BindGroupLayoutEntry; 5] = std::array::from_fn(|binding| {
-        let sample_type = if binding < 4 {
-            wgpu::TextureSampleType::Float { filterable: false }
-        } else {
+    let composite_entries: [wgpu::BindGroupLayoutEntry; 6] = std::array::from_fn(|binding| {
+        let sample_type = if binding == 4 {
             wgpu::TextureSampleType::Uint
+        } else {
+            wgpu::TextureSampleType::Float { filterable: false }
         };
         texture_2d_layout_entry(binding as u32, sample_type)
     });
@@ -462,6 +498,26 @@ fn create_composite_and_present_pipelines(
         &composite_shader,
         "fs_composite",
         &[color_target(wgpu::TextureFormat::Rgba8UnormSrgb, None)],
+    );
+    let qa_matte_target = Some(wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent::REPLACE,
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        }),
+        write_mask: wgpu::ColorWrites::ALPHA,
+    });
+    let composite_rgba_qa_matte = create_fullscreen_pipeline(
+        device,
+        "band-math fullscreen RGBA QA-matte alpha-max pipeline",
+        &composite_pipeline_layout,
+        &composite_shader,
+        "fs_composite_qa_matte",
+        &[qa_matte_target],
     );
 
     let rgba_entries: [wgpu::BindGroupLayoutEntry; 2] = [
@@ -507,6 +563,7 @@ fn create_composite_and_present_pipelines(
         rgba_scratch_layout,
         composite,
         composite_rgba_bake,
+        composite_rgba_qa_matte,
         present_alpha,
         present_multiply,
     }
@@ -523,7 +580,8 @@ pub(super) fn create_scratch_pipelines(
     let mask_u8 = create_mask_pipeline(device, layouts, tile_bind_groups);
     let (display_scratch, relief_scratch) =
         create_rgba_source_scratch_pipelines(device, layouts, tile_bind_groups);
-    let (reduce_scratch_layout, reduce) = create_reduce_pipeline(device, layouts, &r32f_target);
+    let (reduce_scratch_layout, reduce, reduce_qa_matte) =
+        create_reduce_pipeline(device, layouts, &r32f_target);
     let cp = create_composite_and_present_pipelines(device, layouts);
 
     ScratchPipelines {
@@ -538,10 +596,12 @@ pub(super) fn create_scratch_pipelines(
         relief_scratch,
         reduce_scratch_layout,
         reduce,
+        reduce_qa_matte,
         composite_scratch_layout: cp.composite_scratch_layout,
         rgba_scratch_layout: cp.rgba_scratch_layout,
         composite: cp.composite,
         composite_rgba_bake: cp.composite_rgba_bake,
+        composite_rgba_qa_matte: cp.composite_rgba_qa_matte,
         present_alpha: cp.present_alpha,
         present_multiply: cp.present_multiply,
     }

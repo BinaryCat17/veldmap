@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use veldmap_core::domain::{
-    ProductRecipe, QaMaskSchema, RecipeKind, default_ndvi_recipe, find_product_recipe,
+    DEFAULT_QA_DILATION_PX, ProductRecipe, QaMaskSchema, RecipeKind, clamp_qa_dilation_px,
+    default_ndvi_recipe, find_product_recipe,
 };
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::{CullFrustum, FootprintBounds};
@@ -64,6 +65,10 @@ fn deserialize_default_scalar_range<'de, D: Deserializer<'de>>(
     Ok(Option::<(f64, f64)>::deserialize(deserializer)?.unwrap_or((f64::NAN, f64::NAN)))
 }
 
+fn default_qa_dilation_px() -> u8 {
+    DEFAULT_QA_DILATION_PX
+}
+
 fn deserialize_qa_schema<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<QaMaskSchema, D::Error> {
@@ -105,6 +110,8 @@ pub(crate) struct BandMathStyleSpec {
     pub(crate) qa_schema: QaMaskSchema,
     pub(crate) qa_mask_enabled: bool,
     pub(crate) qa_mask_bits: u32,
+    #[serde(default = "default_qa_dilation_px")]
+    pub(crate) qa_dilation_px: u8,
 }
 
 impl Default for BandMathStyleSpec {
@@ -127,6 +134,7 @@ impl Default for BandMathStyleSpec {
             qa_schema: QaMaskSchema::sentinel2_scl(),
             qa_mask_enabled: false,
             qa_mask_bits: 0,
+            qa_dilation_px: DEFAULT_QA_DILATION_PX,
         }
     }
 }
@@ -177,6 +185,7 @@ impl BandMathStyleSpec {
             }
         }
         self.rgb_gamma = clamp_rgb_gamma(self.rgb_gamma);
+        self.qa_dilation_px = clamp_qa_dilation_px(self.qa_dilation_px);
         self.recipe_id = self
             .recipe_id
             .take()
@@ -261,6 +270,7 @@ pub(super) struct BandMathStyle {
     qa_schema: QaMaskSchema,
     qa_mask_enabled: bool,
     qa_mask_bits: u32,
+    qa_dilation_px: u8,
     style_rev: u64,
 }
 
@@ -273,7 +283,7 @@ impl BandMathStyle {
         has_qa: bool,
     ) -> Self {
         let schema = qa_schema.unwrap_or_else(QaMaskSchema::sentinel2_scl);
-        let default_bits = schema.default_masked_bits();
+        let default_bits = recipe.default_qa_mask_bits(&schema);
         match &recipe.kind {
             RecipeKind::Scalar {
                 expr,
@@ -307,6 +317,7 @@ impl BandMathStyle {
                     qa_schema: schema,
                     qa_mask_enabled: has_qa && recipe.use_qa_mask,
                     qa_mask_bits: default_bits,
+                    qa_dilation_px: DEFAULT_QA_DILATION_PX,
                     style_rev: 1,
                 }
             }
@@ -335,6 +346,7 @@ impl BandMathStyle {
                     qa_schema: schema,
                     qa_mask_enabled: has_qa && recipe.use_qa_mask,
                     qa_mask_bits: default_bits,
+                    qa_dilation_px: DEFAULT_QA_DILATION_PX,
                     style_rev: 1,
                 }
             }
@@ -396,6 +408,7 @@ impl BandMathStyle {
             qa_schema: schema,
             qa_mask_enabled: has_qa,
             qa_mask_bits: default_bits,
+            qa_dilation_px: DEFAULT_QA_DILATION_PX,
             style_rev: 1,
         }
     }
@@ -458,6 +471,7 @@ impl BandMathStyle {
         style.qa_schema = spec.qa_schema.clone();
         style.qa_mask_enabled = has_qa && spec.qa_mask_enabled;
         style.qa_mask_bits = spec.qa_mask_bits;
+        style.qa_dilation_px = clamp_qa_dilation_px(spec.qa_dilation_px);
         style
     }
 
@@ -480,6 +494,7 @@ impl BandMathStyle {
             qa_schema: self.qa_schema.clone(),
             qa_mask_enabled: self.qa_mask_enabled,
             qa_mask_bits: self.qa_mask_bits,
+            qa_dilation_px: self.qa_dilation_px,
         }
     }
 
@@ -522,6 +537,8 @@ impl BandMathStyle {
             enabled: self.qa_mask_enabled,
             gpu_mode: self.qa_schema.gpu_mode(),
             mask_bits: self.qa_mask_bits,
+            dilate_mask_bits: self.qa_schema.dilatable_mask_bits(self.qa_mask_bits),
+            dilate_radius_px: self.qa_dilation_px,
         }
     }
 
@@ -604,6 +621,17 @@ impl BandMathStyle {
         self.qa_mask_bits
     }
 
+    pub(super) fn default_qa_mask_bits(&self) -> u32 {
+        match self.recipe_id.as_deref() {
+            Some(rid) => self.qa_schema.default_masked_bits_for_recipe(rid),
+            None => self.qa_schema.default_masked_bits(),
+        }
+    }
+
+    pub(super) const fn qa_dilation_px(&self) -> u8 {
+        self.qa_dilation_px
+    }
+
     pub(super) const fn style_rev(&self) -> u64 {
         self.style_rev
     }
@@ -618,6 +646,7 @@ impl BandMathStyle {
             BandMathEdit::ResetStretch => self.reset_stretch(),
             BandMathEdit::SetQaMaskEnabled(enabled) => self.set_qa_mask_enabled(enabled),
             BandMathEdit::SetQaMaskBits(bits) => self.set_qa_mask_bits(bits),
+            BandMathEdit::SetQaDilationPx(px) => self.set_qa_dilation_px(px),
         }
     }
 
@@ -682,6 +711,16 @@ impl BandMathStyle {
             return false;
         }
         self.qa_mask_bits = bits;
+        self.bump_rev();
+        true
+    }
+
+    pub(super) fn set_qa_dilation_px(&mut self, px: u8) -> bool {
+        let clamped = clamp_qa_dilation_px(px);
+        if self.qa_dilation_px == clamped {
+            return false;
+        }
+        self.qa_dilation_px = clamped;
         self.bump_rev();
         true
     }
@@ -1055,6 +1094,12 @@ pub(crate) struct BandMathSummary {
     pub(crate) qa_schema: QaMaskSchema,
     pub(crate) qa_mask_enabled: bool,
     pub(crate) qa_mask_bits: u32,
+    pub(crate) qa_default_mask_bits: u32,
+    /// `true` on `CatalogTemporalMosaic` when the user explicitly overrode the
+    /// Snow/Ice QA toggle so the `"Default"` reset button stays visible even
+    /// after switching onto a lens whose default bits match the current mask.
+    pub(crate) qa_snow_user_overridden: bool,
+    pub(crate) qa_dilation_px: u8,
     pub(crate) inputs: Vec<BandMathInputSummary>,
     pub(crate) qa_label: Option<String>,
     pub(crate) unit_warning: Option<String>,
@@ -1087,6 +1132,11 @@ pub(crate) struct BandMathReadout {
     pub(crate) qa_value: Option<u32>,
     pub(crate) qa_label: Option<String>,
     pub(crate) qa_masked: bool,
+    /// Raw QA value that caused masking (`Some(center)` if directly masked,
+    /// `Some(neighbor)` if masked via cloud-edge dilation, `None` if unmasked).
+    pub(crate) qa_masked_by: Option<u32>,
+    /// Human-readable label resolved via `qa_schema.describe_value(masked_by)`.
+    pub(crate) qa_masked_label: Option<String>,
     pub(crate) has_unavailable: bool,
 }
 
@@ -1100,10 +1150,23 @@ mod tests {
         assert!(ndvi.is_scalar());
         assert_eq!(ndvi.required_bands(), 2);
         assert_eq!(ndvi.diff_sign(), DiffSign::PostMinusPre);
+        assert_eq!(ndvi.qa_mask_bits(), 2827);
+        assert_eq!(ndvi.qa_dilation_px(), 1);
         assert!(ndvi.qa_schema().is_value_masked(9, ndvi.qa_mask_bits()));
+        assert!(ndvi.qa_schema().is_value_masked(11, ndvi.qa_mask_bits()));
         assert!(!ndvi.qa_schema().is_value_masked(4, ndvi.qa_mask_bits()));
+        assert_eq!(ndvi.draw_qa_mask().dilate_radius_px, 1);
+        assert_eq!(ndvi.draw_qa_mask().dilate_mask_bits, 2827 & !1);
         ndvi.set_qa_mask_enabled(false);
         assert!(!ndvi.qa_mask_enabled());
+
+        // True Color and NDSI keep SCL=11 Snow unmasked by default (779).
+        let tc = BandMathStyle::from_recipe_id("true_color", None, true);
+        assert_eq!(tc.qa_mask_bits(), 779);
+        assert!(!tc.qa_schema().is_value_masked(11, tc.qa_mask_bits()));
+        let ndsi = BandMathStyle::from_recipe_id("ndsi", None, true);
+        assert_eq!(ndsi.qa_mask_bits(), 779);
+        assert!(!ndsi.qa_schema().is_value_masked(11, ndsi.qa_mask_bits()));
 
         // NBR defaults to PreMinusPost (dNBR = Pre - Post).
         let nbr = BandMathStyle::from_recipe_id("nbr", None, true);

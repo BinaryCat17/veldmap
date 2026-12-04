@@ -227,6 +227,12 @@ pub struct DrawQaMaskConfig {
     /// `0` = `ClassIndexMask` (ESA `SCL`), `1` = `BitfieldMask` (Landsat `QA_PIXEL`).
     pub gpu_mode: u32,
     pub mask_bits: u32,
+    /// Subset of `mask_bits` eligible for morphological cloud-edge dilation and
+    /// in-footprint scalar QA matte (strips swath-border `SCL = 0` / Fill bit `0`).
+    pub dilate_mask_bits: u32,
+    /// Native-resolution (`carrier_level == 0`) morphological dilation radius in
+    /// QA texels (`0..=2`: `0 / 20 m / 40 m` on Sentinel-2 `SCL`).
+    pub dilate_radius_px: u8,
 }
 
 /// Optional discrete `R8Uint`/`R16Uint` QA mask rasterized nearest-neighbor into
@@ -550,7 +556,7 @@ impl DrawTemporalDiffLayer {
 #[derive(Clone, Debug)]
 pub enum DrawTemporalCrossFadeSource {
     /// 3-band physical RGB `BandMath` cross-fade (`float_bands = 3`,
-    /// `rgba_targets = 2`, optional boolean `R8Uint` QA mask), baking Epoch A
+    /// `rgba_targets = 2`, optional tri-state `R8Uint` QA mask), baking Epoch A
     /// into `rgba_views[0]` and Epoch B into `rgba_views[1]` for unified
     /// `scratch_present.wgsl` compositing.
     BandMathRgb {
@@ -783,13 +789,23 @@ impl DrawOverlayContent {
                     return ScratchDemand::NONE;
                 }
                 let n = diff.required_input_bands();
+                let ready_a_count = diff.epoch_a.iter().filter(|e| e.has_bands(n)).count();
                 let ready_b_count = diff.epoch_b.iter().filter(|e| e.has_bands(n)).count();
-                let needs_u8_mask = diff
+                let has_a_qa = diff
                     .epoch_a
                     .iter()
-                    .chain(diff.epoch_b.iter())
                     .any(|e| e.has_bands(n) && e.has_active_qa(diff.qa_mask.enabled));
-                ScratchDemand::temporal_diff(n, needs_u8_mask, ready_b_count > 1)
+                let needs_u8_mask = has_a_qa
+                    || diff
+                        .epoch_b
+                        .iter()
+                        .any(|e| e.has_bands(n) && e.has_active_qa(diff.qa_mask.enabled));
+                ScratchDemand::temporal_diff(
+                    n,
+                    needs_u8_mask,
+                    ready_a_count > 1 && has_a_qa,
+                    ready_b_count > 1,
+                )
             }
             Self::TemporalCrossFade(cf) => match &cf.source {
                 DrawTemporalCrossFadeSource::BandMathRgb {

@@ -114,11 +114,26 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
         .map(|(lbl, sample)| format!("{lbl}: {}", format_band_channel_sample(*sample)))
         .collect::<Vec<_>>()
         .join(", ");
+    let is_dilated_edge =
+        bm.qa_masked && bm.qa_masked_by.is_some() && bm.qa_masked_by != bm.qa_value;
     let detailed_qa = match bm.qa_value {
-        Some(val) => match &bm.qa_label {
-            Some(name) => format!("\nQA {val}: {name}"),
-            None => format!("\nQA {val}"),
-        },
+        Some(val) => {
+            let mut base = match &bm.qa_label {
+                Some(name) => format!("\nQA {val}: {name}"),
+                None => format!("\nQA {val}"),
+            };
+            if is_dilated_edge && let Some(trigger_val) = bm.qa_masked_by {
+                let trigger_name = bm
+                    .qa_masked_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("QA {trigger_val}"));
+                base.push_str(&format!(" · masked by {trigger_name} edge"));
+            }
+            base
+        }
         None => String::new(),
     };
     let hover_extra = format!(
@@ -128,7 +143,14 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
 
     let reason = friendly_qa_reason(bm.qa_label.as_deref(), bm.qa_value);
     if bm.qa_masked {
-        let masked_str = match reason {
+        let masked_reason = if is_dilated_edge {
+            friendly_qa_reason(bm.qa_masked_label.as_deref(), bm.qa_masked_by)
+                .map(|trigger| format!("{trigger} edge"))
+                .or(reason)
+        } else {
+            reason
+        };
+        let masked_str = match masked_reason {
             Some(r) => format!("Masked ({r})"),
             None => "Masked".to_owned(),
         };

@@ -256,20 +256,46 @@ pub(crate) fn show_inspect_popover(
                                 ui.label(val_rich).on_hover_text(&tip);
                                 match &entry.readout.value {
                                     CursorReadoutValue::BandMath(bm) => {
-                                        if bm.qa_masked
-                                            && let Some(reason) = friendly_qa_reason(
-                                                bm.qa_label.as_deref(),
-                                                bm.qa_value,
-                                            )
-                                        {
-                                            let detail = match bm.qa_value {
-                                                Some(v) => format!("QA masked: {reason} (SCL {v})"),
-                                                None => format!("QA masked: {reason}"),
+                                        if bm.qa_masked {
+                                            let detail = if let Some(masked_by) = bm
+                                                .qa_masked_by
+                                                .filter(|&m| Some(m) != bm.qa_value)
+                                                && let Some(trigger) = friendly_qa_reason(
+                                                    bm.qa_masked_label.as_deref(),
+                                                    Some(masked_by),
+                                                ) {
+                                                match (
+                                                    friendly_qa_reason(
+                                                        bm.qa_label.as_deref(),
+                                                        bm.qa_value,
+                                                    ),
+                                                    bm.qa_value,
+                                                ) {
+                                                    (Some(center), Some(v)) => Some(format!(
+                                                        "QA masked: {trigger} edge (center: {center}, QA {v})"
+                                                    )),
+                                                    _ => {
+                                                        Some(format!("QA masked: {trigger} edge"))
+                                                    }
+                                                }
+                                            } else {
+                                                friendly_qa_reason(
+                                                    bm.qa_label.as_deref(),
+                                                    bm.qa_value,
+                                                )
+                                                .map(|reason| match bm.qa_value {
+                                                    Some(v) => {
+                                                        format!("QA masked: {reason} (SCL {v})")
+                                                    }
+                                                    None => format!("QA masked: {reason}"),
+                                                })
                                             };
-                                            ui.colored_label(
-                                                WARN_TEXT_COLOR,
-                                                egui::RichText::new(detail).small(),
-                                            );
+                                            if let Some(detail) = detail {
+                                                ui.colored_label(
+                                                    WARN_TEXT_COLOR,
+                                                    egui::RichText::new(detail).small(),
+                                                );
+                                            }
                                         }
                                         let ch_summary = bm
                                             .channels

@@ -437,11 +437,7 @@ impl DemMosaicLayerData {
         if self.slots.ready_count() == 0 {
             ScratchDemand::NONE
         } else {
-            ScratchDemand {
-                float_bands: 0,
-                needs_u8_mask: false,
-                rgba_targets: 1,
-            }
+            ScratchDemand::SINGLE_RGBA
         }
     }
 

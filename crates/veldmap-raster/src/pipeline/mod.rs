@@ -33,8 +33,9 @@ pub use metadata::{
 #[cfg(any(test, feature = "test-support"))]
 pub use plan::MAX_SOURCE_SIDE;
 pub use plan::{
-    DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, preferred_scientific_stream_spec,
-    relief_stream_spec_for_band, scientific_r16u_stream_spec_for_band, stream_spec_for_band,
+    DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, QA_MASK_GUTTER_PX, ServeMode,
+    preferred_scientific_stream_spec, qa_stream_spec_for_band, relief_stream_spec_for_band,
+    scientific_r16u_stream_spec_for_band, stream_spec_for_band,
 };
 pub use region::{
     ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan, RegionChunkValues,

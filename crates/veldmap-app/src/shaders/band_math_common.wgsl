@@ -1,4 +1,4 @@
-// Shared bounded `BandExpr` stack-machine interpreter and boolean-`R8Uint` QA
+// Shared bounded `BandExpr` stack-machine interpreter and tri-state `R8Uint` QA
 // mask check included by `band_math_reduce.wgsl` and `band_math_composite.wgsl`.
 //
 // Opcodes match `veldmap_core::expr::op` 1:1.
@@ -6,6 +6,23 @@
 const COMPOSITE_MODE_SCALAR_EXPR: u32 = 0u;
 const COMPOSITE_MODE_RGB_COMPOSITE: u32 = 1u;
 const COMPOSITE_MODE_RGB_SRGB_INPUT: u32 = 2u;
+const COMPOSITE_MODE_SCALAR_EXPR_BAKE: u32 = 3u;
+
+const QA_MASK_CLEAR: u32 = 0u;
+const QA_MASK_NODATA: u32 = 1u;
+const QA_MASK_IN_FOOTPRINT: u32 = 2u;
+
+/// Neutral dark slate matte (IEC sRGB `(0.11, 0.125, 0.157)` converted to linear
+/// light) blended at `QA_MATTE_ALPHA` on in-footprint QA-masked scalar index pixels.
+const QA_MATTE_LINEAR_RGB: vec3<f32> = vec3<f32>(0.011612245, 0.014443844, 0.021219010);
+const QA_MATTE_ALPHA: f32 = 0.58;
+/// Sentinel alpha (`128 / 255`) written via `BlendOperation::Max` into
+/// `rgba_scratch[0].a` during multi-scene scalar bakes so clear fallback scenes
+/// (`255 / 255`) overwrite masked scenes while all-masked pixels resolve to matte.
+const QA_MATTE_SENTINEL_ALPHA: f32 = 128.0 / 255.0;
+/// Bit pattern of `-INFINITY` written by `band_math_reduce.wgsl` into Epoch A's
+/// `R32Float` scratch target for in-footprint QA-masked pixels.
+const REDUCE_QA_MASKED_BITS: u32 = 0xFF800000u;
 
 const DIFF_SIGN_POST_MINUS_PRE: u32 = 0u;
 const DIFF_SIGN_PRE_MINUS_POST: u32 = 1u;
@@ -256,19 +273,36 @@ fn eval_band_expr(
     return ScalarEval(stack[0], true);
 }
 
-/// Return `true` when boolean QA masking is enabled and the `R8Uint` mask
-/// scratch texel at `px` is non-zero (`1u` = masked, `0u` = clear/uncovered).
+/// Return the tri-state `R8Uint` QA mask value at `px`:
+/// - `0u` (`QA_MASK_CLEAR`): clear / uncovered / masking disabled,
+/// - `1u` (`QA_MASK_NODATA`): swath-edge / Fill NoData (transparent, never matte),
+/// - `2u` (`QA_MASK_IN_FOOTPRINT`): in-footprint QA-masked class or dilated buffer.
+fn load_qa_mask_state(
+    mask: texture_2d<u32>,
+    px: vec2<i32>,
+    enabled: u32,
+) -> u32 {
+    if enabled == 0u {
+        return QA_MASK_CLEAR;
+    }
+    let mdims = vec2<i32>(textureDimensions(mask, 0));
+    if px.x >= 0 && px.y >= 0 && px.x < mdims.x && px.y < mdims.y {
+        return textureLoad(mask, px, 0).r;
+    }
+    return QA_MASK_CLEAR;
+}
+
+/// Return `true` when QA masking is enabled and the `R8Uint` mask scratch texel
+/// at `px` is non-zero (`1u` = swath nodata, `2u` = in-footprint QA mask).
 fn is_qa_masked(
     mask: texture_2d<u32>,
     px: vec2<i32>,
     enabled: u32,
 ) -> bool {
-    if enabled == 0u {
-        return false;
-    }
-    let mdims = vec2<i32>(textureDimensions(mask, 0));
-    if px.x >= 0 && px.y >= 0 && px.x < mdims.x && px.y < mdims.y {
-        return textureLoad(mask, px, 0).r != 0u;
-    }
-    return false;
+    return load_qa_mask_state(mask, px, enabled) != QA_MASK_CLEAR;
+}
+
+/// Return `true` when `v` holds the Epoch A QA-masked sentinel (`-INFINITY`).
+fn is_reduce_qa_masked(v: f32) -> bool {
+    return bitcast<u32>(v) == REDUCE_QA_MASKED_BITS;
 }

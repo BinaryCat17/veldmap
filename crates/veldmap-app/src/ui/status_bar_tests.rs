@@ -48,6 +48,8 @@ fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior()
             qa_value: None,
             qa_label: None,
             qa_masked: false,
+            qa_masked_by: None,
+            qa_masked_label: None,
             has_unavailable: true,
         }),
         ..base
@@ -345,6 +347,8 @@ fn status_bar_formats_human_readable_scl_mask_reasons() {
             qa_value: Some(0),
             qa_label: Some("No Data".to_owned()),
             qa_masked: true,
+            qa_masked_by: Some(0),
+            qa_masked_label: Some("No Data".to_owned()),
             has_unavailable: false,
         }),
         ..base.clone()
@@ -367,6 +371,8 @@ fn status_bar_formats_human_readable_scl_mask_reasons() {
             qa_value: Some(9),
             qa_label: Some("Cloud High Prob.".to_owned()),
             qa_masked: true,
+            qa_masked_by: Some(9),
+            qa_masked_label: Some("Cloud High Prob.".to_owned()),
             has_unavailable: false,
         }),
         ..base.clone()
@@ -385,10 +391,67 @@ fn status_bar_formats_human_readable_scl_mask_reasons() {
             qa_value: Some(3),
             qa_label: Some("Cloud Shadows".to_owned()),
             qa_masked: true,
+            qa_masked_by: Some(3),
+            qa_masked_label: Some("Cloud Shadows".to_owned()),
+            has_unavailable: false,
+        }),
+        ..base.clone()
+    };
+    let (txt_shadow, _) = format_cursor_readout(&shadow, true);
+    assert_eq!(txt_shadow, "NDVI: Masked (Cloud shadow)");
+
+    // Dilated cloud-edge masking on clear center Vegetation (SCL 4 masked by neighbor SCL 9):
+    // primary readout MUST report the dilated trigger class ("Masked (Cloud edge)"),
+    // NEVER the clear center class ("Masked (Vegetation)"), while hover_extra shows both.
+    let dilated_cloud_edge = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: Some(0.62),
+            channels: vec![
+                ("NIR".to_owned(), BandChannelSample::Value(0.42)),
+                ("Red".to_owned(), BandChannelSample::Value(0.10)),
+            ],
+            qa_value: Some(4),
+            qa_label: Some("Vegetation".to_owned()),
+            qa_masked: true,
+            qa_masked_by: Some(9),
+            qa_masked_label: Some("Cloud High Prob.".to_owned()),
+            has_unavailable: false,
+        }),
+        ..base.clone()
+    };
+    let (txt_edge, tip_edge) = format_cursor_readout(&dilated_cloud_edge, true);
+    assert!(
+        txt_edge.contains("Masked (Cloud edge)"),
+        "dilated cloud-edge readout must report trigger edge, got: {txt_edge}"
+    );
+    assert!(
+        !txt_edge.contains("Masked (Vegetation)"),
+        "dilated cloud-edge readout must NEVER claim Masked (Vegetation), got: {txt_edge}"
+    );
+    assert!(
+        tip_edge.contains("QA 4: Vegetation · masked by Cloud High Prob. edge"),
+        "hover tooltip must include both center and trigger edge class, got: {tip_edge}"
+    );
+
+    // Dilated cloud-shadow edge (SCL 4 center masked by SCL 3 shadow neighbor).
+    let dilated_shadow_edge = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: None,
+            channels: vec![],
+            qa_value: Some(4),
+            qa_label: Some("Vegetation".to_owned()),
+            qa_masked: true,
+            qa_masked_by: Some(3),
+            qa_masked_label: Some("Cloud Shadows".to_owned()),
             has_unavailable: false,
         }),
         ..base
     };
-    let (txt_shadow, _) = format_cursor_readout(&shadow, true);
-    assert_eq!(txt_shadow, "NDVI: Masked (Cloud shadow)");
+    let (txt_sh_edge, tip_sh_edge) = format_cursor_readout(&dilated_shadow_edge, true);
+    assert_eq!(txt_sh_edge, "NDVI: Masked (Cloud shadow edge)");
+    assert!(tip_sh_edge.contains("QA 4: Vegetation · masked by Cloud Shadows edge"));
 }

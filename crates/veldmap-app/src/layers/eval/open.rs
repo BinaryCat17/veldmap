@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use veldmap_core::domain::{
-    find_sensor_profile, find_sensor_profile_by_collection, find_sensor_profile_by_platform,
+    clamp_qa_dilation_px, find_sensor_profile, find_sensor_profile_by_collection,
+    find_sensor_profile_by_platform,
 };
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
@@ -260,7 +261,7 @@ pub(crate) fn open_catalog_item_for_eval(
     let effective_style: Cow<'_, BandMathStyleSpec> = match &profile.qa_schema {
         Some(schema) if schema.id() != style.qa_schema.id() => {
             let mut aligned = style.clone();
-            aligned.qa_mask_bits = schema.default_masked_bits();
+            aligned.qa_mask_bits = schema.default_masked_bits_for_recipe(recipe_id);
             aligned.qa_schema = schema.clone();
             Cow::Owned(aligned)
         }
@@ -323,6 +324,7 @@ fn open_band_math_assets_for_eval(
         schema: style.qa_schema.clone(),
         enabled: style.qa_mask_enabled,
         mask_bits: style.qa_mask_bits,
+        dilate_radius_px: clamp_qa_dilation_px(style.qa_dilation_px),
     };
     let opened_qa = match qa {
         Some(spec) if style.qa_mask_enabled => Some(

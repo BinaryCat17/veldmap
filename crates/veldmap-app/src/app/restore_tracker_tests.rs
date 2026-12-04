@@ -97,6 +97,7 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
             qa_schema: QaMaskSchema::sentinel2_scl(),
             qa_mask_enabled: false,
             qa_mask_bits: 0,
+            qa_dilation_px: 1,
         },
     }));
 

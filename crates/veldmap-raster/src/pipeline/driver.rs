@@ -176,8 +176,12 @@ pub(crate) fn plan_direct(
     budget: &MemoryBudget,
 ) -> Result<DirectPlan, RasterError> {
     debug_assert!(
-        gutter == 0 || format == PixelFormat::R32Float,
-        "non-zero tile gutter is only supported for R32Float streams"
+        gutter == 0
+            || matches!(
+                format,
+                PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint
+            ),
+        "non-zero tile gutter is only supported for R32Float, R8Uint, and R16Uint streams"
     );
     if base.0 == 0 || base.1 == 0 {
         return Err(RasterError::InvalidDimensions {

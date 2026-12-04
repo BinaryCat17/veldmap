@@ -245,9 +245,29 @@ fn inspect_popover_renders_human_readable_scl_qa_mask_reason() {
         qa_value: Some(3),
         qa_label: Some("Cloud Shadows".to_owned()),
         qa_masked: true,
+        qa_masked_by: Some(3),
+        qa_masked_label: Some("Cloud Shadows".to_owned()),
         has_unavailable: false,
     });
 
+    let mut dilated_entry = sample_layer_entry(LayerId::from_raw_for_test(20), true);
+    dilated_entry.readout.value = CursorReadoutValue::BandMath(BandMathReadout {
+        formula_label: "NDVI".to_owned(),
+        is_scalar: true,
+        computed: Some(0.65),
+        channels: vec![
+            ("NIR".to_owned(), BandChannelSample::Value(0.45)),
+            ("Red".to_owned(), BandChannelSample::Value(0.10)),
+        ],
+        qa_value: Some(4),
+        qa_label: Some("Vegetation".to_owned()),
+        qa_masked: true,
+        qa_masked_by: Some(9),
+        qa_masked_label: Some("Cloud High Prob.".to_owned()),
+        has_unavailable: false,
+    });
+
+    let entries = [masked_entry, dilated_entry];
     let mut harness = HeadlessUiHarness::desktop();
     let safe_rect = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
     let settled = harness.run_two_frames(|ui| {
@@ -255,7 +275,7 @@ fn inspect_popover_renders_human_readable_scl_qa_mask_reason() {
             ui.ctx(),
             InspectPopoverView {
                 point: pt,
-                layers: std::slice::from_ref(&masked_entry),
+                layers: &entries,
                 vectors: &[],
                 selected_feature: None,
                 safe_rect,
@@ -268,6 +288,14 @@ fn inspect_popover_renders_human_readable_scl_qa_mask_reason() {
         &settled.output.shapes,
         "QA masked: Cloud shadow (SCL 3)"
     ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "QA masked: Cloud edge (center: Vegetation, QA 4)"
+    ));
+    assert!(
+        !output_contains_text(&settled.output.shapes, "Masked (Vegetation)"),
+        "dilated cloud-edge readout must not claim Masked (Vegetation)"
+    );
 }
 
 #[test]

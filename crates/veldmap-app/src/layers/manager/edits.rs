@@ -67,6 +67,7 @@ pub(crate) enum BandMathEdit {
     ResetStretch,
     SetQaMaskEnabled(bool),
     SetQaMaskBits(u32),
+    SetQaDilationPx(u8),
 }
 
 /// Kind-specific infallible edits for `Timeline` overlay layers.
@@ -301,7 +302,9 @@ impl OverlayManager {
         if changed
             && matches!(
                 bm_edit,
-                BandMathEdit::SetQaMaskEnabled(_) | BandMathEdit::SetQaMaskBits(_)
+                BandMathEdit::SetQaMaskEnabled(_)
+                    | BandMathEdit::SetQaMaskBits(_)
+                    | BandMathEdit::SetQaDilationPx(_)
             )
         {
             self.click_inspect.clear();

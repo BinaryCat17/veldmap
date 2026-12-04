@@ -151,11 +151,36 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
             .with_id("PARCEL-2"),
     ]);
 
+    let target_dilated = h
+        .overlays
+        .snapshot_analytics_target(bm_id)
+        .expect("snapshot dilated target");
+    let cancel = CancelToken::new();
+    let res_dilated = run_zonal_series_job(
+        &target_dilated,
+        "test_parcels.geojson",
+        &collection,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("dilated zonal stats succeeded");
+    // Default native 20 m (1 QA px) dilation expands SCL=9 (x=2..4) into 10 m cols x=4..6
+    // (6 non-hole rows * 2 cols = 12 additional masked px), while SCL=0 on Parcel 2 stays exact.
+    assert_eq!(res_dilated.rows[0].stats.valid_px, 32);
+    assert_eq!(res_dilated.rows[0].stats.qa_masked_px, 52);
+    assert_eq!(res_dilated.rows[1].stats.qa_masked_px, 8);
+
+    // Setting cloud-edge dilation to 0 px restores exact 1:1 SCL pixel accounting (44 valid / 40 masked).
+    let _ = h.overlays.edit_layer(
+        bm_id,
+        crate::layers::OverlayEdit::BandMath(crate::layers::BandMathEdit::SetQaDilationPx(0)),
+    );
     let target = h
         .overlays
         .snapshot_analytics_target(bm_id)
         .expect("snapshot target");
-    let cancel = CancelToken::new();
     let res = run_zonal_series_job(
         &target,
         "test_parcels.geojson",
@@ -1093,6 +1118,13 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
         Some(&s2_scl),
     );
 
+    // Test exact 0-px boundary split (x in 4..8 vs 8..12) after verifying default 1-px dilation.
+    let _ = h.overlays.edit_layer(
+        cm_id,
+        crate::layers::OverlayEdit::CatalogMosaic(crate::layers::CatalogMosaicEdit::BandMath(
+            crate::layers::BandMathEdit::SetQaDilationPx(0),
+        )),
+    );
     let target = h
         .overlays
         .snapshot_analytics_target(cm_id)
@@ -2121,6 +2153,12 @@ fn catalog_mosaic_pixelwise_covalid_dnbr_zonal_diff_honors_valid_intersection_an
         Some(&post_scl),
     );
 
+    let _ = h.overlays.edit_layer(
+        cm_id,
+        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(
+            crate::layers::BandMathEdit::SetQaDilationPx(0),
+        )),
+    );
     let target = h
         .overlays
         .snapshot_analytics_target(cm_id)

@@ -163,6 +163,43 @@ impl ProductRecipe {
     pub fn is_cross_layer(&self) -> bool {
         self.id.eq_ignore_ascii_case("chm") || self.requires_vertical_metres()
     }
+
+    /// Return `true` when this recipe should mask Snow / Ice by default under
+    /// sensor QA masking.
+    ///
+    /// Visual RGB composites (`true_color`, `false_color_nir`, `swir`) and the
+    /// snow index (`ndsi`) keep Snow / Ice unmasked by default; analytical
+    /// scalar vegetation, water, and burn indices (`ndvi`, `ndwi`, `ndre`,
+    /// `ndmi`, `evi`, `savi`, `msavi`, `nbr`) mask Snow / Ice by default so
+    /// winter snow does not saturate indices.
+    #[must_use]
+    pub fn masks_snow_by_default(&self) -> bool {
+        self.use_qa_mask && self.is_scalar() && !self.id.eq_ignore_ascii_case("ndsi")
+    }
+
+    /// Recipe-aware default QA mask bitmask for `schema`.
+    #[must_use]
+    pub fn default_qa_mask_bits(&self, schema: &QaMaskSchema) -> u32 {
+        let base = schema.default_masked_bits();
+        if self.masks_snow_by_default() {
+            base | schema.snow_mask_bit()
+        } else {
+            base
+        }
+    }
+}
+
+/// Return whether `recipe_id` should mask Snow / Ice by default under sensor
+/// QA masking.
+///
+/// Resolves built-in recipes via [`find_product_recipe`] and also recognizes
+/// derived aliases (`"dnbr"` → `true`; `"swir_false_color"` → `false`).
+#[must_use]
+pub fn recipe_masks_snow_by_default(recipe_id: &str) -> bool {
+    if let Some(recipe) = find_product_recipe(recipe_id) {
+        return recipe.masks_snow_by_default();
+    }
+    recipe_id.eq_ignore_ascii_case("dnbr")
 }
 
 /// Data-driven Earth-Observation sensor profile.

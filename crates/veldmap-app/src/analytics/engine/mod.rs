@@ -29,7 +29,8 @@ use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect};
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     AnalyticsTargetKind, BandInputSpec, BandWindowReader, EvalBandInput, EvalLayerTarget,
-    EvalPixelOutcome, QaMaskConfig, ScalarEvalSpec, eval_scalar_from_samples, gather_3x3_window,
+    EvalPixelOutcome, QaEvalSample, QaMaskConfig, QaPixelSample, ScalarEvalSpec,
+    eval_scalar_from_qa_eval, eval_scalar_from_samples, expand_pixel_rect, gather_3x3_window,
     open_timeline_epoch_for_eval, table_geocells,
 };
 
@@ -217,31 +218,37 @@ pub(super) fn eval_pixel_on_spec(
                     }
                 }
             }
-            let qa_value = if let Some(qa_band) = qa.as_deref_mut() {
+            let qa_eval = if let Some(qa_band) = qa.as_deref_mut() {
                 if let Some((px, py)) = qa_band.pixel_at(lat_deg, lon_deg) {
+                    let (qa_w, qa_h) = (qa_band.width(), qa_band.height());
+                    let pad = u32::from(qa_mask.effective_dilation_px());
+                    let rect = expand_pixel_rect(PixelRect::new(px, py, 1, 1), pad, qa_w, qa_h);
                     let mut win = BandWindowReader::decode_rect(
                         &target.ctx,
                         qa_band,
-                        PixelRect::new(px, py, 1, 1),
+                        rect,
                         ChunkCachePolicy::ReadWrite,
                         ctx,
                     )?;
-                    win.sample_qa_value(px, py, qa_band.qa_maskable_nodata)
+                    let maskable_nd = qa_band.qa_maskable_nodata;
+                    qa_mask
+                        .eval_neighborhood(px, py, qa_w, qa_h, |nx, ny| {
+                            match win.sample_qa_value(nx, ny, maskable_nd) {
+                                Some(v) => QaPixelSample::Value(v),
+                                None => QaPixelSample::Nodata,
+                            }
+                        })
+                        .unwrap_or_default()
                 } else {
-                    None
+                    QaEvalSample::default()
                 }
             } else {
-                None
+                QaEvalSample::default()
             };
+            let qa_value = qa_eval.center_value;
             let qa_label = qa_value.and_then(|v| qa_mask.schema.describe_value(v));
-            let outcome = eval_scalar_from_samples(
-                Some(expr.as_ref()),
-                &vals,
-                false,
-                qa_value,
-                false,
-                qa_mask,
-            );
+            let outcome =
+                eval_scalar_from_qa_eval(Some(expr.as_ref()), &vals, false, qa_eval, qa_mask);
             Ok((outcome, qa_value, qa_label))
         }
     }

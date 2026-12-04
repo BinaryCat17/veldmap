@@ -3485,3 +3485,192 @@ fn no_clear_imagery_avoids_false_positives_on_visual_overview_and_partial_month_
         "all required trailing months cached with zero scenes must report no_clear_imagery=true"
     );
 }
+
+#[test]
+fn catalog_mosaic_set_lens_adapts_snow_qa_default_and_preserves_user_overrides() {
+    use crate::layers::BandMathEdit;
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2025, 1, 15).expect("date"));
+    let mut mosaic =
+        CatalogTemporalMosaic::from_request(CatalogMosaicOpenRequest::default(), clock);
+
+    // 1. True Color defaults to SCL 0,1,3,8,9 = 779 (Snow/Ice 11 UNMASKED) and 20 m (1 px) dilation.
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 779);
+    assert_eq!(mosaic.band_math_style().qa_dilation_px(), 1);
+
+    // 2. Switching True Color -> NDVI automatically enables SCL=11 Snow masking (2827).
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndvi"),
+    ));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 2827);
+
+    // 3. Switching NDVI -> NDSI automatically turns Snow masking back OFF (779).
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndsi"),
+    ));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 779);
+
+    // 4. User customizes Thin Cirrus (bit 10 = 1024) ON and dilation = 2 px (40 m).
+    let cirrus_bit = 1u32 << 10;
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskBits(
+        779 | cirrus_bit,
+    )));
+    assert!(changed);
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(
+        BandMathEdit::SetQaDilationPx(2),
+    ));
+    assert!(changed);
+
+    // Switching NDSI -> NBR must preserve Thin Cirrus ON + dilation=2 while adapting Snow ON!
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("nbr"),
+    ));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 2827 | cirrus_bit);
+    assert_eq!(mosaic.band_math_style().qa_dilation_px(), 2);
+
+    // Switching NBR -> True Color preserves Thin Cirrus ON + dilation=2 while adapting Snow OFF!
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(CatalogMosaicLens::TrueColor));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 779 | cirrus_bit);
+    assert_eq!(mosaic.band_math_style().qa_dilation_px(), 2);
+
+    // 5. User explicitly overrides Snow ON on True Color -> switching to NDSI preserves their Snow ON!
+    let snow_bit = 1u32 << 11;
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskBits(
+        779 | cirrus_bit | snow_bit,
+    )));
+    assert!(changed);
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndsi"),
+    ));
+    assert!(changed);
+    assert_eq!(
+        mosaic.band_math_style().qa_mask_bits(),
+        779 | cirrus_bit | snow_bit
+    );
+
+    // 6. Clicking "Default" resets to NDSI's default (779) and re-enables adaptive snow defaults.
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskBits(
+        779,
+    )));
+    assert!(changed);
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndvi"),
+    ));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 2827);
+}
+
+#[test]
+fn catalog_mosaic_qa_snow_override_reset_sticky_lock_and_session_roundtrip() {
+    use crate::layers::{BandMathEdit, SavedCatalogMosaicEntry};
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2025, 1, 15).expect("date"));
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+
+    // 1. NDVI starts with Snow masked (2827) and no user override.
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 2827);
+    assert!(!mosaic.qa_snow_user_overridden());
+
+    // 2. User explicitly unmasks Snow on NDVI -> bits = 779, override = true.
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskBits(
+        779,
+    )));
+    assert!(changed);
+    assert!(mosaic.qa_snow_user_overridden());
+
+    // 3. Switch NDVI -> TrueColor: TrueColor's default_bits IS 779 (equal to current bits!),
+    //    yet qa_snow_user_overridden stays true and is surfaced in summary so the "Default"
+    //    button remains clickable.
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(CatalogMosaicLens::TrueColor));
+    assert!(changed);
+    assert_eq!(mosaic.band_math_style().qa_mask_bits(), 779);
+    assert!(mosaic.qa_snow_user_overridden());
+    assert!(mosaic.to_summary().band_math.qa_snow_user_overridden);
+
+    // 4. Session round-trip while on TrueColor (where bits == TrueColor default 779!):
+    //    SavedCatalogMosaicEntry must persist qa_snow_user_overridden = Some(true), so
+    //    restoring and switching to NDVI STILL honors the user's unmasked Snow override!
+    let saved = SavedCatalogMosaicEntry {
+        lens: Some(mosaic.lens().clone()),
+        style: Some(mosaic.band_math_style().to_spec()),
+        qa_snow_user_overridden: Some(mosaic.qa_snow_user_overridden()),
+        ..SavedCatalogMosaicEntry::default()
+    };
+    let json = serde_json::to_string(&saved).expect("serialize SavedCatalogMosaicEntry");
+    let decoded: SavedCatalogMosaicEntry =
+        serde_json::from_str(&json).expect("deserialize SavedCatalogMosaicEntry");
+    assert_eq!(decoded.qa_snow_user_overridden, Some(true));
+
+    let mut restored = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: decoded.lens(),
+            style: decoded.style.clone(),
+            qa_snow_user_overridden: decoded.qa_snow_user_overridden,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    assert!(restored.qa_snow_user_overridden());
+    let (changed, _) = restored.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndvi"),
+    ));
+    assert!(changed);
+    assert_eq!(
+        restored.band_math_style().qa_mask_bits(),
+        779,
+        "session restore must preserve qa_snow_user_overridden=true across TrueColor -> NDVI"
+    );
+
+    // 5. Clicking "Default" (SetQaMaskBits(779)) on TrueColor while bits are ALREADY 779
+    //    must STILL clear qa_snow_user_overridden and return changed = true (no sticky-lock!),
+    //    so switching back to NDVI automatically re-enables Snow masking (2827).
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskBits(
+        779,
+    )));
+    assert!(
+        changed,
+        "resetting Default on TrueColor when qa_snow_user_overridden=true must return changed=true"
+    );
+    assert!(!mosaic.qa_snow_user_overridden());
+    assert!(!mosaic.to_summary().band_math.qa_snow_user_overridden);
+
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::analytical("ndvi"),
+    ));
+    assert!(changed);
+    assert_eq!(
+        mosaic.band_math_style().qa_mask_bits(),
+        2827,
+        "after clearing override on TrueColor, switching to NDVI must adapt Snow back ON"
+    );
+
+    // 6. Legacy fallback (`qa_snow_user_overridden: None`) with style.recipe_id = None on an
+    //    NDVI lens resolves default_bits via `req.lens.physical_recipe_id()` (2827, NOT 779)
+    //    and accurately infers `qa_snow_user_overridden = true` when saved bits are 779.
+    let mut no_recipe_spec = mosaic.band_math_style().to_spec();
+    no_recipe_spec.recipe_id = None;
+    no_recipe_spec.qa_mask_bits = 779;
+    let legacy_restored = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            style: Some(no_recipe_spec),
+            qa_snow_user_overridden: None,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    assert!(
+        legacy_restored.qa_snow_user_overridden(),
+        "from_request fallback must resolve default_bits from req.lens.physical_recipe_id()"
+    );
+}

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use veldmap_core::domain::find_product_recipe;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
-use veldmap_raster::{SampleType, preferred_scientific_stream_spec, stream_spec_for_band};
+use veldmap_raster::{SampleType, preferred_scientific_stream_spec, qa_stream_spec_for_band};
 
 use crate::clamp_opacity;
 
@@ -90,7 +90,7 @@ fn clone_loaded_qa_asset(
         .single_asset()
         .ok_or_else(|| "QA mask input must be a single-raster layer".to_owned())?;
     let format = qa_pixel_format_for_source(src_asset.source().as_ref(), input.band);
-    let stream_spec = stream_spec_for_band(input.band, format);
+    let stream_spec = qa_stream_spec_for_band(input.band, format);
     src_asset.clone_for_stream(input.label.clone(), stream_spec)
 }
 
@@ -144,7 +144,7 @@ fn build_scientific_band_asset(
 
 fn build_qa_band_asset(opened: OpenedBandAsset, relaid: u64) -> Result<RasterAsset, String> {
     let format = qa_pixel_format_for_source(opened.source.as_ref(), opened.band);
-    let spec = stream_spec_for_band(opened.band, format);
+    let spec = qa_stream_spec_for_band(opened.band, format);
     build_band_asset_with_spec(opened, spec, relaid)
 }
 

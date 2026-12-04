@@ -24,8 +24,8 @@ use super::super::band_math::{
     BandChannelSample, BandMathReadout, BandMathStyle, qa_cpu_maskable_nodata_value,
 };
 use super::super::eval::{
-    EvalPixelOutcome, ManagedBandSource, QaMaskConfig, eval_scalar_from_samples,
-    eval_temporal_delta, gather_3x3_window,
+    EvalPixelOutcome, ManagedBandSource, QaEvalSample, QaMaskConfig, QaPixelSample,
+    eval_scalar_from_qa_eval, eval_temporal_delta, gather_3x3_window,
 };
 use super::super::mosaic::SceneProvenance;
 use super::super::runtime::OverlayRuntime;
@@ -70,7 +70,7 @@ pub(super) struct ProbeBandInput {
     /// For QA masks whose TIFF/STAC metadata declares a maskable nodata code
     /// (e.g. Sentinel-2 `SCL` `nodata = 0` or Landsat `QA_PIXEL` Fill `= 1`),
     /// preserve that code on `BandSample::Nodata` so CPU cursor readouts match
-    /// GPU boolean QA masking.
+    /// GPU tri-state QA masking.
     pub(super) qa_maskable_nodata: Option<u32>,
 }
 
@@ -490,31 +490,26 @@ pub(super) fn build_layer_probe_job(
 
 fn eval_qa_band(
     qa: Option<&mut ProbeBandInput>,
-    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
-) -> ProbeStep<(Option<u32>, bool)> {
+    qa_mask: &QaMaskConfig,
+    sampler: &mut impl ProbeSampler,
+) -> ProbeStep<QaEvalSample> {
     let Some(qa) = qa else {
-        return ProbeStep::Ok((None, false));
+        return ProbeStep::Ok(QaEvalSample::default());
     };
     if qa.pixel.is_none() {
-        return ProbeStep::Ok((None, false));
+        return ProbeStep::Ok(QaEvalSample::default());
     }
-    match sample_band(qa) {
-        ProbeStep::Cancelled => ProbeStep::Cancelled,
-        ProbeStep::Ok(BandSample::Categorical(c)) => ProbeStep::Ok((Some(c), false)),
-        ProbeStep::Ok(BandSample::Nodata) => ProbeStep::Ok((qa.qa_maskable_nodata, false)),
-        ProbeStep::Ok(BandSample::Unavailable) => ProbeStep::Ok((None, true)),
-        ProbeStep::Ok(_) => ProbeStep::Ok((None, false)),
-    }
+    sampler.sample_qa_neighborhood(qa, qa_mask)
 }
 
 fn eval_diff_epoch(
     ep: &mut DiffEpochProbeSpec,
-    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
+    sampler: &mut impl ProbeSampler,
 ) -> ProbeStep<EvalPixelOutcome> {
     let mut vals = Vec::with_capacity(ep.bands.len());
     let mut has_unavailable = false;
     for b in &mut ep.bands {
-        match sample_band(b) {
+        match sampler.sample_band(b) {
             ProbeStep::Cancelled => return ProbeStep::Cancelled,
             ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
                 vals.push(Some(physical * b.value_scale));
@@ -526,20 +521,19 @@ fn eval_diff_epoch(
             }
         }
     }
-    let (qa_value, qa_unavail) = if ep.qa_mask.enabled {
-        let ProbeStep::Ok(res) = eval_qa_band(ep.qa.as_mut(), sample_band) else {
+    let qa_eval = if ep.qa_mask.enabled {
+        let ProbeStep::Ok(res) = eval_qa_band(ep.qa.as_mut(), &ep.qa_mask, sampler) else {
             return ProbeStep::Cancelled;
         };
         res
     } else {
-        (None, false)
+        QaEvalSample::default()
     };
-    ProbeStep::Ok(eval_scalar_from_samples(
+    ProbeStep::Ok(eval_scalar_from_qa_eval(
         ep.expr.as_ref(),
         &vals,
         has_unavailable,
-        qa_value,
-        qa_unavail,
+        qa_eval,
         &ep.qa_mask,
     ))
 }
@@ -569,11 +563,52 @@ pub(super) enum TerrainWindowOutcome {
 /// remote fetches + lazy geocell opens on Click-to-Inspect).
 pub(super) trait ProbeSampler {
     fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample>;
+    fn sample_qa_neighborhood(
+        &mut self,
+        input: &mut ProbeBandInput,
+        qa_mask: &QaMaskConfig,
+    ) -> ProbeStep<QaEvalSample>;
     fn sample_terrain(
         &mut self,
         source: TerrainJobSource,
         vertical_label: Option<String>,
     ) -> ProbeStep<CursorReadoutValue>;
+}
+
+/// Evaluate a QA band's center pixel and optional native-resolution dilation
+/// neighborhood via `RasterSource::sample_band` (cache-only on remote COGs).
+pub(super) fn sample_qa_neighborhood_via_sample_band(
+    rt: &OverlayRuntime,
+    input: &ProbeBandInput,
+    qa_mask: &QaMaskConfig,
+    cancel: &CancelToken,
+) -> ProbeStep<QaEvalSample> {
+    let Some((px, py)) = input.pixel else {
+        return ProbeStep::Ok(QaEvalSample::default());
+    };
+    let (w, h) = (input.managed.width(), input.managed.height());
+    let ctx = rt.decode_context_with_nodata(cancel, input.managed.nodata_override);
+    let maskable_nd = input.qa_maskable_nodata;
+    match qa_mask.eval_neighborhood(px, py, w, h, |nx, ny| {
+        match input
+            .managed
+            .source
+            .sample_band(input.managed.spec, nx, ny, &ctx)
+        {
+            Ok(BandSample::Categorical(c)) => QaPixelSample::Value(c),
+            Ok(BandSample::Nodata) => match maskable_nd {
+                Some(v) => QaPixelSample::Value(v),
+                None => QaPixelSample::Nodata,
+            },
+            Ok(BandSample::Unavailable) => QaPixelSample::Unavailable,
+            Ok(_) => QaPixelSample::Nodata,
+            Err(err) if err.is_cancelled() => QaPixelSample::Cancelled,
+            Err(_) => QaPixelSample::Unavailable,
+        }
+    }) {
+        Some(eval) => ProbeStep::Ok(eval),
+        None => ProbeStep::Cancelled,
+    }
 }
 
 /// Return `true` when `SharedChunkCache` (`f32` scientific / `u8|u16`
@@ -815,12 +850,13 @@ fn eval_band_math_inputs(
         }
     }
     // Always sample QA when present so the readout can display the
-    // QA class/flag description even when cloud masking is toggled off.
-    let ProbeStep::Ok((qa_value, qa_unavail)) = eval_qa_band(qa, &mut |b| sampler.sample_band(b))
-    else {
+    // QA class/flag description even when cloud masking is toggled off,
+    // applying native-resolution dilation when QA masking is active.
+    let ProbeStep::Ok(qa_eval) = eval_qa_band(qa, qa_mask, sampler) else {
         return ProbeStep::Cancelled;
     };
-    if qa_unavail && qa_mask.enabled {
+    let qa_value = qa_eval.center_value;
+    if qa_eval.center_unavailable && qa_mask.enabled {
         has_unavailable = true;
     }
     if channels
@@ -830,7 +866,9 @@ fn eval_band_math_inputs(
     {
         return ProbeStep::Ok(CursorReadoutValue::Unavailable);
     }
-    let qa_masked = qa_value.is_some_and(|v| qa_mask.is_masked(v));
+    let qa_masked = qa_eval.is_masked();
+    let qa_masked_by = qa_eval.masked_by;
+    let qa_masked_label = qa_masked_by.and_then(|v| qa_mask.schema.describe_value(v));
     // Intentionally compute scalar expression even when `qa_masked` is true so
     // hover and Click-to-Inspect readouts show the underlying index alongside
     // the masked QA badge.
@@ -856,6 +894,8 @@ fn eval_band_math_inputs(
         qa_value,
         qa_label: qa_value.and_then(|v| qa_mask.schema.describe_value(v)),
         qa_masked,
+        qa_masked_by,
+        qa_masked_label,
         has_unavailable,
     }))
 }
@@ -872,9 +912,7 @@ fn eval_diff_stack(
 ) -> ProbeStep<DiffStackEval> {
     let mut fallback: Option<DiffStackEval> = None;
     for scene in scenes {
-        let ProbeStep::Ok(outcome) =
-            eval_diff_epoch(&mut scene.spec, &mut |b| sampler.sample_band(b))
-        else {
+        let ProbeStep::Ok(outcome) = eval_diff_epoch(&mut scene.spec, sampler) else {
             return ProbeStep::Cancelled;
         };
         match outcome {
@@ -1113,6 +1151,14 @@ impl ProbeSampler for HoverSampler<'_> {
         }
     }
 
+    fn sample_qa_neighborhood(
+        &mut self,
+        input: &mut ProbeBandInput,
+        qa_mask: &QaMaskConfig,
+    ) -> ProbeStep<QaEvalSample> {
+        sample_qa_neighborhood_via_sample_band(self.rt, input, qa_mask, self.cancel)
+    }
+
     fn sample_terrain(
         &mut self,
         source: TerrainJobSource,
@@ -1213,4 +1259,475 @@ pub(super) fn build_probe_job(
         }),
     };
     Some((job, is_remote))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::expr::BandExpr;
+    use veldmap_core::tile::{BandKey, SourceFingerprint, SourceId, TileStreamSpec};
+    use veldmap_raster::{
+        BandInfo, DecodeContext, LevelPlan, PyramidMeta, RasterDescription, RasterError,
+        RasterSource, ServeMode, TileEmit, TwoLaneDecodePool, TwoLaneDecodePoolConfig,
+    };
+
+    use crate::gpu_tiles::PendingUploads;
+    use crate::layers::runtime::{OverlayRuntime, OverlayRuntimeDeps};
+
+    struct SeamTestSource<F> {
+        id: SourceId,
+        fp: SourceFingerprint,
+        desc: RasterDescription,
+        sample_fn: F,
+    }
+
+    impl<F> SeamTestSource<F>
+    where
+        F: Fn(u32, u32) -> BandSample + Send + Sync + 'static,
+    {
+        fn arc(
+            key: &str,
+            width: u32,
+            height: u32,
+            format: PixelFormat,
+            sample_type: SampleType,
+            sample_fn: F,
+        ) -> Arc<dyn RasterSource> {
+            let id = SourceId::from_stable_key(key);
+            let mut digest = [0u8; 32];
+            for (dst, &b) in digest.iter_mut().zip(key.as_bytes()) {
+                *dst = b;
+            }
+            Arc::new(Self {
+                id,
+                fp: SourceFingerprint::from_digest(digest),
+                desc: RasterDescription {
+                    width,
+                    height,
+                    bands: vec![BandInfo {
+                        band_key: BandKey::Index(0),
+                        index: 0,
+                        name: None,
+                        units: None,
+                        pixel_format: format,
+                        sample_type,
+                        scale: 1.0,
+                        offset: 0.0,
+                        has_embedded_scale_offset: false,
+                        nodata: None,
+                        channels: 1,
+                        has_alpha: false,
+                        has_sparse_chunks: false,
+                    }],
+                    ties: Vec::new(),
+                    placement: None,
+                    geographic_crs: None,
+                    vertical_datum: None,
+                    vertical_units: None,
+                    vertical_units_explicit: false,
+                    binding_trouble: None,
+                    levels: vec![LevelPlan {
+                        serve: ServeMode::Pointwise,
+                        estimated_peak_bytes: 1024,
+                        fits: true,
+                    }],
+                },
+                sample_fn,
+            })
+        }
+    }
+
+    impl<F> RasterSource for SeamTestSource<F>
+    where
+        F: Fn(u32, u32) -> BandSample + Send + Sync + 'static,
+    {
+        fn fingerprint(&self) -> SourceFingerprint {
+            self.fp
+        }
+        fn source_id(&self) -> SourceId {
+            self.id
+        }
+        fn description(&self) -> &RasterDescription {
+            &self.desc
+        }
+        fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
+            Ok(PyramidMeta {
+                source: self.id,
+                spec,
+                levels: self.desc.levels.clone(),
+            })
+        }
+        fn pass_peak_bytes(&self, _spec: TileStreamSpec) -> u64 {
+            1024
+        }
+        fn produce_pass(
+            &self,
+            _spec: TileStreamSpec,
+            _ctx: &DecodeContext<'_>,
+            _emit: TileEmit<'_>,
+        ) -> Result<(), RasterError> {
+            Ok(())
+        }
+        fn sample_band(
+            &self,
+            _spec: TileStreamSpec,
+            px: u32,
+            py: u32,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<BandSample, RasterError> {
+            Ok((self.sample_fn)(px, py))
+        }
+    }
+
+    fn test_runtime() -> (Arc<OverlayRuntime>, TwoLaneDecodePool, CancelToken) {
+        let budget = MemoryBudget::default();
+        let shutdown = CancelToken::new();
+        let pool = TwoLaneDecodePool::spawn(
+            TwoLaneDecodePoolConfig::from_budget(&budget),
+            shutdown.clone(),
+        );
+        let pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+        let done_tx = pending.sender().expect("done_tx");
+        let rt = Arc::new(OverlayRuntime::new(OverlayRuntimeDeps {
+            budget,
+            disk_cache: None,
+            tile_writer: None,
+            net: None,
+            cog_header_cache: None,
+            fast_pool: pool.fast_handle(),
+            bulk_pool: pool.bulk_handle(),
+            remote_pool: pool.fast_handle(),
+            done_tx,
+            wakeup: Arc::new(|| {}),
+            shutdown: shutdown.clone(),
+        }));
+        (rt, pool, shutdown)
+    }
+
+    fn make_probe_input(
+        label: &str,
+        source: Arc<dyn RasterSource>,
+        format: PixelFormat,
+        pixel: (u32, u32),
+    ) -> ProbeBandInput {
+        let spec = TileStreamSpec::new(BandKey::Index(0), format, 0, 1);
+        ProbeBandInput {
+            label: label.to_owned(),
+            managed: ManagedBandSource::new(source, spec, NodataOverride::default(), None, None),
+            pixel: Some(pixel),
+            value_scale: 1.0,
+            qa_maskable_nodata: None,
+        }
+    }
+
+    #[test]
+    fn hover_sampler_returns_cached_center_next_to_uncached_qa_chunk_boundary_without_halting_fallthrough()
+     {
+        let (rt, _pool, shutdown) = test_runtime();
+        let cancel = shutdown.child_token();
+
+        let (w, h) = (32u32, 32u32);
+        // Chunk boundary at x = 16: x < 16 is cached, x >= 16 is uncached (`Unavailable`).
+        // Pixel (15, 5) sits directly adjacent to the uncached chunk seam!
+        let qa_seam_clear = SeamTestSource::arc(
+            "qa-seam-clear",
+            w,
+            h,
+            PixelFormat::R8Uint,
+            SampleType::U8,
+            |x, _| {
+                if x >= 16 {
+                    BandSample::Unavailable
+                } else {
+                    BandSample::Categorical(4) // Vegetation
+                }
+            },
+        );
+        // Same seam, but cached left neighbor (14, 5) is SCL=9 Cloud High Prob.
+        let qa_seam_cloud_edge = SeamTestSource::arc(
+            "qa-seam-cloud-edge",
+            w,
+            h,
+            PixelFormat::R8Uint,
+            SampleType::U8,
+            |x, y| {
+                if x >= 16 {
+                    BandSample::Unavailable
+                } else if x == 14 && y == 5 {
+                    BandSample::Categorical(9) // Cloud High Prob.
+                } else {
+                    BandSample::Categorical(4) // Vegetation
+                }
+            },
+        );
+        let nir_src = SeamTestSource::arc(
+            "nir-seam",
+            w,
+            h,
+            PixelFormat::R32Float,
+            SampleType::F32,
+            |_, _| BandSample::Scalar {
+                raw: 0.75,
+                physical: 0.75,
+            },
+        );
+        let red_src = SeamTestSource::arc(
+            "red-seam",
+            w,
+            h,
+            PixelFormat::R32Float,
+            SampleType::F32,
+            |_, _| BandSample::Scalar {
+                raw: 0.25,
+                physical: 0.25,
+            },
+        );
+        let nodata_src = SeamTestSource::arc(
+            "nodata-seam",
+            w,
+            h,
+            PixelFormat::R32Float,
+            SampleType::F32,
+            |_, _| BandSample::Nodata,
+        );
+
+        let schema = QaMaskSchema::sentinel2_scl();
+        let qa_mask = QaMaskConfig {
+            mask_bits: schema.default_masked_bits_for_recipe("ndvi"),
+            schema,
+            enabled: true,
+            dilate_radius_px: 1,
+        };
+        let ndvi = BandExpr::normalized_diff(0, 1).compile().expect("compile");
+
+        // 1. Verify decoupled center vs neighbor unavailability on `sample_qa_neighborhood_via_sample_band`:
+        //    center (15, 5) is cached (`center_unavailable == false`), while neighbor (16, 5) is uncached
+        //    (`neighbor_unavailable == true`), so `ClickInspectSampler`'s `!eval.any_unavailable()` check
+        //    remains strict and triggers a batched remote fetch!
+        let qa_in = make_probe_input(
+            "SCL",
+            Arc::clone(&qa_seam_clear),
+            PixelFormat::R8Uint,
+            (15, 5),
+        );
+        let ProbeStep::Ok(qa_eval) =
+            sample_qa_neighborhood_via_sample_band(&rt, &qa_in, &qa_mask, &cancel)
+        else {
+            panic!("not cancelled");
+        };
+        assert_eq!(qa_eval.center_value, Some(4));
+        assert_eq!(qa_eval.masked_by, None);
+        assert!(!qa_eval.center_unavailable);
+        assert!(qa_eval.neighbor_unavailable);
+        assert!(qa_eval.any_unavailable());
+
+        // 2. Single-scene BandMath hover next to uncached QA chunk boundary returns valid NDVI
+        //    (`computed = 0.5`, `has_unavailable = false`), NEVER `Unavailable` / `n/a`!
+        let mut hover = HoverSampler {
+            rt: &rt,
+            cancel: &cancel,
+        };
+        let job_single = LayerProbeJob::SceneStack {
+            scenes: vec![SceneProbeJob {
+                provenance: None,
+                pixel: Some((15, 5)),
+                content: SceneProbeContent::BandMath {
+                    expr: Some(Box::new(ndvi)),
+                    formula_label: "NDVI".to_owned(),
+                    qa_mask: qa_mask.clone(),
+                    bands: vec![
+                        ProbeBandSlot::Open(Box::new(make_probe_input(
+                            "NIR",
+                            Arc::clone(&nir_src),
+                            PixelFormat::R32Float,
+                            (15, 5),
+                        ))),
+                        ProbeBandSlot::Open(Box::new(make_probe_input(
+                            "Red",
+                            Arc::clone(&red_src),
+                            PixelFormat::R32Float,
+                            (15, 5),
+                        ))),
+                    ],
+                    qa: Some(Box::new(make_probe_input(
+                        "SCL",
+                        Arc::clone(&qa_seam_clear),
+                        PixelFormat::R8Uint,
+                        (15, 5),
+                    ))),
+                },
+            }],
+        };
+        let eval_single = eval_layer_probe_job(job_single, &mut hover).expect("evaluated");
+        let CursorReadoutValue::BandMath(bm) = eval_single.value else {
+            panic!("expected BandMath readout, got {:?}", eval_single.value);
+        };
+        assert!((bm.computed.expect("computed") - 0.5).abs() < 1e-9);
+        assert_eq!(bm.qa_value, Some(4));
+        assert!(!bm.qa_masked);
+        assert!(!bm.has_unavailable);
+
+        // 3. Multi-scene SceneStack: Scene 1 has Nodata optical bands + cached QA center next to
+        //    uncached QA seam -> HoverSampler MUST fall through to valid Scene 2 instead of halting!
+        let prov2 = SceneProvenance {
+            scene_id: "SCENE_2_FALLBACK".to_owned(),
+            acquisition_utc: Some("2025-07-10T10:00:00Z".to_owned()),
+            date_label: "2025-07-10".to_owned(),
+            mgrs_tile: Some("32TLS".to_owned()),
+            cloud_cover: Some(1.0),
+        };
+        let job_stack = LayerProbeJob::SceneStack {
+            scenes: vec![
+                SceneProbeJob {
+                    provenance: None,
+                    pixel: Some((15, 5)),
+                    content: SceneProbeContent::BandMath {
+                        expr: Some(Box::new(ndvi)),
+                        formula_label: "NDVI".to_owned(),
+                        qa_mask: qa_mask.clone(),
+                        bands: vec![
+                            ProbeBandSlot::Open(Box::new(make_probe_input(
+                                "NIR",
+                                Arc::clone(&nodata_src),
+                                PixelFormat::R32Float,
+                                (15, 5),
+                            ))),
+                            ProbeBandSlot::Open(Box::new(make_probe_input(
+                                "Red",
+                                Arc::clone(&nodata_src),
+                                PixelFormat::R32Float,
+                                (15, 5),
+                            ))),
+                        ],
+                        qa: Some(Box::new(make_probe_input(
+                            "SCL",
+                            Arc::clone(&qa_seam_clear),
+                            PixelFormat::R8Uint,
+                            (15, 5),
+                        ))),
+                    },
+                },
+                SceneProbeJob {
+                    provenance: Some(prov2.clone()),
+                    pixel: Some((15, 5)),
+                    content: SceneProbeContent::BandMath {
+                        expr: Some(Box::new(ndvi)),
+                        formula_label: "NDVI".to_owned(),
+                        qa_mask: qa_mask.clone(),
+                        bands: vec![
+                            ProbeBandSlot::Open(Box::new(make_probe_input(
+                                "NIR",
+                                Arc::clone(&nir_src),
+                                PixelFormat::R32Float,
+                                (15, 5),
+                            ))),
+                            ProbeBandSlot::Open(Box::new(make_probe_input(
+                                "Red",
+                                Arc::clone(&red_src),
+                                PixelFormat::R32Float,
+                                (15, 5),
+                            ))),
+                        ],
+                        qa: None,
+                    },
+                },
+            ],
+        };
+        let eval_stack = eval_layer_probe_job(job_stack, &mut hover).expect("evaluated stack");
+        assert_eq!(
+            eval_stack.provenance.as_ref().map(|p| p.scene_id.as_str()),
+            Some("SCENE_2_FALLBACK"),
+            "uncached QA neighbor seam on Scene 1 must not block fallthrough to Scene 2"
+        );
+        let CursorReadoutValue::BandMath(bm_stack) = eval_stack.value else {
+            panic!("expected BandMath readout");
+        };
+        assert!((bm_stack.computed.expect("scene 2 ndvi") - 0.5).abs() < 1e-9);
+
+        // 4. DiffStack hover across uncached QA seam returns valid delta (0.0), not `Unavailable`.
+        let diff_spec = || DiffEpochProbeSpec {
+            expr: Some(ndvi),
+            qa_mask: qa_mask.clone(),
+            bands: vec![
+                make_probe_input("NIR", Arc::clone(&nir_src), PixelFormat::R32Float, (15, 5)),
+                make_probe_input("Red", Arc::clone(&red_src), PixelFormat::R32Float, (15, 5)),
+            ],
+            qa: Some(make_probe_input(
+                "SCL",
+                Arc::clone(&qa_seam_clear),
+                PixelFormat::R8Uint,
+                (15, 5),
+            )),
+        };
+        let job_diff = LayerProbeJob::DiffStack {
+            formula_label: "dNDVI".to_owned(),
+            label_a: "A".to_owned(),
+            label_b: "B".to_owned(),
+            diff_sign: DiffSign::PostMinusPre,
+            scenes_a: vec![DiffSceneJob {
+                provenance: None,
+                pixel: Some((15, 5)),
+                spec: diff_spec(),
+            }],
+            scenes_b: vec![DiffSceneJob {
+                provenance: None,
+                pixel: Some((15, 5)),
+                spec: diff_spec(),
+            }],
+        };
+        let eval_diff = eval_layer_probe_job(job_diff, &mut hover).expect("evaluated diff");
+        let CursorReadoutValue::TemporalDiff(td) = eval_diff.value else {
+            panic!("expected TemporalDiff readout, got {:?}", eval_diff.value);
+        };
+        assert_eq!(td.delta, Some(0.0));
+        assert!(!td.has_unavailable);
+
+        // 5. Best-effort hover dilation STILL catches a cached cloud neighbor (14, 5) next to the
+        //    uncached right seam and populates `qa_masked_by = Some(9)` / `qa_masked_label`.
+        let job_dilated = LayerProbeJob::SceneStack {
+            scenes: vec![SceneProbeJob {
+                provenance: None,
+                pixel: Some((15, 5)),
+                content: SceneProbeContent::BandMath {
+                    expr: Some(Box::new(ndvi)),
+                    formula_label: "NDVI".to_owned(),
+                    qa_mask,
+                    bands: vec![
+                        ProbeBandSlot::Open(Box::new(make_probe_input(
+                            "NIR",
+                            Arc::clone(&nir_src),
+                            PixelFormat::R32Float,
+                            (15, 5),
+                        ))),
+                        ProbeBandSlot::Open(Box::new(make_probe_input(
+                            "Red",
+                            Arc::clone(&red_src),
+                            PixelFormat::R32Float,
+                            (15, 5),
+                        ))),
+                    ],
+                    qa: Some(Box::new(make_probe_input(
+                        "SCL",
+                        qa_seam_cloud_edge,
+                        PixelFormat::R8Uint,
+                        (15, 5),
+                    ))),
+                },
+            }],
+        };
+        let eval_dilated =
+            eval_layer_probe_job(job_dilated, &mut hover).expect("evaluated dilated");
+        let CursorReadoutValue::BandMath(bm_dil) = eval_dilated.value else {
+            panic!("expected BandMath readout");
+        };
+        assert_eq!(bm_dil.qa_value, Some(4));
+        assert_eq!(bm_dil.qa_label.as_deref(), Some("Vegetation"));
+        assert!(bm_dil.qa_masked);
+        assert_eq!(bm_dil.qa_masked_by, Some(9));
+        assert_eq!(bm_dil.qa_masked_label.as_deref(), Some("Cloud High Prob."));
+        assert!(!bm_dil.has_unavailable);
+    }
 }

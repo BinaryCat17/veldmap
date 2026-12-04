@@ -542,6 +542,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
         qa_schema: QaMaskSchema::sentinel2_scl(),
         qa_mask_enabled: false,
         qa_mask_bits: 0,
+        qa_dilation_px: 1,
     };
 
     let project = ProjectFile {
@@ -964,6 +965,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
             qa_schema: QaMaskSchema::landsat_qa_pixel(),
             qa_mask_enabled: false,
             qa_mask_bits: 0,
+            qa_dilation_px: 1,
         },
     }));
     let mosaic_entry = SavedLayerEntry::CatalogMosaic(Box::new(SavedCatalogMosaicEntry {
@@ -996,7 +998,9 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
             qa_schema: QaMaskSchema::sentinel2_scl(),
             qa_mask_enabled: true,
             qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
+            qa_dilation_px: 1,
         }),
+        qa_snow_user_overridden: None,
         diff: SavedDiffStyle {
             diff_colormap: Some(ColormapId::RdBu),
             diff_invert_colormap: false,

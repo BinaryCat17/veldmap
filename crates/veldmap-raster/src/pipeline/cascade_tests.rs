@@ -362,3 +362,82 @@ fn cascade_gutter1_boundary_sizes_exact_tile_odd_mip_and_1x1() {
         assert!(read(t1, 1, t1.height - 1).is_nan());
     }
 }
+
+#[test]
+fn cascade_gutter2_categorical_u8_preserves_2px_halos_and_edge_clamping() {
+    let read_u8 = |t: &EmittedTile, dx: u32, dy: u32| -> u8 {
+        t.bytes[(dy as usize) * (t.width as usize) + (dx as usize)]
+    };
+
+    // Test both multi-row strips and single-row strips (`nrows = 1`) across
+    // `700x600` (2x2 tiles at level 0) and `514x513` (1-row bottom band).
+    for &(w, h, strip_rows) in &[(700u32, 600u32, 130u32), (514u32, 513u32, 1u32)] {
+        let mut cascade = Cascade::new(0, w, h, PixelFormat::R8Uint, 2);
+        let mut tiles = std::collections::BTreeMap::new();
+        let val = |x: u32, y: u32| -> u8 { ((x * 7 + y * 13) % 12) as u8 };
+
+        let mut fed = 0u32;
+        while fed < h {
+            let n = (h - fed).min(strip_rows);
+            let mut buf = Vec::with_capacity((w as usize) * (n as usize));
+            for dy in 0..n {
+                for x in 0..w {
+                    buf.push(val(x, fed + dy));
+                }
+            }
+            cascade
+                .push_rows(&buf, n, &mut |tile| {
+                    tiles.insert((tile.level, tile.x, tile.y), tile);
+                    Ok(())
+                })
+                .expect("push_rows gutter=2");
+            fed += n;
+        }
+        cascade
+            .finish(&mut |tile| {
+                tiles.insert((tile.level, tile.x, tile.y), tile);
+                Ok(())
+            })
+            .expect("finish gutter=2");
+
+        let t00 = &tiles[&(0, 0, 0)];
+        let t10 = &tiles[&(0, 1, 0)];
+        let t01 = &tiles[&(0, 0, 1)];
+        let t11 = &tiles[&(0, 1, 1)];
+        assert_eq!(
+            (t00.width, t00.height, t00.valid_w, t00.valid_h, t00.gutter),
+            (516, 516, 512, 512, 2)
+        );
+        // Outer borders edge-clamp to nearest valid pixel (matching `resample_uint_nearest_window`).
+        assert_eq!(read_u8(t00, 0, 2), val(0, 0));
+        assert_eq!(read_u8(t00, 1, 2), val(0, 0));
+        assert_eq!(read_u8(t00, 2, 0), val(0, 0));
+        assert_eq!(read_u8(t00, 2, 1), val(0, 0));
+        assert_eq!(read_u8(t00, 0, 0), val(0, 0));
+
+        // 2-pixel horizontal seam between (0, 0) and (1, 0).
+        for row in 0..512u32 {
+            assert_eq!(read_u8(t00, 514, row + 2), val(512, row));
+            assert_eq!(read_u8(t00, 515, row + 2), val(513.min(w - 1), row));
+            assert_eq!(read_u8(t10, 0, row + 2), val(510, row));
+            assert_eq!(read_u8(t10, 1, row + 2), val(511, row));
+        }
+        // 2-pixel vertical seam between (0, 0) and (0, 1).
+        for col in 0..512u32 {
+            assert_eq!(read_u8(t00, col + 2, 514), val(col, 512));
+            assert_eq!(read_u8(t00, col + 2, 515), val(col, 513.min(h - 1)));
+            assert_eq!(read_u8(t01, col + 2, 0), val(col, 510));
+            assert_eq!(read_u8(t01, col + 2, 1), val(col, 511));
+        }
+        // 2x2 diagonal corner across all 4 tiles.
+        assert_eq!(read_u8(t00, 514, 514), val(512, 512));
+        assert_eq!(read_u8(t00, 515, 515), val(513.min(w - 1), 513.min(h - 1)));
+        assert_eq!(read_u8(t11, 0, 0), val(510, 510));
+        assert_eq!(read_u8(t11, 1, 1), val(511, 511));
+        // Far bottom-right clamps to (w - 1, h - 1).
+        assert_eq!(
+            read_u8(t11, t11.width - 1, t11.height - 1),
+            val(w - 1, h - 1)
+        );
+    }
+}

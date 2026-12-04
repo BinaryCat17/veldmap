@@ -157,3 +157,84 @@ fn builtin_registries_are_valid_and_consistent() {
             .any(|s| s.id() == "landsat_qa_pixel")
     );
 }
+
+#[test]
+fn recipe_aware_qa_defaults_and_dilatable_bits() {
+    let scl = QaMaskSchema::sentinel2_scl();
+    let landsat = QaMaskSchema::landsat_qa_pixel();
+
+    assert_eq!(DEFAULT_SENTINEL2_SCL_MASK_BITS, 779);
+    assert_eq!(SENTINEL2_SCL_SNOW_ICE_BIT, 1 << 11);
+    assert_eq!(scl.snow_mask_bit(), 1 << 11);
+    assert_eq!(landsat.snow_mask_bit(), 1 << 5);
+    assert_eq!(scl.swath_nodata_mask_bit(), 1 << 0);
+    assert_eq!(landsat.swath_nodata_mask_bit(), 1 << 0);
+
+    // Visual RGB composites and NDSI keep Snow / Ice unmasked by default.
+    for id in [
+        "true_color",
+        "ndsi",
+        "false_color_nir",
+        "swir",
+        "swir_false_color",
+    ] {
+        assert_eq!(
+            scl.default_masked_bits_for_recipe(id),
+            779,
+            "recipe `{id}` must keep SCL=11 Snow unmasked"
+        );
+        assert_eq!(
+            landsat.default_masked_bits_for_recipe(id),
+            DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS,
+            "recipe `{id}` must keep Landsat Snow unmasked"
+        );
+        assert!(!recipe_masks_snow_by_default(id));
+    }
+
+    // Analytical scalar vegetation/water/burn indices mask Snow / Ice by default.
+    for id in [
+        "ndvi", "ndre", "ndmi", "evi", "savi", "msavi", "nbr", "dnbr", "ndwi",
+    ] {
+        let scl_bits = scl.default_masked_bits_for_recipe(id);
+        assert_eq!(
+            scl_bits, 2827,
+            "recipe `{id}` must mask SCL=11 Snow by default (779 | 2048 = 2827)"
+        );
+        assert!(scl.is_value_masked(11, scl_bits));
+        // Unclassified (7) and Thin Cirrus (10) stay opt-in (OFF by default).
+        assert!(!scl.is_value_masked(7, scl_bits));
+        assert!(!scl.is_value_masked(10, scl_bits));
+
+        let ls_bits = landsat.default_masked_bits_for_recipe(id);
+        assert_eq!(ls_bits, DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS | (1 << 5));
+        assert!(recipe_masks_snow_by_default(id));
+    }
+
+    // ProductRecipe::default_qa_mask_bits agrees with QaMaskSchema::default_masked_bits_for_recipe.
+    for recipe in builtin_product_recipes_ref() {
+        assert_eq!(
+            recipe.default_qa_mask_bits(&scl),
+            scl.default_masked_bits_for_recipe(&recipe.id),
+            "mismatch for recipe `{}`",
+            recipe.id
+        );
+    }
+
+    // Dilatable bits strip swath-border NoData / Fill (bit 0) while preserving clouds/snow.
+    assert_eq!(scl.dilatable_mask_bits(2827), 2827 & !1);
+    assert!(!scl.is_value_masked(0, scl.dilatable_mask_bits(2827)));
+    assert!(scl.is_value_masked(9, scl.dilatable_mask_bits(2827)));
+    assert!(scl.is_value_masked(11, scl.dilatable_mask_bits(2827)));
+    assert_eq!(
+        landsat.dilatable_mask_bits(DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS),
+        DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS & !1
+    );
+
+    // Dilation radius clamping.
+    assert_eq!(DEFAULT_QA_DILATION_PX, 1);
+    assert_eq!(MAX_QA_DILATION_PX, 2);
+    assert_eq!(clamp_qa_dilation_px(0), 0);
+    assert_eq!(clamp_qa_dilation_px(1), 1);
+    assert_eq!(clamp_qa_dilation_px(2), 2);
+    assert_eq!(clamp_qa_dilation_px(7), 2);
+}

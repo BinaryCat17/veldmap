@@ -1,10 +1,12 @@
-//! Lazy shared viewport-sized `R32Float` + `R8Uint` + `Rgba8UnormSrgb` scratch
-//! target pool ([`ScratchTargetPool`]) for screen-space Band Math, `QA`
-//! masking, and dual-epoch `TemporalDiff` / `TemporalCrossFade` passes.
+//! Lazy shared viewport-sized `R32Float` + `R8Uint` + `R8Unorm` +
+//! `Rgba8UnormSrgb` scratch target pool ([`ScratchTargetPool`]) for
+//! screen-space Band Math, tri-state `QA` masking, and dual-epoch
+//! `TemporalDiff` / `TemporalCrossFade` passes.
 //!
 //! Scratch targets strictly use `RENDER_ATTACHMENT | TEXTURE_BINDING` (never
 //! `TRANSIENT_ATTACHMENT`), are allocated lazily for the exact active
-//! [`ScratchDemand`] (`0..=4` `R32Float`, optional `R8Uint`, and `0..=2`
+//! [`ScratchDemand`] (`0..=4` `R32Float`, optional tri-state `R8Uint` QA mask,
+//! optional `R8Unorm` multi-scene Epoch A QA matte, and `0..=2`
 //! `Rgba8UnormSrgb`), and are released immediately when no scratch-using layer
 //! is visible.
 
@@ -24,8 +26,13 @@ pub(super) const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
 pub(crate) struct ScratchDemand {
     /// Maximum concurrent `R32Float` band targets required (`0..=4`).
     pub(crate) float_bands: usize,
-    /// Whether a boolean `R8Uint` QA mask target is required.
+    /// Whether a tri-state `R8Uint` QA mask target (`0` clear, `1` swath
+    /// nodata, `2` in-footprint masked) is required.
     pub(crate) needs_u8_mask: bool,
+    /// Whether a `1 B/px` `R8Unorm` Epoch A QA matte accumulation target is
+    /// required (strictly multi-scene Epoch A `TemporalDiff` with active QA;
+    /// single-scene Epoch A uses the zero-VRAM `-INFINITY` fast path).
+    pub(crate) needs_epoch_a_qa_matte: bool,
     /// Maximum concurrent `Rgba8UnormSrgb` scratch targets required (`0..=2`).
     pub(crate) rgba_targets: usize,
 }
@@ -35,6 +42,7 @@ impl ScratchDemand {
     pub(crate) const NONE: Self = Self {
         float_bands: 0,
         needs_u8_mask: false,
+        needs_epoch_a_qa_matte: false,
         rgba_targets: 0,
     };
 
@@ -42,6 +50,7 @@ impl ScratchDemand {
     pub(crate) const SINGLE_RGBA: Self = Self {
         float_bands: 0,
         needs_u8_mask: false,
+        needs_epoch_a_qa_matte: false,
         rgba_targets: 1,
     };
 
@@ -49,11 +58,12 @@ impl ScratchDemand {
     pub(crate) const DUAL_RGBA: Self = Self {
         float_bands: 0,
         needs_u8_mask: false,
+        needs_epoch_a_qa_matte: false,
         rgba_targets: 2,
     };
 
     /// Single-epoch Band Math scratch demand (`1..=4` `R32Float`, optional
-    /// boolean `R8Uint` mask, `1` `Rgba8UnormSrgb` when multi-scene).
+    /// tri-state `R8Uint` mask, `1` `Rgba8UnormSrgb` when multi-scene).
     pub(crate) const fn band_math(
         required_bands: usize,
         needs_u8_mask: bool,
@@ -67,16 +77,19 @@ impl ScratchDemand {
         Self {
             float_bands: fb,
             needs_u8_mask,
+            needs_epoch_a_qa_matte: false,
             rgba_targets: if multi_scene { 1 } else { 0 },
         }
     }
 
     /// Dual-epoch scalar diff scratch demand (`1..=3` input bands + `1`
-    /// Epoch A reduction slot = `<= 4` `R32Float`, optional boolean `R8Uint`
-    /// mask, `1` `Rgba8UnormSrgb` when Epoch B is multi-scene).
+    /// Epoch A reduction slot = `<= 4` `R32Float`, optional tri-state `R8Uint`
+    /// mask, optional `R8Unorm` Epoch A QA matte when Epoch A is multi-scene
+    /// with active QA, `1` `Rgba8UnormSrgb` when Epoch B is multi-scene).
     pub(crate) const fn temporal_diff(
         input_bands: usize,
         needs_u8_mask: bool,
+        multi_scene_a_qa: bool,
         multi_scene_b: bool,
     ) -> Self {
         let clamped = if input_bands < 1 {
@@ -89,6 +102,7 @@ impl ScratchDemand {
         Self {
             float_bands: clamped + 1,
             needs_u8_mask,
+            needs_epoch_a_qa_matte: multi_scene_a_qa,
             rgba_targets: if multi_scene_b { 1 } else { 0 },
         }
     }
@@ -100,13 +114,17 @@ impl ScratchDemand {
         Self {
             float_bands: 3,
             needs_u8_mask,
+            needs_epoch_a_qa_matte: false,
             rgba_targets: 2,
         }
     }
 
     /// Whether zero scratch targets of any kind are requested.
     pub(crate) const fn is_empty(self) -> bool {
-        self.float_bands == 0 && !self.needs_u8_mask && self.rgba_targets == 0
+        self.float_bands == 0
+            && !self.needs_u8_mask
+            && !self.needs_epoch_a_qa_matte
+            && self.rgba_targets == 0
     }
 
     /// Combine two demands into the shared pool capacity covering both.
@@ -118,6 +136,7 @@ impl ScratchDemand {
                 other.float_bands
             },
             needs_u8_mask: self.needs_u8_mask || other.needs_u8_mask,
+            needs_epoch_a_qa_matte: self.needs_epoch_a_qa_matte || other.needs_epoch_a_qa_matte,
             rgba_targets: if self.rgba_targets >= other.rgba_targets {
                 self.rgba_targets
             } else {
@@ -129,7 +148,8 @@ impl ScratchDemand {
 
 /// Compute exact VRAM bytes occupied by viewport offscreen + scratch targets
 /// (`OffscreenTarget` = `8 B/px`, each `R32Float` scratch = `4 B/px`, optional
-/// `R8Uint` mask = `1 B/px`, each `Rgba8UnormSrgb` scratch = `4 B/px`).
+/// tri-state `R8Uint` mask = `1 B/px`, optional `R8Unorm` Epoch A QA matte =
+/// `1 B/px`, each `Rgba8UnormSrgb` scratch = `4 B/px`).
 pub(crate) fn estimate_viewport_target_vram_bytes(
     width: u32,
     height: u32,
@@ -142,6 +162,7 @@ pub(crate) fn estimate_viewport_target_vram_bytes(
     let offscreen_bpp = 8usize; // Rgba8UnormSrgb (4) + Depth32Float (4)
     let scratch_bpp = demand.float_bands.min(4).saturating_mul(4)
         + usize::from(demand.needs_u8_mask)
+        + usize::from(demand.needs_epoch_a_qa_matte)
         + demand.rgba_targets.min(2).saturating_mul(4);
     pixels.saturating_mul(offscreen_bpp.saturating_add(scratch_bpp))
 }
@@ -151,6 +172,7 @@ struct AllocatedScratch {
     height: u32,
     float_views: Vec<wgpu::TextureView>,
     mask_view: Option<wgpu::TextureView>,
+    epoch_a_qa_matte_view: Option<wgpu::TextureView>,
     rgba_views: Vec<wgpu::TextureView>,
     composite_bind_group: Option<wgpu::BindGroup>,
     rgba_bind_group: Option<wgpu::BindGroup>,
@@ -166,19 +188,22 @@ impl AllocatedScratch {
         let pixels = (self.width as usize).saturating_mul(self.height as usize);
         let bpp = self.float_views.len().saturating_mul(4)
             + usize::from(self.mask_view.is_some())
+            + usize::from(self.epoch_a_qa_matte_view.is_some())
             + self.rgba_views.len().saturating_mul(4);
         pixels.saturating_mul(bpp)
     }
 }
 
 /// Lazily allocated shared viewport scratch targets (`0..=4` `R32Float`,
-/// optional boolean `R8Uint` QA mask, `0..=2` `Rgba8UnormSrgb`) plus immutable
-/// 1×1 dummy textures and the runtime quiet-NaN clear uniform buffer.
+/// optional tri-state `R8Uint` QA mask, optional `R8Unorm` multi-scene Epoch A
+/// QA matte, `0..=2` `Rgba8UnormSrgb`) plus immutable 1×1 dummy textures and
+/// the runtime quiet-NaN clear uniform buffer.
 pub(super) struct ScratchTargetPool {
     _nan_clear_buffer: wgpu::Buffer,
     nan_clear_bind_group: wgpu::BindGroup,
     dummy_float_view: wgpu::TextureView,
     dummy_mask_view: wgpu::TextureView,
+    dummy_epoch_a_qa_matte_view: wgpu::TextureView,
     dummy_rgba_view: wgpu::TextureView,
     allocated: Option<AllocatedScratch>,
 }
@@ -292,12 +317,20 @@ impl ScratchTargetPool {
             wgpu::TextureFormat::R32Float,
             &QUIET_NAN_BITS.to_ne_bytes(),
         );
-        // Boolean QA mask scratch: `0u` = clear / uncovered.
+        // Tri-state QA mask scratch: `0u` = clear / uncovered.
         let dummy_mask_view = create_dummy_1x1_view(
             device,
             queue,
             "scratch 1x1 dummy R8Uint",
             wgpu::TextureFormat::R8Uint,
+            &[0u8],
+        );
+        // Multi-scene Epoch A QA matte scratch: `0u8` (`0.0`) = unmasked.
+        let dummy_epoch_a_qa_matte_view = create_dummy_1x1_view(
+            device,
+            queue,
+            "scratch 1x1 dummy R8Unorm Epoch A QA matte",
+            wgpu::TextureFormat::R8Unorm,
             &[0u8],
         );
         let dummy_rgba_view = create_dummy_1x1_view(
@@ -313,6 +346,7 @@ impl ScratchTargetPool {
             nan_clear_bind_group,
             dummy_float_view,
             dummy_mask_view,
+            dummy_epoch_a_qa_matte_view,
             dummy_rgba_view,
             allocated: None,
         }
@@ -330,6 +364,7 @@ impl ScratchTargetPool {
     ) {
         let float_bands = demand.float_bands.min(4);
         let needs_mask = demand.needs_u8_mask;
+        let needs_epoch_a_qa_matte = demand.needs_epoch_a_qa_matte;
         let rgba_targets = demand.rgba_targets.min(2);
         if demand.is_empty() || width == 0 || height == 0 {
             self.allocated = None;
@@ -340,6 +375,7 @@ impl ScratchTargetPool {
             && cur.height == height
             && cur.float_views.len() == float_bands
             && cur.mask_view.is_some() == needs_mask
+            && cur.epoch_a_qa_matte_view.is_some() == needs_epoch_a_qa_matte
             && cur.rgba_views.len() == rgba_targets
         {
             return;
@@ -348,6 +384,7 @@ impl ScratchTargetPool {
         let normalized = ScratchDemand {
             float_bands,
             needs_u8_mask: needs_mask,
+            needs_epoch_a_qa_matte,
             rgba_targets,
         };
         self.allocated =
@@ -365,6 +402,7 @@ impl ScratchTargetPool {
         let ScratchDemand {
             float_bands,
             needs_u8_mask: needs_mask,
+            needs_epoch_a_qa_matte,
             rgba_targets,
         } = demand;
         let size = wgpu::Extent3d {
@@ -392,6 +430,15 @@ impl ScratchTargetPool {
             )
         });
 
+        let epoch_a_qa_matte_view = needs_epoch_a_qa_matte.then(|| {
+            create_scratch_view(
+                device,
+                "temporal-diff scratch R8Unorm Epoch A QA matte",
+                size,
+                wgpu::TextureFormat::R8Unorm,
+            )
+        });
+
         let rgba_labels = ["scratch Rgba8UnormSrgb [0]", "scratch Rgba8UnormSrgb [1]"];
         let rgba_views: Vec<wgpu::TextureView> = rgba_labels[..rgba_targets]
             .iter()
@@ -404,20 +451,25 @@ impl ScratchTargetPool {
             float_views.get(idx).unwrap_or(&self.dummy_float_view)
         };
         let mask_binding = mask_view.as_ref().unwrap_or(&self.dummy_mask_view);
-        let composite_bind_group = (float_bands > 0 || needs_mask).then(|| {
-            create_texture_views_bind_group(
-                device,
-                "band-math composite scratch textures bind group",
-                &pipelines.composite_scratch_layout,
-                &[
-                    view_for(0),
-                    view_for(1),
-                    view_for(2),
-                    view_for(3),
-                    mask_binding,
-                ],
-            )
-        });
+        let epoch_a_matte_binding = epoch_a_qa_matte_view
+            .as_ref()
+            .unwrap_or(&self.dummy_epoch_a_qa_matte_view);
+        let composite_bind_group =
+            (float_bands > 0 || needs_mask || needs_epoch_a_qa_matte).then(|| {
+                create_texture_views_bind_group(
+                    device,
+                    "band-math composite scratch textures bind group",
+                    &pipelines.composite_scratch_layout,
+                    &[
+                        view_for(0),
+                        view_for(1),
+                        view_for(2),
+                        view_for(3),
+                        mask_binding,
+                        epoch_a_matte_binding,
+                    ],
+                )
+            });
 
         let rgba_for = |idx: usize| -> &wgpu::TextureView {
             rgba_views.get(idx).unwrap_or(&self.dummy_rgba_view)
@@ -464,6 +516,7 @@ impl ScratchTargetPool {
             height,
             float_views,
             mask_view,
+            epoch_a_qa_matte_view,
             rgba_views,
             composite_bind_group,
             rgba_bind_group,
@@ -494,6 +547,12 @@ impl ScratchTargetPool {
 
     pub(super) fn mask_view(&self) -> Option<&wgpu::TextureView> {
         self.allocated.as_ref().and_then(|a| a.mask_view.as_ref())
+    }
+
+    pub(super) fn epoch_a_qa_matte_view(&self) -> Option<&wgpu::TextureView> {
+        self.allocated
+            .as_ref()
+            .and_then(|a| a.epoch_a_qa_matte_view.as_ref())
     }
 
     pub(super) fn rgba_views(&self) -> &[wgpu::TextureView] {

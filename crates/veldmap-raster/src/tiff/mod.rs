@@ -200,17 +200,18 @@ impl TiffSource {
                 resolve_band_index(base, spec.band)?;
                 Ok(())
             }
-            (BandKey::Index(_), PixelFormat::R8Uint | PixelFormat::R16Uint, 0) => {
+            (BandKey::Index(_), PixelFormat::R8Uint | PixelFormat::R16Uint, 0..=2) => {
                 resolve_band_index(base, spec.band)?;
                 if spec.is_scientific_u16() {
-                    if base.sample_type == SampleType::U16
+                    if spec.gutter == 0
+                        && base.sample_type == SampleType::U16
                         && base.photometric != Photometric::Palette
                     {
                         Ok(())
                     } else {
                         Err(RasterError::Decode(format!(
-                            "scientific R16Uint stream requires non-palette U16 source samples, got {:?} ({:?})",
-                            base.sample_type, base.photometric
+                            "scientific R16Uint stream requires gutter=0 and non-palette U16 source samples, got gutter={} {:?} ({:?})",
+                            spec.gutter, base.sample_type, base.photometric
                         )))
                     }
                 } else {

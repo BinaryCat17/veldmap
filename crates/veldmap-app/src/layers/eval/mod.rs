@@ -18,7 +18,7 @@ mod snapshot;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::domain::{DEFAULT_QA_DILATION_PX, QaMaskSchema, clamp_qa_dilation_px};
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
@@ -127,6 +127,59 @@ pub(crate) fn qa_maskable_nodata_for_source(
     schema.covers_nodata(nd, mask_bits).then_some(nd)
 }
 
+/// Expand `rect` by `pad` pixels on all four sides, clamped to `(width, height)`.
+#[inline]
+pub(crate) fn expand_pixel_rect(rect: PixelRect, pad: u32, width: u32, height: u32) -> PixelRect {
+    if rect.is_empty() || pad == 0 || width == 0 || height == 0 {
+        return rect;
+    }
+    let x0 = rect.x0.saturating_sub(pad);
+    let y0 = rect.y0.saturating_sub(pad);
+    let x1 = rect.x1().saturating_add(pad).min(width);
+    let y1 = rect.y1().saturating_add(pad).min(height);
+    PixelRect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
+
+/// Outcome of reading a single QA pixel inside [`QaMaskConfig::eval_neighborhood`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QaPixelSample {
+    Value(u32),
+    Nodata,
+    Unavailable,
+    Cancelled,
+}
+
+/// Evaluated native-resolution QA mask sample at a pixel plus optional
+/// `(2r+1)×(2r+1)` morphological cloud-edge dilation neighborhood.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QaEvalSample {
+    /// Center pixel raw QA class/bitfield value (kept for UI hover/inspect
+    /// provenance even when masked by a dilated cloud neighbor).
+    pub(crate) center_value: Option<u32>,
+    /// Raw QA value that caused masking (`Some(center)` if directly masked,
+    /// `Some(neighbor)` if masked via dilation, `None` if clear).
+    pub(crate) masked_by: Option<u32>,
+    /// `true` when the center QA pixel itself was unavailable (uncached/failed).
+    pub(crate) center_unavailable: bool,
+    /// `true` when the center pixel was available/clear, no cached neighbor
+    /// triggered dilation, and at least one in-bounds dilation neighbor was
+    /// unavailable (used by strict `ClickInspectSampler` to trigger batched
+    /// window fetches while `HoverSampler` stays best-effort on cached center).
+    pub(crate) neighbor_unavailable: bool,
+}
+
+impl QaEvalSample {
+    #[inline]
+    pub(crate) const fn is_masked(self) -> bool {
+        self.masked_by.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn any_unavailable(self) -> bool {
+        self.center_unavailable || self.neighbor_unavailable
+    }
+}
+
 /// Snapshot of `BandMath` data-driven QA cloud/fill mask settings shared across
 /// CPU cursor probing, off-UI-thread analytics, and Float32 GeoTIFF export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +187,8 @@ pub(crate) struct QaMaskConfig {
     pub(crate) schema: QaMaskSchema,
     pub(crate) enabled: bool,
     pub(crate) mask_bits: u32,
+    /// Native-resolution QA morphological dilation radius in QA pixels (`0..=2`).
+    pub(crate) dilate_radius_px: u8,
 }
 
 impl QaMaskConfig {
@@ -142,6 +197,7 @@ impl QaMaskConfig {
             schema: QaMaskSchema::sentinel2_scl(),
             enabled: false,
             mask_bits: 0,
+            dilate_radius_px: DEFAULT_QA_DILATION_PX,
         }
     }
 
@@ -150,12 +206,23 @@ impl QaMaskConfig {
             schema: style.qa_schema().clone(),
             enabled: style.qa_mask_enabled(),
             mask_bits: style.qa_mask_bits(),
+            dilate_radius_px: clamp_qa_dilation_px(style.qa_dilation_px()),
         }
     }
 
     #[inline]
     pub(crate) fn is_masked(&self, qa_value: u32) -> bool {
         self.enabled && self.schema.is_value_masked(qa_value, self.mask_bits)
+    }
+
+    /// Active native-resolution QA dilation radius in pixels (`0` when disabled).
+    #[inline]
+    pub(crate) const fn effective_dilation_px(&self) -> u8 {
+        if self.enabled {
+            clamp_qa_dilation_px(self.dilate_radius_px)
+        } else {
+            0
+        }
     }
 
     /// Return `Some(mask_bits)` when masking is active, or `None` when disabled.
@@ -165,6 +232,104 @@ impl QaMaskConfig {
         } else {
             None
         }
+    }
+
+    /// Evaluate QA masking at `(px, py)` on a `width × height` QA band with
+    /// native-resolution `(2r+1)×(2r+1)` morphological dilation matching
+    /// `band_math_mask.wgsl` pixel-for-pixel:
+    /// - Swath-border NoData / Fill (`swath_nodata_mask_bit`) masks the center
+    ///   pixel directly if enabled, and is **never** dilated into adjacent land.
+    /// - Unmasked nodata at center returns unmasked (matching GPU `discard;`).
+    /// - Returns `None` strictly if `sample_at` reports [`QaPixelSample::Cancelled`].
+    pub(crate) fn eval_neighborhood(
+        &self,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+        mut sample_at: impl FnMut(u32, u32) -> QaPixelSample,
+    ) -> Option<QaEvalSample> {
+        if px >= width || py >= height {
+            return Some(QaEvalSample::default());
+        }
+        let center = match sample_at(px, py) {
+            QaPixelSample::Cancelled => return None,
+            QaPixelSample::Unavailable => {
+                return Some(QaEvalSample {
+                    center_value: None,
+                    masked_by: None,
+                    center_unavailable: true,
+                    neighbor_unavailable: false,
+                });
+            }
+            QaPixelSample::Nodata => return Some(QaEvalSample::default()),
+            QaPixelSample::Value(v) => v,
+        };
+        if !self.enabled {
+            return Some(QaEvalSample {
+                center_value: Some(center),
+                masked_by: None,
+                center_unavailable: false,
+                neighbor_unavailable: false,
+            });
+        }
+        if self.schema.is_value_masked(center, self.mask_bits) {
+            return Some(QaEvalSample {
+                center_value: Some(center),
+                masked_by: Some(center),
+                center_unavailable: false,
+                neighbor_unavailable: false,
+            });
+        }
+
+        let radius = i32::from(clamp_qa_dilation_px(self.dilate_radius_px));
+        let dilate_bits = self.schema.dilatable_mask_bits(self.mask_bits);
+        if radius == 0 || dilate_bits == 0 {
+            return Some(QaEvalSample {
+                center_value: Some(center),
+                masked_by: None,
+                center_unavailable: false,
+                neighbor_unavailable: false,
+            });
+        }
+
+        let mut neighbor_unavailable = false;
+        for dy in -radius..=radius {
+            let ny = i64::from(py) + i64::from(dy);
+            if ny < 0 || ny >= i64::from(height) {
+                continue;
+            }
+            for dx in -radius..=radius {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = i64::from(px) + i64::from(dx);
+                if nx < 0 || nx >= i64::from(width) {
+                    continue;
+                }
+                match sample_at(nx as u32, ny as u32) {
+                    QaPixelSample::Cancelled => return None,
+                    QaPixelSample::Value(nv) if self.schema.is_value_masked(nv, dilate_bits) => {
+                        return Some(QaEvalSample {
+                            center_value: Some(center),
+                            masked_by: Some(nv),
+                            center_unavailable: false,
+                            neighbor_unavailable: false,
+                        });
+                    }
+                    QaPixelSample::Value(_) | QaPixelSample::Nodata => {}
+                    QaPixelSample::Unavailable => {
+                        neighbor_unavailable = true;
+                    }
+                }
+            }
+        }
+        Some(QaEvalSample {
+            center_value: Some(center),
+            masked_by: None,
+            center_unavailable: false,
+            neighbor_unavailable,
+        })
     }
 }
 
@@ -236,6 +401,33 @@ pub(crate) fn eval_scalar_from_samples(
         Some(v) => EvalPixelOutcome::Value(v),
         None => EvalPixelOutcome::Nodata,
     }
+}
+
+/// Canonical `CompiledBandExpr` + dilated [`QaEvalSample`] evaluation helper.
+#[inline]
+pub(crate) fn eval_scalar_from_qa_eval(
+    expr: Option<&CompiledBandExpr>,
+    band_values: &[Option<f64>],
+    has_unavailable_band: bool,
+    qa_eval: QaEvalSample,
+    qa_mask: &QaMaskConfig,
+) -> EvalPixelOutcome {
+    if qa_mask.enabled {
+        if let Some(masked_val) = qa_eval.masked_by {
+            return EvalPixelOutcome::QaMasked(Some(masked_val));
+        }
+        if qa_eval.center_unavailable {
+            return EvalPixelOutcome::Unavailable;
+        }
+    }
+    eval_scalar_from_samples(
+        expr,
+        band_values,
+        has_unavailable_band,
+        None,
+        false,
+        qa_mask,
+    )
 }
 
 /// Canonical dual-epoch scalar delta evaluation honoring [`DiffSign`]
@@ -727,6 +919,8 @@ impl PreparedScalarEvaluator {
         if self.qa_mask.enabled
             && let Some(qa_band) = self.qa.as_mut()
         {
+            let pad = u32::from(self.qa_mask.effective_dilation_px());
+            let (qa_w, qa_h) = (qa_band.width(), qa_band.height());
             let mapped: Vec<PixelRect> = ref_rects
                 .iter()
                 .filter_map(|&r| {
@@ -738,6 +932,7 @@ impl PreparedScalarEvaluator {
                         qa_band,
                         self.qa_affine,
                     )
+                    .map(|mr| expand_pixel_rect(mr, pad, qa_w, qa_h))
                 })
                 .collect();
             self.qa_reader
@@ -840,6 +1035,8 @@ impl PreparedScalarEvaluator {
         if self.qa_mask.enabled
             && let Some(qa_band) = self.qa.as_mut()
         {
+            let pad = u32::from(self.qa_mask.effective_dilation_px());
+            let (qa_w, qa_h) = (qa_band.width(), qa_band.height());
             let mapped = map_ref_rect_to_band_rect(
                 slice_rect,
                 &self.out_frame,
@@ -847,7 +1044,8 @@ impl PreparedScalarEvaluator {
                 self.out_h,
                 qa_band,
                 self.qa_affine,
-            );
+            )
+            .map(|mr| expand_pixel_rect(mr, pad, qa_w, qa_h));
             let monotonic_y = self
                 .qa_affine
                 .is_some_and(|m| m[4] > 0.0 && m[3].abs() < 1e-9);
@@ -887,10 +1085,10 @@ impl PreparedScalarEvaluator {
         scratch: &mut Vec<Option<f64>>,
     ) -> EvalPixelOutcome {
         let (px, py) = pixel;
-        let qa_value = if self.qa_mask.enabled
+        let qa_eval = if self.qa_mask.enabled
             && let Some(qa_band) = self.qa.as_ref()
         {
-            map_ref_pixel_to_band(
+            if let Some((sx, sy)) = map_ref_pixel_to_band(
                 px,
                 py,
                 &self.out_frame,
@@ -898,13 +1096,21 @@ impl PreparedScalarEvaluator {
                 self.out_h,
                 qa_band,
                 self.qa_affine,
-            )
-            .and_then(|(sx, sy)| {
-                self.qa_reader
-                    .sample_qa_value(sx, sy, qa_band.qa_maskable_nodata)
-            })
+            ) {
+                let maskable_nd = qa_band.qa_maskable_nodata;
+                self.qa_mask
+                    .eval_neighborhood(sx, sy, qa_band.width(), qa_band.height(), |nx, ny| {
+                        match self.qa_reader.sample_qa_value(nx, ny, maskable_nd) {
+                            Some(v) => QaPixelSample::Value(v),
+                            None => QaPixelSample::Nodata,
+                        }
+                    })
+                    .unwrap_or_default()
+            } else {
+                QaEvalSample::default()
+            }
         } else {
-            None
+            QaEvalSample::default()
         };
         scratch.clear();
         for slot in &mut self.slots {
@@ -945,14 +1151,7 @@ impl PreparedScalarEvaluator {
             };
             scratch.push(val);
         }
-        eval_scalar_from_samples(
-            self.expr.as_ref(),
-            scratch,
-            false,
-            qa_value,
-            false,
-            &self.qa_mask,
-        )
+        eval_scalar_from_qa_eval(self.expr.as_ref(), scratch, false, qa_eval, &self.qa_mask)
     }
 }
 
@@ -1432,5 +1631,437 @@ impl ScalarEvalSpec {
                 Self::from_band_set(bands, qa.as_deref(), style, &band_remotes, qa_remote)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::expr::BandExpr;
+    use veldmap_core::geo::Projection;
+    use veldmap_core::sync::CancelToken;
+    use veldmap_core::tile::{SourceFingerprint, SourceId, TileStreamSpec};
+    use veldmap_raster::{
+        BandSample, PrefetchPlan, RasterDescription, RasterSource, RegionChunk, RegionChunkValues,
+        TwoLaneDecodePool, TwoLaneDecodePoolConfig,
+    };
+
+    use crate::gpu_tiles::PendingUploads;
+    use crate::layers::runtime::{OverlayRuntime, OverlayRuntimeDeps};
+
+    struct ChunkedTestSource {
+        fp: SourceFingerprint,
+        desc: RasterDescription,
+        chunk_w: u32,
+        chunk_h: u32,
+        data: ChunkedTestData,
+    }
+
+    enum ChunkedTestData {
+        ConstF64(f64),
+        CategoricalU8(Vec<u8>),
+    }
+
+    impl ChunkedTestSource {
+        fn empty_desc(width: u32, height: u32) -> RasterDescription {
+            RasterDescription {
+                width,
+                height,
+                bands: Vec::new(),
+                ties: Vec::new(),
+                placement: None,
+                geographic_crs: None,
+                vertical_datum: None,
+                vertical_units: None,
+                vertical_units_explicit: false,
+                binding_trouble: None,
+                levels: Vec::new(),
+            }
+        }
+
+        fn new_f64(id: u8, w: u32, h: u32, chunk_w: u32, chunk_h: u32, val: f64) -> Self {
+            Self {
+                fp: SourceFingerprint::from_digest([id; 32]),
+                desc: Self::empty_desc(w, h),
+                chunk_w,
+                chunk_h,
+                data: ChunkedTestData::ConstF64(val),
+            }
+        }
+
+        fn new_u8(id: u8, w: u32, h: u32, chunk_w: u32, chunk_h: u32, grid: Vec<u8>) -> Self {
+            Self {
+                fp: SourceFingerprint::from_digest([id; 32]),
+                desc: Self::empty_desc(w, h),
+                chunk_w,
+                chunk_h,
+                data: ChunkedTestData::CategoricalU8(grid),
+            }
+        }
+
+        fn chunk_rect(&self, idx: u32) -> PixelRect {
+            let cols = self.desc.width.div_ceil(self.chunk_w);
+            let cx = idx % cols;
+            let cy = idx / cols;
+            let x0 = cx * self.chunk_w;
+            let y0 = cy * self.chunk_h;
+            let cw = self.chunk_w.min(self.desc.width.saturating_sub(x0));
+            let ch = self.chunk_h.min(self.desc.height.saturating_sub(y0));
+            PixelRect::new(x0, y0, cw, ch)
+        }
+    }
+
+    impl RasterSource for ChunkedTestSource {
+        fn fingerprint(&self) -> SourceFingerprint {
+            self.fp
+        }
+
+        fn source_id(&self) -> SourceId {
+            SourceId::from_fingerprint(&self.fp)
+        }
+
+        fn description(&self) -> &RasterDescription {
+            &self.desc
+        }
+
+        fn pass_peak_bytes(&self, _spec: TileStreamSpec) -> u64 {
+            1024
+        }
+
+        fn produce_pass(
+            &self,
+            _spec: TileStreamSpec,
+            _ctx: &DecodeContext<'_>,
+            _emit: veldmap_raster::TileEmit<'_>,
+        ) -> Result<(), RasterError> {
+            Ok(())
+        }
+
+        fn sample_band(
+            &self,
+            _spec: TileStreamSpec,
+            px: u32,
+            py: u32,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<BandSample, RasterError> {
+            if px >= self.desc.width || py >= self.desc.height {
+                return Ok(BandSample::Nodata);
+            }
+            match &self.data {
+                ChunkedTestData::ConstF64(v) => Ok(BandSample::Scalar {
+                    raw: *v,
+                    physical: *v,
+                }),
+                ChunkedTestData::CategoricalU8(grid) => Ok(BandSample::Categorical(u32::from(
+                    grid[(py * self.desc.width + px) as usize],
+                ))),
+            }
+        }
+
+        fn plan_region_chunks(
+            &self,
+            _spec: TileStreamSpec,
+            rect: PixelRect,
+        ) -> Result<Vec<RegionChunkPlan>, RasterError> {
+            let cols = self.desc.width.div_ceil(self.chunk_w);
+            let rows = self.desc.height.div_ceil(self.chunk_h);
+            let mut out = Vec::new();
+            for cy in 0..rows {
+                for cx in 0..cols {
+                    let chunk_index = cy * cols + cx;
+                    let cr = self.chunk_rect(chunk_index);
+                    if cr.x0 < rect.x1()
+                        && cr.x1() > rect.x0
+                        && cr.y0 < rect.y1()
+                        && cr.y1() > rect.y0
+                    {
+                        out.push(RegionChunkPlan {
+                            chunk_index,
+                            rect: cr,
+                            prefetch: PrefetchPlan::None,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn read_region_chunk(
+            &self,
+            _spec: TileStreamSpec,
+            chunk_index: u32,
+            _cache_policy: ChunkCachePolicy,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<RegionChunk, RasterError> {
+            let rect = self.chunk_rect(chunk_index);
+            let values = match &self.data {
+                ChunkedTestData::ConstF64(v) => {
+                    RegionChunkValues::ScalarF64(vec![*v; (rect.width * rect.height) as usize])
+                }
+                ChunkedTestData::CategoricalU8(grid) => {
+                    let mut buf = Vec::with_capacity((rect.width * rect.height) as usize);
+                    for dy in 0..rect.height {
+                        for dx in 0..rect.width {
+                            let sx = rect.x0 + dx;
+                            let sy = rect.y0 + dy;
+                            buf.push(u16::from(grid[(sy * self.desc.width + sx) as usize]));
+                        }
+                    }
+                    RegionChunkValues::CategoricalU16 {
+                        values: buf,
+                        nodata: Some(0),
+                        is_sparse: false,
+                    }
+                }
+            };
+            Ok(RegionChunk {
+                chunk_index,
+                rect,
+                values,
+            })
+        }
+    }
+
+    /// Pure reference mirror of `band_math_mask.wgsl`'s native `level == 0`
+    /// dilation logic on a `w × h` categorical QA grid.
+    fn gpu_mask_reference(
+        grid: &[u8],
+        (w, h): (u32, u32),
+        (px, py): (u32, u32),
+        cfg: &QaMaskConfig,
+    ) -> bool {
+        let idx = |x: u32, y: u32| -> u32 { u32::from(grid[(y * w + x) as usize]) };
+        let dilate_bits = cfg.schema.dilatable_mask_bits(cfg.mask_bits);
+        let raw = idx(px, py);
+        if cfg.schema.is_value_masked(raw, dilate_bits)
+            || cfg.schema.is_value_masked(raw, cfg.mask_bits)
+        {
+            return true;
+        }
+        let r = i32::from(cfg.effective_dilation_px());
+        if r > 0 && dilate_bits != 0 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (i64::from(px) + i64::from(dx)).clamp(0, i64::from(w - 1)) as u32;
+                    let ny = (i64::from(py) + i64::from(dy)).clamp(0, i64::from(h - 1)) as u32;
+                    if cfg.schema.is_value_masked(idx(nx, ny), dilate_bits) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn cpu_qa_dilation_matches_gpu_reference_across_radii_and_chunk_boundaries() {
+        // 32x16 QA grid with two 16x16 tiled chunks so the vertical chunk seam sits at x = 15 | 16:
+        // - Upper right (x >= 16, y < 8): Cloud High (SCL = 9) starting right on seam x = 16
+        // - Lower right (x >= 16, y >= 8): Swath NoData (SCL = 0) starting right on seam x = 16
+        // - Left half (x < 16): Clear Vegetation (SCL = 4), with one isolated Snow pixel (SCL = 11) at (5, 5)
+        let (w, h) = (32u32, 16u32);
+        let mut scl_grid = vec![4u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 16..w {
+                scl_grid[(y * w + x) as usize] = if y < 8 { 9 } else { 0 };
+            }
+        }
+        scl_grid[(5 * w + 5) as usize] = 11;
+
+        let schema = QaMaskSchema::sentinel2_scl();
+        let mask_bits = schema.default_masked_bits_for_recipe("ndvi"); // 2827 (masks 0,1,3,8,9,11)
+
+        // 1. Exhaustive pixel-for-pixel parity between `QaMaskConfig::eval_neighborhood`
+        //    and the GPU `band_math_mask.wgsl` reference for radii 0, 1, and 2.
+        for radius in 0..=2u8 {
+            let cfg = QaMaskConfig {
+                schema: schema.clone(),
+                enabled: true,
+                mask_bits,
+                dilate_radius_px: radius,
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let cpu_eval = cfg
+                        .eval_neighborhood(x, y, w, h, |nx, ny| {
+                            QaPixelSample::Value(u32::from(scl_grid[(ny * w + nx) as usize]))
+                        })
+                        .expect("not cancelled");
+                    let gpu_masked = gpu_mask_reference(&scl_grid, (w, h), (x, y), &cfg);
+                    assert_eq!(
+                        cpu_eval.is_masked(),
+                        gpu_masked,
+                        "CPU/GPU QA dilation mismatch at ({x}, {y}) radius={radius}"
+                    );
+                    assert_eq!(
+                        cpu_eval.center_value,
+                        Some(u32::from(scl_grid[(y * w + x) as usize])),
+                        "center_value must preserve raw center QA class at ({x}, {y})"
+                    );
+                }
+            }
+            // Verify SCL=0 swath border NEVER dilates into (15, 12) at any radius!
+            let adj_nodata = cfg
+                .eval_neighborhood(15, 12, w, h, |nx, ny| {
+                    QaPixelSample::Value(u32::from(scl_grid[(ny * w + nx) as usize]))
+                })
+                .expect("not cancelled");
+            assert!(
+                !adj_nodata.is_masked(),
+                "SCL=0 swath edge must never dilate into land at radius={radius}"
+            );
+            // Verify SCL=9 cloud at (16, 2) dilates to (15, 2) for r>=1 and (14, 2) for r>=2.
+            let adj1 = cfg
+                .eval_neighborhood(15, 2, w, h, |nx, ny| {
+                    QaPixelSample::Value(u32::from(scl_grid[(ny * w + nx) as usize]))
+                })
+                .expect("not cancelled");
+            assert_eq!(adj1.is_masked(), radius >= 1);
+            let adj2 = cfg
+                .eval_neighborhood(14, 2, w, h, |nx, ny| {
+                    QaPixelSample::Value(u32::from(scl_grid[(ny * w + nx) as usize]))
+                })
+                .expect("not cancelled");
+            assert_eq!(adj2.is_masked(), radius >= 2);
+        }
+
+        // 2. End-to-end `PreparedScalarEvaluator` cross-chunk dilation parity:
+        //    decoding ONLY left-chunk ref_rect `x: 0..16` must still expand the QA rect
+        //    by `pad = 2` into right chunk `x: 16..18` so pixels `14..16` see SCL=9 cloud
+        //    while pixels `14..16` in lower half stay clear next to SCL=0 swath border!
+        let budget = MemoryBudget::default();
+        let shutdown = CancelToken::new();
+        let pool = TwoLaneDecodePool::spawn(
+            TwoLaneDecodePoolConfig::from_budget(&budget),
+            shutdown.clone(),
+        );
+        let pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+        let done_tx = pending.sender().expect("done_tx");
+        let runtime = Arc::new(OverlayRuntime::new(OverlayRuntimeDeps {
+            budget,
+            disk_cache: None,
+            tile_writer: None,
+            net: None,
+            cog_header_cache: None,
+            fast_pool: pool.fast_handle(),
+            bulk_pool: pool.bulk_handle(),
+            remote_pool: pool.fast_handle(),
+            done_tx,
+            wakeup: Arc::new(|| {}),
+            shutdown: shutdown.clone(),
+        }));
+        let eval_ctx = EvalRuntimeCtx {
+            runtime: Arc::clone(&runtime),
+            workspace_epoch: 1,
+            flight_cache: veldmap_net::StacItemFlightCache::new(),
+        };
+        let cancel = CancelToken::new();
+        let ctx = runtime.decode_context(&cancel);
+
+        let frame = Arc::new(
+            Frame::from_pixel_affine(
+                Projection::from_epsg(32637).expect("utm37"),
+                [20.0, 0.0, 500_000.0, 0.0, -20.0, 5_200_000.0],
+                w,
+                h,
+            )
+            .expect("frame"),
+        );
+        let nir_src: Arc<dyn RasterSource> =
+            Arc::new(ChunkedTestSource::new_f64(1, w, h, 16, 16, 0.8));
+        let red_src: Arc<dyn RasterSource> =
+            Arc::new(ChunkedTestSource::new_f64(2, w, h, 16, 16, 0.2));
+        let scl_src: Arc<dyn RasterSource> =
+            Arc::new(ChunkedTestSource::new_u8(3, w, h, 16, 16, scl_grid.clone()));
+
+        let ndvi = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+        let qa_mask = QaMaskConfig {
+            schema: schema.clone(),
+            enabled: true,
+            mask_bits,
+            dilate_radius_px: 2,
+        };
+        let nir_spec = BandInputSpec::from_source(
+            nir_src,
+            Arc::clone(&frame),
+            BandKey::Index(0),
+            PixelFormat::R32Float,
+            None,
+            NodataOverride::Source,
+            None,
+            None,
+        );
+        let spec = ScalarEvalSpec::BandMath {
+            expr: Box::new(ndvi),
+            diff_sign: DiffSign::PostMinusPre,
+            formula_label: "NDVI".to_owned(),
+            output_unit: None,
+            bands: vec![
+                EvalBandInput::Single(Box::new(nir_spec.clone())),
+                EvalBandInput::Single(Box::new(BandInputSpec::from_source(
+                    red_src,
+                    Arc::clone(&frame),
+                    BandKey::Index(0),
+                    PixelFormat::R32Float,
+                    None,
+                    NodataOverride::Source,
+                    None,
+                    None,
+                ))),
+            ],
+            canonical_band_idx: 0,
+            canonical_ref: Box::new(nir_spec),
+            qa: Some(Box::new(BandInputSpec::from_source(
+                scl_src,
+                Arc::clone(&frame),
+                BandKey::Index(0),
+                PixelFormat::R8Uint,
+                Some((&schema, mask_bits)),
+                NodataOverride::Source,
+                None,
+                None,
+            ))),
+            qa_mask,
+        };
+
+        let mut evaluator = PreparedScalarEvaluator::new(spec, Arc::clone(&frame), w, h, true);
+        evaluator
+            .update_for_rects(
+                &eval_ctx,
+                &[PixelRect::new(0, 0, 16, 16)],
+                ChunkCachePolicy::ReadWrite,
+                &ctx,
+            )
+            .expect("update_for_rects");
+
+        let mut scratch = Vec::new();
+        for y in 0..h {
+            for x in 0..16u32 {
+                let outcome = evaluator.eval_pixel((x, y), &mut scratch);
+                let qa_ref_cfg = QaMaskConfig {
+                    schema: schema.clone(),
+                    enabled: true,
+                    mask_bits,
+                    dilate_radius_px: 2,
+                };
+                let expected_masked = gpu_mask_reference(&scl_grid, (w, h), (x, y), &qa_ref_cfg);
+                if expected_masked {
+                    assert!(
+                        matches!(outcome, EvalPixelOutcome::QaMasked(_)),
+                        "PreparedScalarEvaluator expected QaMasked at ({x}, {y}), got {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, EvalPixelOutcome::Value(v) if (v - 0.6).abs() < 1e-6),
+                        "PreparedScalarEvaluator expected NDVI=0.6 at ({x}, {y}), got {outcome:?}"
+                    );
+                }
+            }
+        }
+        shutdown.cancel();
     }
 }

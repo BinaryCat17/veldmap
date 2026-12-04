@@ -17,8 +17,8 @@ use veldmap_raster::{
 
 use super::super::LayerId;
 use super::super::eval::{
-    EvalRuntimeCtx, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
-    open_dem_mosaic_geocell_url,
+    EvalRuntimeCtx, QaEvalSample, QaMaskConfig, QaPixelSample, RemoteRetryFailure,
+    expand_pixel_rect, frame_pixel_at, gather_3x3_window, open_dem_mosaic_geocell_url,
 };
 use super::super::mosaic::SceneProvenance;
 use super::super::runtime::OverlayRuntime;
@@ -27,7 +27,8 @@ use super::resolve::resolve_all_layer_probes;
 use super::sample::{
     ProbeBandInput, ProbeSampler, ProbeStep, TerrainJobSource, TerrainWindowOutcome,
     build_layer_probe_job, eval_layer_probe_job, eval_open_terrain, is_lossless_in_chunk_cache,
-    sample_local_terrain_3x3, sample_terrain_3x3_via_sample_band,
+    sample_local_terrain_3x3, sample_qa_neighborhood_via_sample_band,
+    sample_terrain_3x3_via_sample_band,
 };
 use super::{CursorReadout, CursorReadoutValue, CursorSwipeFilter};
 
@@ -264,6 +265,77 @@ impl ClickInspectSampler<'_> {
 impl ProbeSampler for ClickInspectSampler<'_> {
     fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample> {
         probe_band_on_click(self.eval_ctx, input, self.cancel)
+    }
+
+    fn sample_qa_neighborhood(
+        &mut self,
+        input: &mut ProbeBandInput,
+        qa_mask: &QaMaskConfig,
+    ) -> ProbeStep<QaEvalSample> {
+        if self.cancel.is_cancelled() {
+            return ProbeStep::Cancelled;
+        }
+        let Some((px, py)) = input.pixel else {
+            return ProbeStep::Ok(QaEvalSample::default());
+        };
+        if !input.managed.source.is_remote() {
+            return sample_qa_neighborhood_via_sample_band(
+                self.eval_ctx.runtime(),
+                input,
+                qa_mask,
+                self.cancel,
+            );
+        }
+        if is_lossless_in_chunk_cache(input) {
+            match sample_qa_neighborhood_via_sample_band(
+                self.eval_ctx.runtime(),
+                input,
+                qa_mask,
+                self.cancel,
+            ) {
+                ProbeStep::Cancelled => return ProbeStep::Cancelled,
+                ProbeStep::Ok(eval) if !eval.any_unavailable() => return ProbeStep::Ok(eval),
+                ProbeStep::Ok(_) => {}
+            }
+        }
+        let (w, h) = (input.managed.width(), input.managed.height());
+        let pad = u32::from(qa_mask.effective_dilation_px());
+        let rect = expand_pixel_rect(PixelRect::new(px, py, 1, 1), pad, w, h);
+        let ctx = self
+            .eval_ctx
+            .runtime()
+            .decode_context_with_nodata(self.cancel, input.managed.nodata_override);
+        let chunks = match input.managed.read_region_chunks_with_retry(
+            self.eval_ctx,
+            rect,
+            ChunkCachePolicy::ReadWrite,
+            &ctx,
+        ) {
+            Ok(chunks) if chunks.is_empty() => return ProbeStep::Ok(QaEvalSample::default()),
+            Ok(chunks) => chunks,
+            Err(RemoteRetryFailure::Cancelled) => return ProbeStep::Cancelled,
+            Err(RemoteRetryFailure::Failed(_)) => {
+                return ProbeStep::Ok(QaEvalSample {
+                    center_value: None,
+                    masked_by: None,
+                    center_unavailable: true,
+                    neighbor_unavailable: false,
+                });
+            }
+        };
+        let maskable_nd = input.qa_maskable_nodata;
+        let eval = qa_mask
+            .eval_neighborhood(px, py, w, h, |nx, ny| {
+                let Some(chunk) = chunks.iter().find(|c| c.rect.contains(nx, ny)) else {
+                    return QaPixelSample::Nodata;
+                };
+                match chunk.sample_u16_raw(nx, ny).map(u32::from).or(maskable_nd) {
+                    Some(v) => QaPixelSample::Value(v),
+                    None => QaPixelSample::Nodata,
+                }
+            })
+            .unwrap_or_default();
+        ProbeStep::Ok(eval)
     }
 
     fn sample_terrain(

@@ -152,7 +152,9 @@ impl OverlayManager {
                 | CatalogMosaicEdit::SetMaxCloudCover(_)
                 | CatalogMosaicEdit::SetCompareMode(_)
                 | CatalogMosaicEdit::BandMath(
-                    BandMathEdit::SetQaMaskEnabled(_) | BandMathEdit::SetQaMaskBits(_)
+                    BandMathEdit::SetQaMaskEnabled(_)
+                        | BandMathEdit::SetQaMaskBits(_)
+                        | BandMathEdit::SetQaDilationPx(_)
                 )
         );
         let (changed, disabled_qa) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {

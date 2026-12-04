@@ -51,6 +51,10 @@ fn sample_band_math_summary(diff_sign: DiffSign) -> BandMathSummary {
         qa_schema: veldmap_core::domain::QaMaskSchema::sentinel2_scl(),
         qa_mask_enabled: true,
         qa_mask_bits: 1 << 9,
+        qa_default_mask_bits: veldmap_core::domain::QaMaskSchema::sentinel2_scl()
+            .default_masked_bits_for_recipe("ndvi"),
+        qa_snow_user_overridden: false,
+        qa_dilation_px: 1,
         inputs: Vec::new(),
         qa_label: None,
         unit_warning: None,

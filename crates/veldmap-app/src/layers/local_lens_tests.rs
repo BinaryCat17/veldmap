@@ -172,6 +172,7 @@ fn product_recipe_diff_scales_apply_to_catalog_mosaic_and_timeline() {
             opacity: 1.0,
             max_cloud_cover: 50.0,
             qa_mask_enabled: true,
+            qa_snow_user_overridden: None,
             compare: crate::layers::CatalogMosaicCompareMode::Single,
             style: None,
             diff_style: None,

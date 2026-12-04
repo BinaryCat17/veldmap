@@ -422,6 +422,7 @@ impl OverlayLayer {
                     max_cloud_cover: cm.max_cloud_cover(),
                     compare: Some(cm.compare()),
                     style: Some(cm.band_math_style().to_spec()),
+                    qa_snow_user_overridden: Some(cm.qa_snow_user_overridden()),
                     diff: SavedDiffStyle::from_domain(cm.diff_style()),
                 },
             ))),

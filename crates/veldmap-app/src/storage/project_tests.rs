@@ -132,6 +132,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                 qa_schema: QaMaskSchema::sentinel2_scl(),
                 qa_mask_enabled: false,
                 qa_mask_bits: 0,
+                qa_dilation_px: 1,
             },
         })));
     proj.open_vectors.push(SavedVectorEntry {

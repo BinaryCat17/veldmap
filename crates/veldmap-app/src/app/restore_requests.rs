@@ -196,6 +196,7 @@ pub(super) fn build_layer_open_spec(
                 opacity: e.opacity,
                 max_cloud_cover: e.max_cloud_cover,
                 qa_mask_enabled,
+                qa_snow_user_overridden: e.qa_snow_user_overridden,
                 compare: e.compare(),
                 style,
                 diff_style: Some(e.diff_style()),

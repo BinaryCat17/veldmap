@@ -86,6 +86,9 @@ pub(super) enum BandMathCompositeMode {
     /// 3-band display-encoded sRGB input composite (converts sRGB -> linear
     /// before writing into `Rgba8UnormSrgb` so 8-bit sRGB bands don't double-brighten).
     RgbCompositeSrgbInput = 2,
+    /// Multi-scene scalar bake into `rgba_scratch[0]` (discards QA-masked pixels
+    /// while companion `fs_composite_qa_matte` marks sentinel alpha `128 / 255`).
+    ScalarExprBake = 3,
 }
 
 impl BandMathCompositeMode {
@@ -242,7 +245,11 @@ pub(super) struct ScratchMaskPatchUniform {
     pub(super) qa_mask_bits: u32,
     pub(super) has_nodata: u32,
     pub(super) nodata_value: u32,
-    pub(super) dilate_mask: u32,
+    pub(super) dilate_radius_px: u32,
+    pub(super) dilate_mask_bits: u32,
+    pub(super) gutter: u32,
+    pub(super) valid_w: u32,
+    pub(super) valid_h: u32,
 }
 
 #[repr(C)]
@@ -263,7 +270,7 @@ pub(super) struct BandMathReduceUniform {
     pub(super) consts: [[f32; 4]; VM_CONST_VEC4_COUNT],
     pub(super) op_len: u32,
     pub(super) mask_enabled: u32,
-    pub(super) _pad0: u32,
+    pub(super) qa_masked_bits: u32,
     pub(super) _pad1: u32,
 }
 
@@ -282,6 +289,10 @@ pub(super) struct BandMathCompositeUniform {
     pub(super) mask_enabled: u32,
     pub(super) diff_slot: u32,
     pub(super) diff_sign: u32,
+    pub(super) epoch_a_matte_enabled: u32,
+    pub(super) rgb_shoulder_enabled: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
 }
 
 #[repr(C)]
@@ -290,7 +301,7 @@ pub(super) struct ScratchPresentUniform {
     pub(super) mode: u32,
     pub(super) opacity: f32,
     pub(super) blend_t: f32,
-    pub(super) _pad0: u32,
+    pub(super) qa_matte_sentinel: u32,
 }
 
 /// Rust-side WGSL uniform struct layout descriptor computed directly from
@@ -540,7 +551,7 @@ define_uniforms! {
             nodata_u32 => 40,
         },
         ScratchMask => ScratchMaskPatchUniform (
-            48,
+            64,
             "scratch QA mask patch dynamic uniform layout",
             "arena scratch QA mask dynamic uniform bind group"
         ) {
@@ -550,7 +561,11 @@ define_uniforms! {
             qa_mask_bits => 32,
             has_nodata => 36,
             nodata_value => 40,
-            dilate_mask => 44,
+            dilate_radius_px => 44,
+            dilate_mask_bits => 48,
+            gutter => 52,
+            valid_w => 56,
+            valid_h => 60,
         },
         ScratchMrt => ScratchMrtPatchUniform (
             176,
@@ -565,7 +580,7 @@ define_uniforms! {
             nodata_values => 160,
         },
         BandMathComposite => BandMathCompositeUniform (
-            256,
+            272,
             "band-math composite dynamic uniform layout",
             "arena band-math composite dynamic uniform bind group"
         ) {
@@ -581,6 +596,8 @@ define_uniforms! {
             mask_enabled => 244,
             diff_slot => 248,
             diff_sign => 252,
+            epoch_a_matte_enabled => 256,
+            rgb_shoulder_enabled => 260,
         },
         BandMathReduce => BandMathReduceUniform (
             208,
@@ -591,6 +608,7 @@ define_uniforms! {
             consts => 128,
             op_len => 192,
             mask_enabled => 196,
+            qa_masked_bits => 200,
         },
         ScratchPresent => ScratchPresentUniform (
             16,
@@ -600,6 +618,7 @@ define_uniforms! {
             mode => 0,
             opacity => 4,
             blend_t => 8,
+            qa_matte_sentinel => 12,
         },
     }
 }

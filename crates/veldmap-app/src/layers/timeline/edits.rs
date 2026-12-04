@@ -144,10 +144,11 @@ impl TimelineLayerData {
                     n,
                     self.qa_mask_enabled() && (qa_a.is_some() || qa_b.is_some()),
                     false,
+                    false,
                 )
             }
             Some(ReadyComparePair::ScalarDiffSingle) => {
-                ScratchDemand::temporal_diff(1, false, false)
+                ScratchDemand::temporal_diff(1, false, false, false)
             }
             Some(ReadyComparePair::CrossFadeBandSet { qa_a, qa_b }) => {
                 ScratchDemand::band_math_rgb_cross_fade(

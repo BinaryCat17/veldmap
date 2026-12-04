@@ -17,14 +17,15 @@ use super::super::uniforms::{
 use super::band_math::{
     CompositeUniformSpec, PreparedBandMathScene, bake_band_scenes_to_rgba_slot,
     push_present_uniform, push_scene_bake_uniforms, push_scenes_composite_or_bake_uniforms,
-    push_visible_band_scenes, record_single_or_bake_rgba0_scenes,
+    push_visible_band_scenes, record_single_or_bake_rgba0_scenes, should_enable_rgb_shoulder,
 };
 use super::dem_mosaic::record_display_scratch_slot;
 use super::direct::push_display_patch_uniforms;
 use super::mesh::OverlayMeshPool;
 use super::scratch_epoch::{
     BandMathUniformCtx, PreparedBandEpoch, ScratchPassCtx, begin_color_only_pass,
-    clear_float_scratch_to_nan, color_load_attachment, record_band_epoch_scratch,
+    clear_float_scratch_to_nan, color_clear_attachment, color_load_attachment,
+    record_band_epoch_scratch,
 };
 
 /// Prepared dynamic uniform offsets, per-scene scissor, and per-scene
@@ -44,6 +45,10 @@ pub(super) struct PreparedTemporalDiff {
     pub(super) epoch_b: Vec<PreparedBandMathScene>,
     pub(super) final_offset: Option<u32>,
     pub(super) use_rgba_present: bool,
+    /// When `true` (multi-scene Epoch A with active QA), accumulates Epoch A
+    /// in-footprint QA masking into `epoch_a_qa_matte` (`R8Unorm`) via
+    /// `BlendOperation::Max` instead of the single-scene `-INFINITY` sentinel.
+    pub(super) use_epoch_a_qa_matte: bool,
     pub(super) colormap: ColormapId,
 }
 
@@ -89,6 +94,7 @@ pub(super) fn push_temporal_diff_uniforms(
             epoch_b: Vec::new(),
             final_offset: None,
             use_rgba_present: false,
+            use_epoch_a_qa_matte: false,
             colormap: diff.colormap,
         };
     };
@@ -96,6 +102,11 @@ pub(super) fn push_temporal_diff_uniforms(
     let ops = diff.expr.packed_ops_vec4();
     let consts = diff.expr.packed_consts_vec4();
     let op_len = diff.expr.op_len();
+
+    /// Bit pattern of `-INFINITY` written into Epoch A's `R32Float` reduction
+    /// target on single-scene Epoch A for in-footprint QA-masked pixels
+    /// (zero extra VRAM fast path).
+    const REDUCE_QA_MASKED_BITS: u32 = 0xFF80_0000;
 
     let scenes_a = push_visible_band_scenes(
         ctx,
@@ -105,8 +116,10 @@ pub(super) fn push_temporal_diff_uniforms(
         n,
         diff.qa_mask,
         mrt_a,
-        false,
     );
+    let single_scene_a = scenes_a.len() == 1;
+    let use_epoch_a_qa_matte =
+        scenes_a.len() > 1 && scenes_a.iter().any(|s| s.prepared.has_active_mask);
     let mut epoch_a = Vec::with_capacity(scenes_a.len());
     for scene in scenes_a {
         let reduce_offset = arena.push(&BandMathReduceUniform {
@@ -114,7 +127,11 @@ pub(super) fn push_temporal_diff_uniforms(
             consts,
             op_len,
             mask_enabled: u32::from(scene.prepared.has_active_mask),
-            _pad0: 0,
+            qa_masked_bits: if single_scene_a && scene.prepared.has_active_mask {
+                REDUCE_QA_MASKED_BITS
+            } else {
+                0
+            },
             _pad1: 0,
         });
         epoch_a.push(PreparedReduceScene {
@@ -133,7 +150,6 @@ pub(super) fn push_temporal_diff_uniforms(
         n,
         diff.qa_mask,
         mrt_b,
-        false,
     );
     if epoch_a.is_empty() || epoch_b.is_empty() {
         return PreparedTemporalDiff {
@@ -142,6 +158,7 @@ pub(super) fn push_temporal_diff_uniforms(
             epoch_b,
             final_offset: None,
             use_rgba_present: false,
+            use_epoch_a_qa_matte: false,
             colormap: diff.colormap,
         };
     }
@@ -155,6 +172,7 @@ pub(super) fn push_temporal_diff_uniforms(
             invert_colormap: diff.invert_colormap,
             diff_slot: n as u32,
             diff_sign: diff.diff_sign,
+            epoch_a_matte_enabled: use_epoch_a_qa_matte,
             ..CompositeUniformSpec::from_mode(&DrawBandMathMode::scalar(diff.expr), false, opacity)
         },
     );
@@ -165,6 +183,7 @@ pub(super) fn push_temporal_diff_uniforms(
         epoch_b,
         final_offset: Some(final_offset),
         use_rgba_present,
+        use_epoch_a_qa_matte,
         colormap: diff.colormap,
     }
 }
@@ -192,6 +211,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
         rgb_min: inputs.rgb_min,
         rgb_max: inputs.rgb_max,
         rgb_gamma: inputs.rgb_gamma,
+        rgb_shoulder_enabled: should_enable_rgb_shoulder(inputs.rgb_max, inputs.rgb_input_is_srgb),
         ..CompositeUniformSpec::from_mode(&DrawBandMathMode::Rgb, inputs.rgb_input_is_srgb, 1.0)
     };
     let mut prep_a = push_visible_band_scenes(
@@ -202,7 +222,6 @@ fn push_band_math_rgb_cross_fade_uniforms(
         3,
         inputs.qa_mask,
         inputs.use_mrt.0,
-        true,
     );
     push_scene_bake_uniforms(arena, &mut prep_a, rgb_bake_spec);
 
@@ -214,7 +233,6 @@ fn push_band_math_rgb_cross_fade_uniforms(
         3,
         inputs.qa_mask,
         inputs.use_mrt.1,
-        true,
     );
     push_scene_bake_uniforms(arena, &mut prep_b, rgb_bake_spec);
 
@@ -375,6 +393,20 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
     };
 
     clear_float_scratch_to_nan(encoder, layer_scissor, &float_views[n..=n], ctx);
+    let epoch_a_matte_view = if prepared.use_epoch_a_qa_matte {
+        let Some(matte_view) = ctx.scratch.epoch_a_qa_matte_view() else {
+            return false;
+        };
+        let attachments = [color_clear_attachment(matte_view, wgpu::Color::TRANSPARENT)];
+        let _pass = begin_color_only_pass(
+            encoder,
+            "temporal-diff Epoch A R8Unorm QA matte clear",
+            &attachments,
+        );
+        Some(matte_view)
+    } else {
+        None
+    };
 
     for scene_a in &prepared.epoch_a {
         let Some(epoch_a) = diff
@@ -396,21 +428,42 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
             continue;
         }
         let [sx, sy, sw, sh] = scene_a.scissor;
-        let attachments = [color_load_attachment(&float_views[n])];
-        let mut pass = begin_color_only_pass(
-            encoder,
-            "temporal-diff Epoch A scalar reduce pass",
-            &attachments,
-        );
-        pass.set_scissor_rect(sx, sy, sw, sh);
-        pass.set_pipeline(&ctx.pipelines.reduce);
-        pass.set_bind_group(0, reduce_bg, &[]);
-        pass.set_bind_group(
-            1,
-            ctx.arena.bind_group(UniformSlot::BandMathReduce),
-            &[scene_a.reduce_offset],
-        );
-        pass.draw(0..3, 0..1);
+        {
+            let attachments = [color_load_attachment(&float_views[n])];
+            let mut pass = begin_color_only_pass(
+                encoder,
+                "temporal-diff Epoch A scalar reduce pass",
+                &attachments,
+            );
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_pipeline(&ctx.pipelines.reduce);
+            pass.set_bind_group(0, reduce_bg, &[]);
+            pass.set_bind_group(
+                1,
+                ctx.arena.bind_group(UniformSlot::BandMathReduce),
+                &[scene_a.reduce_offset],
+            );
+            pass.draw(0..3, 0..1);
+        }
+        if scene_a.epoch.has_active_mask
+            && let Some(matte_view) = epoch_a_matte_view
+        {
+            let attachments = [color_load_attachment(matte_view)];
+            let mut pass = begin_color_only_pass(
+                encoder,
+                "temporal-diff Epoch A R8Unorm QA matte pass",
+                &attachments,
+            );
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_pipeline(&ctx.pipelines.reduce_qa_matte);
+            pass.set_bind_group(0, reduce_bg, &[]);
+            pass.set_bind_group(
+                1,
+                ctx.arena.bind_group(UniformSlot::BandMathReduce),
+                &[scene_a.reduce_offset],
+            );
+            pass.draw(0..3, 0..1);
+        }
     }
 
     record_single_or_bake_rgba0_scenes(

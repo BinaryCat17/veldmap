@@ -101,6 +101,7 @@ pub(crate) struct CatalogMosaicOpenRequest {
     pub(crate) opacity: f32,
     pub(crate) max_cloud_cover: f32,
     pub(crate) qa_mask_enabled: bool,
+    pub(crate) qa_snow_user_overridden: Option<bool>,
     pub(crate) compare: CatalogMosaicCompareMode,
     pub(crate) style: Option<super::super::band_math::BandMathStyleSpec>,
     pub(crate) diff_style: Option<TimelineDiffStyle>,
@@ -116,6 +117,7 @@ impl Default for CatalogMosaicOpenRequest {
             opacity: 1.0,
             max_cloud_cover: DEFAULT_MOSAIC_MAX_CLOUD_COVER,
             qa_mask_enabled: true,
+            qa_snow_user_overridden: None,
             compare: CatalogMosaicCompareMode::Single,
             style: None,
             diff_style: None,
@@ -380,6 +382,9 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     sensor_profile_id: Option<String>,
     lens: CatalogMosaicLens,
     band_math_style: BandMathStyle,
+    /// `true` once the user explicitly toggles the schema's Snow / Ice bit away
+    /// from the active recipe's default (cleared again if they click "Default").
+    qa_snow_user_overridden: bool,
     diff_style: TimelineDiffStyle,
     max_cloud_cover: f32,
     compare: CatalogMosaicCompareMode,
@@ -440,6 +445,15 @@ impl CatalogTemporalMosaic {
                 req.qa_mask_enabled && has_qa,
             )
         };
+        let snow_bit = band_math_style.qa_schema().snow_mask_bit();
+        let default_bits = band_math_style
+            .qa_schema()
+            .default_masked_bits_for_recipe(req.lens.physical_recipe_id());
+        let qa_snow_user_overridden = req.qa_snow_user_overridden.unwrap_or_else(|| {
+            req.style.is_some()
+                && snow_bit != 0
+                && (band_math_style.qa_mask_bits() & snow_bit) != (default_bits & snow_bit)
+        });
         let diff_style = req
             .diff_style
             .unwrap_or_else(|| default_diff_style_for_lens(&req.lens));
@@ -447,6 +461,7 @@ impl CatalogTemporalMosaic {
             sensor_profile_id,
             lens: req.lens,
             band_math_style,
+            qa_snow_user_overridden,
             diff_style,
             max_cloud_cover: req.max_cloud_cover.clamp(0.0, 100.0),
             compare: CatalogMosaicCompareMode::Single,
@@ -516,6 +531,10 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) const fn band_math_style(&self) -> &BandMathStyle {
         &self.band_math_style
+    }
+
+    pub(in crate::layers) const fn qa_snow_user_overridden(&self) -> bool {
+        self.qa_snow_user_overridden
     }
 
     pub(in crate::layers) const fn diff_style(&self) -> TimelineDiffStyle {
@@ -718,8 +737,22 @@ impl CatalogTemporalMosaic {
                 let qa_schema = self.sensor_profile().and_then(|p| p.qa_schema);
                 let has_qa = qa_schema.is_some();
                 let qa_enabled = self.band_math_style.qa_mask_enabled() && has_qa;
-                self.band_math_style =
+                let prev_bits = self.band_math_style.qa_mask_bits();
+                let prev_dilation = self.band_math_style.qa_dilation_px();
+                let mut next_style =
                     BandMathStyle::from_recipe_id(lens.physical_recipe_id(), qa_schema, qa_enabled);
+                let _ = next_style.set_qa_dilation_px(prev_dilation);
+                let snow_bit = next_style.qa_schema().snow_mask_bit();
+                let next_default = next_style.default_qa_mask_bits();
+                let next_bits = if self.qa_snow_user_overridden {
+                    prev_bits
+                } else {
+                    // Preserve non-snow user toggles (e.g. Thin Cirrus) while
+                    // adapting Snow / Ice to the new recipe's scientific default.
+                    (prev_bits & !snow_bit) | (next_default & snow_bit)
+                };
+                let _ = next_style.set_qa_mask_bits(next_bits);
+                self.band_math_style = next_style;
                 self.lens = lens;
                 self.observed_tile_bytes = None;
                 self.diff_style = default_diff_style_for_lens(&self.lens);
@@ -801,7 +834,27 @@ impl CatalogTemporalMosaic {
             }
             CatalogMosaicEdit::BandMath(bm_edit) => {
                 let was_qa = self.band_math_style.qa_mask_enabled();
-                let changed = self.band_math_style.apply_edit(bm_edit);
+                let prev_bits = self.band_math_style.qa_mask_bits();
+                let mut changed = self.band_math_style.apply_edit(bm_edit);
+                if let BandMathEdit::SetQaMaskBits(new_bits) = bm_edit {
+                    let snow_bit = self.band_math_style.qa_schema().snow_mask_bit();
+                    let default_bits = self
+                        .band_math_style
+                        .qa_schema()
+                        .default_masked_bits_for_recipe(self.lens.physical_recipe_id());
+                    if new_bits == default_bits {
+                        if self.qa_snow_user_overridden {
+                            self.qa_snow_user_overridden = false;
+                            changed = true;
+                        }
+                    } else if changed
+                        && snow_bit != 0
+                        && (prev_bits & snow_bit) != (new_bits & snow_bit)
+                    {
+                        self.qa_snow_user_overridden =
+                            (new_bits & snow_bit) != (default_bits & snow_bit);
+                    }
+                }
                 let mut disabled = Vec::new();
                 if was_qa && !self.band_math_style.qa_mask_enabled() {
                     for (_, slot) in self.slots.ready_iter_mut() {
@@ -2077,9 +2130,12 @@ impl CatalogTemporalMosaic {
             }
             CatalogMosaicCompareMode::ScalarDiff => match kind {
                 CatalogStreamKind::BandMath(_) if self.band_math_style.is_diffable() => {
+                    let qa_a = any_qa(&ready_a);
+                    let qa_b = any_qa(&ready_b);
                     ScratchDemand::temporal_diff(
                         self.band_math_style.required_bands(),
-                        any_qa(&ready_a) || any_qa(&ready_b),
+                        qa_a || qa_b,
+                        ready_a.len() > 1 && qa_a,
                         ready_b.len() > 1,
                     )
                 }
@@ -2595,7 +2651,13 @@ impl CatalogTemporalMosaic {
         let has_qa = self
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
-        let band_math = build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
+        let mut band_math =
+            build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
+        band_math.qa_default_mask_bits = self
+            .band_math_style
+            .qa_schema()
+            .default_masked_bits_for_recipe(self.lens.physical_recipe_id());
+        band_math.qa_snow_user_overridden = self.qa_snow_user_overridden;
         let discovered_ticks = self.discovered_ticks();
         let winning_center_date = self.winning_center_date();
         let no_clear_imagery = self.has_no_clear_imagery();

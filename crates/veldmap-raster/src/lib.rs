@@ -66,13 +66,13 @@ pub use pipeline::{
     AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange, ChunkCachePolicy,
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC,
     DecodeContext, EmittedTile, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan,
-    PixelRect, PlacementCrs, PrefetchPlan, PyramidMeta, RasterDescription, RasterSource,
-    RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, ServeMode, SharedChunkCache,
-    TileEmit, TileFailureOutcome, TileScheduler, aligned_block_footprint_bytes,
+    PixelRect, PlacementCrs, PrefetchPlan, PyramidMeta, QA_MASK_GUTTER_PX, RasterDescription,
+    RasterSource, RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, ServeMode,
+    SharedChunkCache, TileEmit, TileFailureOutcome, TileScheduler, aligned_block_footprint_bytes,
     batch_region_chunk_plans, coalesce_byte_ranges, collect_batch_prefetch_plan,
     frame_from_description_with_override, lossless_r16u_nodata, preferred_scientific_stream_spec,
-    prefetch_plan_footprint_bytes, relief_stream_spec_for_band, scientific_r16u_nodata,
-    scientific_r16u_stream_spec_for_band, stream_spec_for_band,
+    prefetch_plan_footprint_bytes, qa_stream_spec_for_band, relief_stream_spec_for_band,
+    scientific_r16u_nodata, scientific_r16u_stream_spec_for_band, stream_spec_for_band,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use pipeline::{MAX_SOURCE_SIDE, frame_from_description};

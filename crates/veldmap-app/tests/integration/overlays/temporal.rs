@@ -132,6 +132,8 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epoch_a: vec![DrawBandEpoch {
             bands: vec![
@@ -244,9 +246,11 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
         !is_green_base(tr) && tr[2] > 80 && tr[2] > tr[0] + 50,
         "TR +1.0 dNDVI must render RdBu blue (#053061), got {tr:?}"
     );
+    // BL Epoch A SCL=9 (in-footprint cloud) renders neutral dark slate matte over green base
+    // (clearly dimmed from raw green base [0,255,0], distinct from RdBu white/red/blue).
     assert!(
-        is_green_base(bl),
-        "BL Epoch A SCL=9 cloud mask must reduce to quiet-NaN and reveal green base, got {bl:?}"
+        !is_green_base(bl) && bl[1] > 140 && bl[1] < 210 && bl[0] > 10 && bl[2] > 15,
+        "BL Epoch A SCL=9 cloud mask must render neutral dark slate matte over green base, got {bl:?}"
     );
     assert!(
         !is_green_base(br) && br[0] > 80 && br[0] > br[2] + 50,
@@ -515,6 +519,8 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
                 enabled: true,
                 gpu_mode: 0,
                 mask_bits: 1u32 << 9,
+                dilate_mask_bits: 1u32 << 9,
+                dilate_radius_px: 1,
             },
             epoch_a: vec![DrawBandEpoch {
                 bands: vec![
@@ -756,6 +762,8 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epoch_a: vec![
             DrawBandEpoch {
@@ -808,8 +816,8 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
         "N=1 TR: Scene 2 NaN must discard and preserve Scene 1 (+1 -> RdBu red), got {tr:?}"
     );
     assert!(
-        is_green_base(bl),
-        "N=1 BL: all Epoch A scenes discarded must remain quiet-NaN (green base, not RdBu white), got {bl:?}"
+        !is_green_base(bl) && bl[1] > 140 && bl[1] < 210 && bl[0] > 10 && bl[2] > 15,
+        "N=1 BL: Scene 1 in-footprint SCL=9 (with Scene 2 NaN) must render neutral dark slate matte over green base, got {bl:?}"
     );
     assert!(
         !is_green_base(br) && br[2] > 80 && br[2] > br[0] + 50,
@@ -914,6 +922,8 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epoch_a: vec![
             DrawBandEpoch {
@@ -957,8 +967,8 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
     let px_n2 = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap_n2));
     assert_eq!(
         globe.renderer.scratch_vram_bytes(),
-        (width * height * 13) as usize,
-        "N=2 multi-scene diff with Scene 1 SCL must allocate exact 3x R32Float + 1x R8Uint (13 B/px)"
+        (width * height * 14) as usize,
+        "N=2 multi-scene Epoch A diff with SCL must allocate exact 3x R32Float + 1x R8Uint + 1x R8Unorm Epoch A matte (14 B/px)"
     );
 
     let tl2 = pixel_at(&px_n2, width, width / 2 - 20, height / 2 - 20);
@@ -974,8 +984,8 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
         "N=2 TR: Scene 2 (scl: None) must ignore Scene 1's stale SCL=9 mask (-0.5 -> RdBu blue), got {tr2:?}"
     );
     assert!(
-        is_green_base(bl2),
-        "N=2 BL: all Epoch A scenes discarded must remain quiet-NaN (green base), got {bl2:?}"
+        !is_green_base(bl2) && bl2[1] > 140 && bl2[1] < 210 && bl2[0] > 10 && bl2[2] > 15,
+        "N=2 BL: Scene 1 in-footprint SCL=9 (with Scene 2 NaN) must render neutral dark slate matte over green base, got {bl2:?}"
     );
     assert!(
         !is_green_base(br2) && br2[2] > br2[0] + 30,
@@ -1098,6 +1108,8 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epochs: vec![
             DrawBandEpoch {
@@ -1365,6 +1377,8 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
                     enabled: true,
                     gpu_mode: 0,
                     mask_bits: 1u32 << 9,
+                    dilate_mask_bits: 1u32 << 9,
+                    dilate_radius_px: 0,
                 },
                 epoch_a: vec![rgb_red_ep(), rgb_red_ep()],
                 epoch_b: vec![rgb_blue_ep(), rgb_blue_ep()],
@@ -1564,6 +1578,8 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epoch_a: epoch_a_single.clone(),
         epoch_b: vec![DrawBandEpoch {
@@ -1627,6 +1643,8 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
             enabled: true,
             gpu_mode: 0,
             mask_bits: 1u32 << 9,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epoch_a: epoch_a_single,
         epoch_b: vec![
@@ -1845,5 +1863,402 @@ fn temporal_diff_pre_minus_post_dnbr_flips_sign() {
     assert!(
         pre_minus_post[2] > pre_minus_post[0] + 50,
         "PreMinusPost (A - B = +1.0, dNBR) must map to RdBu blue, got {pre_minus_post:?}"
+    );
+}
+
+#[test]
+fn temporal_diff_multi_scene_epoch_a_qa_matte_across_overlapping_mgrs_and_partial_swaths() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (160u32, 160u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(32 * 1024 * 1024);
+
+    // Build full viewport frame and two overlapping MGRS frames (`frame_west`
+    // covers left 65%, `frame_east` covers right 65%, overlapping across the
+    // center 30% so their screen scissors intersect).
+    let proj = Projection::from_epsg(32637).expect("utm37");
+    let frame_full = Arc::new(
+        Frame::from_pixel_affine(
+            proj.clone(),
+            [20.0, 0.0, 500_000.0, 0.0, -20.0, 5_200_000.0],
+            512,
+            512,
+        )
+        .expect("frame_full"),
+    );
+    let frame_west = Arc::new(
+        Frame::from_pixel_affine(
+            proj.clone(),
+            [20.0, 0.0, 500_000.0, 0.0, -20.0, 5_200_000.0],
+            332,
+            512,
+        )
+        .expect("frame_west"),
+    );
+    let frame_east = Arc::new(
+        Frame::from_pixel_affine(
+            proj,
+            [20.0, 0.0, 503_600.0, 0.0, -20.0, 5_200_000.0],
+            332,
+            512,
+        )
+        .expect("frame_east"),
+    );
+
+    let (clat, clon) = frame_full.geodetic(0.5, 0.5);
+    let cam = Camera::at(clat, clon, 18_000.0);
+    let config = QuadtreeConfig::default();
+
+    let src_base = SourceId::new(1400);
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 255, 0, 255]
+        });
+    let is_green_base = |px: [u8; 4]| px[0] < 25 && px[1] > 230 && px[2] < 25;
+    let is_slate_matte_over_green =
+        |px: [u8; 4]| !is_green_base(px) && px[1] > 140 && px[1] < 210 && px[0] > 10 && px[2] > 15;
+
+    let make_scl_mask =
+        |frame: &Arc<Frame>, img_w: u32, src: SourceId, relaid: u64, tex: Arc<GpuTile>| {
+            DrawScratchMask {
+                warp: WarpPatchSet {
+                    frame: Arc::clone(frame),
+                    image_width: img_w,
+                    image_height: 512,
+                    segments: MIN_WARP_SEGMENTS,
+                    patches: vec![DrawOverlayPatch {
+                        mesh_key: OverlayMeshKey {
+                            source: src,
+                            relaid,
+                            level: 0,
+                            x: 0,
+                            y: 0,
+                            layout: veldmap_app::render::OverlayVertexLayout::Standard,
+                        },
+                        cell_rect: [0.0, 0.0, f64::from(img_w), 512.0],
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        carrier_level: 0,
+                        texture: tex,
+                    }],
+                },
+                nodata_value: None,
+            }
+        };
+
+    // Scene 1 (West MGRS): NDVI = +0.5 (NIR=0.75, Red=0.25), SCL=4 on top, SCL=9 on bottom.
+    // Scene 2 (East MGRS, overlapping West): NDVI = -0.5 (NIR=0.25, Red=0.75),
+    //   - top half (`y < 16`): SCL = 9 (Cloud) everywhere (both overlap & East-only!)
+    //   - bottom-left (`x < 16 && y >= 16`, overlap zone): SCL = 4 (Clear -> overrides Scene 1's cloud!)
+    //   - bottom-right (`x >= 16 && y >= 16`, East-only): SCL = 0 (Swath NoData -> transparent!)
+    let (s1_nir, s1_red, s1_scl) = (
+        SourceId::new(1401),
+        SourceId::new(1402),
+        SourceId::new(1403),
+    );
+    let (s2_nir, s2_red, s2_scl) = (
+        SourceId::new(1404),
+        SourceId::new(1405),
+        SourceId::new(1406),
+    );
+    let (sb_nir, sb_red, sb2_nir, sb2_red) = (
+        SourceId::new(1407),
+        SourceId::new(1408),
+        SourceId::new(1409),
+        SourceId::new(1410),
+    );
+
+    let (_, t_075) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s1_nir,
+        BandKey::Index(0),
+        32,
+        32,
+        |_, _| 0.75,
+    );
+    let (_, t_025) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s1_red,
+        BandKey::Index(0),
+        32,
+        32,
+        |_, _| 0.25,
+    );
+    let (_, t_s1_scl) = upload_r8u_tile(device, queue, &mut gpu_cache, s1_scl, 32, 32, |_, y| {
+        if y < 16 { 4 } else { 9 }
+    });
+    let (_, t_s2_scl) = upload_r8u_tile(device, queue, &mut gpu_cache, s2_scl, 32, 32, |x, y| {
+        if y < 16 {
+            9
+        } else if x < 16 {
+            4
+        } else {
+            0
+        }
+    });
+    let (_, t_050) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sb_nir,
+        BandKey::Index(0),
+        32,
+        32,
+        |_, _| 0.50,
+    );
+    // Epoch B partial-valid scene (NIR valid, Red NaN on East-only top half) for Minor #7 check.
+    let (_, t_nan_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sb2_red,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, y| if x >= 24 && y < 16 { f32::NAN } else { 0.50 },
+    );
+
+    let qa_cfg = DrawQaMaskConfig {
+        enabled: true,
+        gpu_mode: 0,
+        mask_bits: (1u32 << 0) | (1u32 << 9),
+        dilate_mask_bits: 1u32 << 9,
+        dilate_radius_px: 0,
+    };
+
+    let epoch_a_scenes = vec![
+        DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame_west,
+                    s1_nir,
+                    1,
+                    332,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_075),
+                ),
+                scratch_band(
+                    &frame_west,
+                    s1_red,
+                    2,
+                    332,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_025),
+                ),
+            ],
+            qa: Some(make_scl_mask(&frame_west, 332, s1_scl, 3, t_s1_scl)),
+        },
+        DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame_east,
+                    s2_nir,
+                    4,
+                    332,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_025),
+                ),
+                scratch_band(
+                    &frame_east,
+                    s2_red,
+                    5,
+                    332,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_075),
+                ),
+            ],
+            qa: Some(make_scl_mask(&frame_east, 332, s2_scl, 6, t_s2_scl)),
+        },
+    ];
+
+    // 1. Multi-scene overlapping Epoch A + single-scene Epoch B (`fs_composite` path):
+    let diff_single_b = DrawTemporalDiffLayer {
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
+        colormap: ColormapId::RdBu,
+        invert_colormap: false,
+        stretch_min: -1.0,
+        stretch_max: 1.0,
+        qa_mask: qa_cfg,
+        epoch_a: epoch_a_scenes.clone(),
+        epoch_b: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame_full,
+                    sb_nir,
+                    7,
+                    512,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_050),
+                ),
+                scratch_band(
+                    &frame_full,
+                    sb_red,
+                    8,
+                    512,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&t_050),
+                ),
+            ],
+            qa: None,
+        }],
+    };
+    let mut snap1 = build_empty_snapshot(cam, width, height, &config);
+    snap1.overlays.push(single_patch_layer(
+        &frame_full,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        Arc::clone(&tex_base),
+    ));
+    snap1.overlays.push(DrawOverlayLayer {
+        layer_id: 9401,
+        opacity: 1.0,
+        content: DrawOverlayContent::TemporalDiff(Box::new(diff_single_b)),
+    });
+    let px1 = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap1));
+    assert_eq!(
+        globe.renderer.scratch_vram_bytes(),
+        (width * height * 14) as usize,
+        "multi-scene Epoch A with QA must allocate 3x R32Float + 1x R8Uint + 1x R8Unorm (14 B/px)"
+    );
+
+    let px_west_top = pixel_at(&px1, width, width / 2 - 36, height / 2 - 20);
+    let px_overlap_top = pixel_at(&px1, width, width / 2, height / 2 - 20);
+    let px_overlap_bot = pixel_at(&px1, width, width / 2, height / 2 + 20);
+    let px_east_top = pixel_at(&px1, width, width / 2 + 36, height / 2 - 20);
+    let px_east_bot = pixel_at(&px1, width, width / 2 + 36, height / 2 + 20);
+
+    assert!(
+        !is_green_base(px_west_top) && px_west_top[0] > px_west_top[2] + 30,
+        "West-only clear Scene 1 (+0.5 -> B-A=-0.5 RdBu red), got {px_west_top:?}"
+    );
+    assert!(
+        !is_green_base(px_overlap_top) && px_overlap_top[0] > px_overlap_top[2] + 30,
+        "Overlap top: Scene 2 SCL=9 must NOT overwrite clear Scene 1 (+0.5 -> RdBu red), got {px_overlap_top:?}"
+    );
+    assert!(
+        !is_green_base(px_overlap_bot) && px_overlap_bot[2] > px_overlap_bot[0] + 30,
+        "Overlap bottom: clear Scene 2 (-0.5) must win over Scene 1 SCL=9 (RdBu blue), got {px_overlap_bot:?}"
+    );
+    assert!(
+        is_slate_matte_over_green(px_east_top),
+        "East-only top: secondary overlapping MGRS Scene 2 SCL=9 MUST preserve neutral dark slate QA matte, got {px_east_top:?}"
+    );
+    assert!(
+        is_green_base(px_east_bot),
+        "East-only bottom: Scene 2 SCL=0 swath NoData must discard cleanly to green base, got {px_east_bot:?}"
+    );
+
+    // 2. Multi-scene overlapping Epoch A + multi-scene Epoch B (`fs_composite_qa_matte` + `scratch_present`):
+    //    - East-only top (where Epoch B is valid clear NDVI=0.0): preserves slate QA matte!
+    //    - Far-East top where Epoch B has NIR valid & Red=NaN (invalid `eval_band_expr` on clear Epoch B):
+    //      `fs_composite_qa_matte` MUST evaluate `eval_band_expr` and discard cleanly to green base (Minor #7)!
+    let diff_multi_b = DrawTemporalDiffLayer {
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
+        colormap: ColormapId::RdBu,
+        invert_colormap: false,
+        stretch_min: -1.0,
+        stretch_max: 1.0,
+        qa_mask: qa_cfg,
+        epoch_a: epoch_a_scenes,
+        epoch_b: vec![
+            DrawBandEpoch {
+                bands: vec![
+                    scratch_band(
+                        &frame_west,
+                        sb_nir,
+                        9,
+                        332,
+                        512,
+                        1.0,
+                        0.0,
+                        Arc::clone(&t_050),
+                    ),
+                    scratch_band(
+                        &frame_west,
+                        sb_red,
+                        10,
+                        332,
+                        512,
+                        1.0,
+                        0.0,
+                        Arc::clone(&t_050),
+                    ),
+                ],
+                qa: None,
+            },
+            DrawBandEpoch {
+                bands: vec![
+                    scratch_band(
+                        &frame_east,
+                        sb2_nir,
+                        11,
+                        332,
+                        512,
+                        1.0,
+                        0.0,
+                        Arc::clone(&t_050),
+                    ),
+                    scratch_band(&frame_east, sb2_red, 12, 332, 512, 1.0, 0.0, t_nan_red),
+                ],
+                qa: None,
+            },
+        ],
+    };
+    let mut snap2 = build_empty_snapshot(cam, width, height, &config);
+    snap2.overlays.push(single_patch_layer(
+        &frame_full,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap2.overlays.push(DrawOverlayLayer {
+        layer_id: 9402,
+        opacity: 1.0,
+        content: DrawOverlayContent::TemporalDiff(Box::new(diff_multi_b)),
+    });
+    let px2 = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap2));
+    assert_eq!(
+        globe.renderer.scratch_vram_bytes(),
+        (width * height * 18) as usize,
+        "multi-scene Epoch A (QA) + multi-scene Epoch B must allocate 14 + 4 Rgba8 = 18 B/px"
+    );
+
+    // At x = width/2 + 24 (`u ≈ 0.72` on frame_full, `u_east ≈ 0.57`, where Red = 0.50 valid):
+    // Epoch A is East-only SCL=9 Cloud, Epoch B is valid clear -> slate QA matte!
+    let px2_east_valid_b = pixel_at(&px2, width, width / 2 + 24, height / 2 - 20);
+    assert!(
+        is_slate_matte_over_green(px2_east_valid_b),
+        "Multi-scene Epoch B bake must preserve Epoch A East-only SCL=9 slate QA matte, got {px2_east_valid_b:?}"
+    );
+    // At x = width/2 + 44 (`u_east >= 0.75`, where Epoch B Red = NaN so `eval_band_expr` is invalid):
+    // `fs_composite_qa_matte` must NOT stamp a matte where Epoch B's expression cannot evaluate!
+    let px2_east_invalid_b = pixel_at(&px2, width, width / 2 + 44, height / 2 - 20);
+    assert!(
+        is_green_base(px2_east_invalid_b),
+        "Multi-scene Epoch B clear pixel with invalid BandExpr (Red=NaN) must discard cleanly instead of stamping QA matte, got {px2_east_invalid_b:?}"
     );
 }

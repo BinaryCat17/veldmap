@@ -1,28 +1,56 @@
-//! Data-driven [`QaMaskSchema`] for boolean-`R8Uint` QA / cloud masking.
+//! Data-driven [`QaMaskSchema`] for tri-state `R8Uint` QA / cloud masking.
 //!
 //! Generalizes Sentinel-2 `SCL` class-index masking to support both:
 //! - [`QaMaskSchema::ClassIndexMask`] (e.g. ESA Sentinel-2 `SCL`, classes `0..32`)
 //! - [`QaMaskSchema::BitfieldMask`] (e.g. Landsat C2 `QA_PIXEL` 16-bit flags,
 //!   MODIS/Sentinel-3 QA bitfields)
 //!
-//! Both GPU (`band_math_mask.wgsl` writing boolean `0u`/`1u` into `R8Uint`)
-//! and CPU (`layers::eval`, `CursorProber`, analytics, export) evaluate the
-//! exact same [`QaMaskSchema::is_value_masked`] predicate—including the critical
+//! Both GPU (`band_math_mask.wgsl` writing tri-state `0u` clear / `1u`
+//! swath-border nodata / `2u` in-footprint masked into `R8Uint`) and CPU
+//! (`layers::eval`, `CursorProber`, analytics, export) evaluate the exact same
+//! [`QaMaskSchema::is_value_masked`] predicate—including the critical
 //! `GDAL_NODATA` safeguard so maskable nodata classes (`SCL` class `0` or
-//! Landsat `QA_PIXEL` Fill bit `1`) are masked as `1u` rather than discarded
-//! into `0u` (clear/uncovered).
+//! Landsat `QA_PIXEL` Fill bit `1`) are masked as `1u` (swath nodata) rather
+//! than discarded into `0u` (clear/uncovered).
 
 use serde::{Deserialize, Serialize};
 
 /// Default Sentinel-2 L2A `SCL` cloud/shadow/nodata mask bitmask
-/// (classes `0, 1, 3, 8, 9`; Thin Cirrus `10` and Snow/Ice `11` are opt-in).
+/// (classes `0, 1, 3, 8, 9`; Thin Cirrus `10` is opt-in, and Snow/Ice `11` is
+/// added by default for vegetation/water/burn scalar indices via
+/// [`QaMaskSchema::default_masked_bits_for_recipe`]).
 pub const DEFAULT_SENTINEL2_SCL_MASK_BITS: u32 =
     (1 << 0) | (1 << 1) | (1 << 3) | (1 << 8) | (1 << 9);
+
+/// Sentinel-2 L2A `SCL` Snow / Ice class bit (`1 << 11`).
+pub const SENTINEL2_SCL_SNOW_ICE_BIT: u32 = 1 << 11;
 
 /// Default Landsat Collection 2 `QA_PIXEL` cloud/shadow/fill mask bitmask
 /// (bits `0` Fill, `1` Dilated Cloud, `2` Cirrus, `3` Cloud, `4` Cloud Shadow).
 pub const DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS: u32 =
     (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+
+/// Landsat Collection 2 `QA_PIXEL` Snow flag bit (`1 << 5`).
+pub const LANDSAT_QA_PIXEL_SNOW_BIT: u32 = 1 << 5;
+
+/// Default native-resolution QA mask dilation radius in QA pixels
+/// (`1 px` = `20 m` on Sentinel-2 `SCL`, `30 m` on Landsat `QA_PIXEL`).
+pub const DEFAULT_QA_DILATION_PX: u8 = 1;
+
+/// Maximum supported native-resolution QA mask dilation radius in QA pixels
+/// (`2 px` = `40 m` on Sentinel-2 `SCL`, matching the `2 px` QA tile gutter).
+pub const MAX_QA_DILATION_PX: u8 = 2;
+
+/// Clamp a QA mask dilation radius to the supported `0..=MAX_QA_DILATION_PX`
+/// (`0..=2` QA pixels) range.
+#[must_use]
+pub const fn clamp_qa_dilation_px(px: u8) -> u8 {
+    if px > MAX_QA_DILATION_PX {
+        MAX_QA_DILATION_PX
+    } else {
+        px
+    }
+}
 
 /// Maximum discrete class ID supported by [`QaMaskSchema::ClassIndexMask`]
 /// (`0..32` packed into a `u32` bitmask).
@@ -162,7 +190,7 @@ impl QaMaskSchema {
         }
     }
 
-    /// Default masked bitmask for this schema.
+    /// Default masked bitmask for this schema (visual / snow-preserving baseline).
     #[must_use]
     pub const fn default_masked_bits(&self) -> u32 {
         match self {
@@ -174,6 +202,56 @@ impl QaMaskSchema {
                 default_masked_bits,
                 ..
             } => *default_masked_bits,
+        }
+    }
+
+    /// Snow / Ice mask bit for this schema (`1 << 11` for `sentinel2_scl`,
+    /// `1 << 5` for `landsat_qa_pixel`, `0` for schemas without a known snow bit).
+    #[must_use]
+    pub fn snow_mask_bit(&self) -> u32 {
+        match self.id() {
+            "sentinel2_scl" => SENTINEL2_SCL_SNOW_ICE_BIT,
+            "landsat_qa_pixel" => LANDSAT_QA_PIXEL_SNOW_BIT,
+            _ => 0,
+        }
+    }
+
+    /// Swath-edge / Fill NoData bit that represents out-of-swath pixels rather
+    /// than in-footprint scene contamination (`1 << 0` for `sentinel2_scl`
+    /// `No Data` and `landsat_qa_pixel` `Fill`).
+    ///
+    /// Excluded from morphological dilation and from the scalar QA-masked matte
+    /// so swath boundaries never bleed into valid land pixels.
+    #[must_use]
+    pub fn swath_nodata_mask_bit(&self) -> u32 {
+        match self.id() {
+            "sentinel2_scl" | "landsat_qa_pixel" => 1 << 0,
+            _ => 0,
+        }
+    }
+
+    /// Subset of `active_mask_bits` eligible for morphological cloud-edge
+    /// dilation and in-footprint QA matte classification (strips swath-border
+    /// NoData / Fill so swath boundaries stay crisp and un-eroded).
+    #[must_use]
+    pub fn dilatable_mask_bits(&self, active_mask_bits: u32) -> u32 {
+        active_mask_bits & !self.swath_nodata_mask_bit()
+    }
+
+    /// Recipe-aware default masked bitmask for `recipe_id`:
+    /// - True Color, `NDSI`, and RGB false-color visual composites keep Snow/Ice
+    ///   **unmasked** (`779` on Sentinel-2 `SCL`) so winter snow stays visible.
+    /// - Vegetation, water, and burn scalar indices (`ndvi`, `ndwi`, `ndre`,
+    ///   `ndmi`, `evi`, `savi`, `msavi`, `nbr`, `dnbr`) mask Snow/Ice by default
+    ///   (`779 | (1 << 11) = 2827` on Sentinel-2 `SCL`) so snow does not pollute
+    ///   indices.
+    #[must_use]
+    pub fn default_masked_bits_for_recipe(&self, recipe_id: &str) -> u32 {
+        let base = self.default_masked_bits();
+        if super::registry::recipe_masks_snow_by_default(recipe_id) {
+            base | self.snow_mask_bit()
+        } else {
+            base
         }
     }
 
@@ -203,8 +281,9 @@ impl QaMaskSchema {
     /// bit `1`).
     ///
     /// When `true`, `band_math_mask.wgsl` must **not** `discard` on `nodata`
-    /// (which would leave the `0u`-cleared boolean scratch unmasked), and CPU
-    /// evaluation must recover `nodata` from `BandSample::Nodata` as masked.
+    /// (which would leave the `0u`-cleared tri-state QA mask scratch unmasked),
+    /// and CPU evaluation must recover `nodata` from `BandSample::Nodata` as
+    /// masked.
     #[must_use]
     pub const fn covers_nodata(&self, nodata: u32, active_mask_bits: u32) -> bool {
         self.is_value_masked(nodata, active_mask_bits)

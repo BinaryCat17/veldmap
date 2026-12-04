@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use veldmap_app::gpu_tiles::GpuTileCache;
+use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
     ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawOverlayContent,
     DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScaledPatchSet,
@@ -13,7 +13,20 @@ use veldmap_app::render::{
 };
 use veldmap_core::expr::BandExpr;
 use veldmap_core::geo::{Camera, Frame, Projection};
-use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
+use veldmap_core::tile::{
+    BandKey, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, QuadtreeConfig, SourceId, TileKey,
+    TileScheme, TileStreamSpec,
+};
+
+fn linear_to_srgb_byte(lin: f32) -> u8 {
+    let c = lin.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
 
 use crate::common::{
     TestGlobe, build_empty_snapshot, pixel_at, render_srgb, shared_headless_device,
@@ -104,6 +117,8 @@ fn band_math_nan_fill_preserves_zero_reflectance_and_scl_masking() {
             enabled: qa_enabled,
             gpu_mode: 0,
             mask_bits: scl_mask_bits,
+            dilate_mask_bits: 1u32 << 9,
+            dilate_radius_px: 0,
         },
         epochs: vec![DrawBandEpoch {
             bands: vec![
@@ -173,10 +188,12 @@ fn band_math_nan_fill_preserves_zero_reflectance_and_scl_masking() {
         is_blue_base(bl),
         "NaN input band must discard to reveal blue base, got {bl:?}"
     );
-    // Bottom-right: SCL class 9 (Cloud High Probability) must be masked to reveal blue base.
+    // Bottom-right: in-footprint SCL class 9 (Cloud High Probability) with valid optical
+    // bands renders the translucent neutral dark slate matte blended over blue base
+    // (clearly dimmed from raw [0,0,255] blue base and distinct from RdYlGn green).
     assert!(
-        is_blue_base(br),
-        "SCL=9 cloud-masked quadrant must reveal blue base, got {br:?}"
+        !is_blue_base(br) && br[2] > 140 && br[2] < 210 && br[0] > 10 && br[1] > 10,
+        "SCL=9 in-footprint cloud-masked quadrant must render neutral dark slate matte over blue base, got {br:?}"
     );
 
     // Toggling SCL mask OFF must immediately reveal the NDVI vegetation color in bottom-right!
@@ -741,6 +758,8 @@ fn band_expr_3band_evi_and_landsat_u16_qa_pixel_bitfield_masking() {
                 enabled: true,
                 gpu_mode: 1, // BitfieldMask
                 mask_bits: qa_bits,
+                dilate_mask_bits: qa_bits & !1,
+                dilate_radius_px: 0,
             },
             epochs: vec![DrawBandEpoch {
                 bands: vec![
@@ -792,15 +811,15 @@ fn band_expr_3band_evi_and_landsat_u16_qa_pixel_bitfield_masking() {
         tr[1] > 100 && tr[1] > tr[0] && tr[2] < 100,
         "expected positive EVI green at TR, got {tr:?}"
     );
-    // Bottom-left: Landsat QA_PIXEL Fill bit (raw == 1) -> masked to blue base!
+    // Bottom-left: Landsat QA_PIXEL Fill bit (raw == 1) is swath nodata -> transparent blue base!
     assert!(
         bl[2] > 230 && bl[0] < 20 && bl[1] < 20,
-        "expected Fill bit masked to blue at BL, got {bl:?}"
+        "expected Fill bit masked cleanly to transparent blue base at BL, got {bl:?}"
     );
-    // Bottom-right: Landsat QA_PIXEL Cloud bit (raw == 22280) -> masked to blue base!
+    // Bottom-right: Landsat QA_PIXEL Cloud bit (raw == 22280) is in-footprint QA-masked -> dark slate matte!
     assert!(
-        br[2] > 230 && br[0] < 20 && br[1] < 20,
-        "expected Cloud bit masked to blue at BR, got {br:?}"
+        br[2] > 140 && br[2] < 210 && br[0] > 10 && br[1] > 10,
+        "expected Cloud bit masked to neutral dark slate matte over blue base at BR, got {br:?}"
     );
 }
 
@@ -1000,7 +1019,7 @@ fn band_math_multi_piece_and_empty_band_scratch_rendering() {
 }
 
 #[test]
-fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
+fn qa_mask_native_dilation_applies_identically_to_rgb_and_scalar_and_disables_on_overviews() {
     let Some((device, queue)) = shared_headless_device() else {
         return;
     };
@@ -1065,7 +1084,7 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
     let (_, tex_scl) = upload_r8u_tile(device, queue, &mut gpu_cache, src_scl, 16, 16, |x, _| {
         if x < 8 { 9 } else { 4 }
     });
-    let make_qa = || {
+    let make_qa = |carrier_level: u8| {
         Some(DrawScratchMask {
             warp: WarpPatchSet {
                 frame: Arc::clone(&frame),
@@ -1083,7 +1102,7 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
                     },
                     cell_rect: [0.0, 0.0, 512.0, 512.0],
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    carrier_level: 0,
+                    carrier_level,
                     texture: Arc::clone(&tex_scl),
                 }],
             },
@@ -1091,13 +1110,16 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
         })
     };
 
-    let qa_cfg = DrawQaMaskConfig {
+    let qa_cfg_r1 = DrawQaMaskConfig {
         enabled: true,
         gpu_mode: 0,
         mask_bits: 1u32 << 9,
+        dilate_mask_bits: 1u32 << 9,
+        dilate_radius_px: 1,
     };
 
-    // 1. Visual RGB mode: 3x3 source-texel dilation masks texel x = 8 (adjacent to x = 7 cloud).
+    // 1. Visual RGB mode at native resolution (`carrier_level = 0`, `dilate_radius_px = 1`):
+    //    dilates by 1 QA texel onto adjacent clear texel `x = 8` (revealing blue base).
     let mut snap_rgb = build_empty_snapshot(cam, width, height, &config);
     snap_rgb.overlays.push(single_patch_layer(
         &frame,
@@ -1120,7 +1142,7 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
             rgb_input_is_srgb: false,
-            qa_mask: qa_cfg,
+            qa_mask: qa_cfg_r1,
             epochs: vec![DrawBandEpoch {
                 bands: vec![
                     scratch_band(
@@ -1145,7 +1167,7 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
                         Arc::clone(&tex_zero),
                     ),
                 ],
-                qa: make_qa(),
+                qa: make_qa(0),
             }],
         })),
     });
@@ -1158,7 +1180,8 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
         &Arc::new(snap_rgb),
     );
 
-    // 2. Scientific Scalar mode (NDVI): exact 1:1 source texel (NO dilation) leaves texel x = 8 unmasked!
+    // 2. Scientific Scalar mode (NDVI) at native resolution (`carrier_level = 0`, `dilate_radius_px = 1`):
+    //    applies the EXACT same 1-texel dilation as RGB (both x=7 cloud and x=8 buffer render slate matte!).
     let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
     let mut snap_scalar = build_empty_snapshot(cam, width, height, &config);
     snap_scalar.overlays.push(single_patch_layer(
@@ -1167,7 +1190,7 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
         1,
         MIN_WARP_SEGMENTS,
         DrawOverlayTrack::Display,
-        tex_base,
+        Arc::clone(&tex_base),
     ));
     snap_scalar.overlays.push(DrawOverlayLayer {
         layer_id: 9911,
@@ -1182,13 +1205,13 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
             rgb_input_is_srgb: false,
-            qa_mask: qa_cfg,
+            qa_mask: qa_cfg_r1,
             epochs: vec![DrawBandEpoch {
                 bands: vec![
-                    scratch_band(&frame, src_b0, 31, 512, 512, 1.0, 0.0, tex_hi),
-                    scratch_band(&frame, src_b1, 32, 512, 512, 1.0, 0.0, tex_lo),
+                    scratch_band(&frame, src_b0, 31, 512, 512, 1.0, 0.0, Arc::clone(&tex_hi)),
+                    scratch_band(&frame, src_b1, 32, 512, 512, 1.0, 0.0, Arc::clone(&tex_lo)),
                 ],
-                qa: make_qa(),
+                qa: make_qa(0),
             }],
         })),
     });
@@ -1201,27 +1224,87 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
         &Arc::new(snap_scalar),
     );
 
+    // 3. Coarse overview (`carrier_level = 1`) with the exact same `dilate_radius_px = 1`:
+    //    automatically suppresses shader dilation so overview tiles NEVER explode into 480-960 m holes!
+    let mut snap_overview = build_empty_snapshot(cam, width, height, &config);
+    snap_overview.overlays.push(single_patch_layer(
+        &frame,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap_overview.overlays.push(DrawOverlayLayer {
+        layer_id: 9912,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            mode: DrawBandMathMode::scalar(ndvi_expr),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -1.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
+            qa_mask: qa_cfg_r1,
+            epochs: vec![DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_b0, 31, 512, 512, 1.0, 0.0, tex_hi),
+                    scratch_band(&frame, src_b1, 32, 512, 512, 1.0, 0.0, tex_lo),
+                ],
+                qa: make_qa(1),
+            }],
+        })),
+    });
+    let px_overview = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_overview),
+    );
+
     let is_blue_base = |px: [u8; 4]| px[0] < 20 && px[1] < 20 && px[2] > 230;
+    let is_slate_matte_over_blue =
+        |px: [u8; 4]| !is_blue_base(px) && px[2] > 140 && px[2] < 210 && px[0] > 10 && px[1] > 10;
     let rgb_adj = pixel_at(&px_rgb, width, width / 2 + 5, height / 2);
     let rgb_far = pixel_at(&px_rgb, width, width / 2 + 24, height / 2);
     let scalar_adj = pixel_at(&px_scalar, width, width / 2 + 5, height / 2);
+    let scalar_far = pixel_at(&px_scalar, width, width / 2 + 24, height / 2);
     let scalar_cloud = pixel_at(&px_scalar, width, width / 2 - 5, height / 2);
+    let overview_adj = pixel_at(&px_overview, width, width / 2 + 5, height / 2);
+    let overview_cloud = pixel_at(&px_overview, width, width / 2 - 5, height / 2);
 
     assert!(
         is_blue_base(rgb_adj),
-        "RGB visual mode must dilate QA mask by 1 source texel onto adjacent clear texel, got {rgb_adj:?}"
+        "RGB native level=0 must dilate QA mask by 1 QA texel onto adjacent clear texel, got {rgb_adj:?}"
     );
     assert!(
         !is_blue_base(rgb_far) && rgb_far[1] > 200,
-        "RGB visual mode must keep clear texels 2+ texels from cloud unmasked (green), got {rgb_far:?}"
+        "RGB native level=0 must keep clear texels 2+ texels from cloud unmasked (green), got {rgb_far:?}"
     );
     assert!(
-        !is_blue_base(scalar_adj) && scalar_adj[1] > 100 && scalar_adj[1] > scalar_adj[0],
-        "Scalar scientific mode must NOT dilate QA mask (adjacent clear texel stays NDVI green), got {scalar_adj:?}"
+        is_slate_matte_over_blue(scalar_adj),
+        "Scalar NDVI native level=0 must apply identical 1-texel QA dilation (slate matte), got {scalar_adj:?}"
     );
     assert!(
-        is_blue_base(scalar_cloud),
-        "Scalar scientific mode must still mask exact cloud texel x=7, got {scalar_cloud:?}"
+        !is_blue_base(scalar_far) && scalar_far[1] > 100 && scalar_far[1] > scalar_far[0],
+        "Scalar NDVI native level=0 must keep clear texels 2+ texels from cloud unmasked (NDVI green), got {scalar_far:?}"
+    );
+    assert!(
+        is_slate_matte_over_blue(scalar_cloud),
+        "Scalar NDVI native level=0 must render slate matte on exact cloud texel x=7, got {scalar_cloud:?}"
+    );
+    assert!(
+        !is_blue_base(overview_adj) && overview_adj[1] > 100 && overview_adj[1] > overview_adj[0],
+        "Overview carrier_level=1 must disable dilation so adjacent texel stays NDVI green, got {overview_adj:?}"
+    );
+    assert!(
+        is_slate_matte_over_blue(overview_cloud),
+        "Overview carrier_level=1 must still mask exact cloud texel x=7 to slate matte, got {overview_cloud:?}"
     );
 }
 
@@ -1915,5 +1998,619 @@ fn band_math_gpu_ndiff_guards_negative_sentinel2_boa_reflectance() {
     assert!(
         br[1] > 140 && br[1] > br[0].saturating_add(30),
         "BR (+0.6, +0.2) must preserve positive NDVI +0.5 (RdYlGn green), got {br:?}"
+    );
+}
+
+#[test]
+fn true_color_soft_knee_shoulder_preserves_snow_highlights_and_exact_midtones() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (160u32, 160u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(32 * 1024 * 1024);
+    let frame = utm37_test_frame();
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(lat, lon, 25_000.0);
+    let config = QuadtreeConfig::default();
+
+    // 4 quadrants of neutral-grey reflectance on Sentinel-2 True Color `0.0..0.30`:
+    //   TL: rho = 0.24 (`u = 0.80`, at the shoulder knee -> exact identity sRGB 231!)
+    //   TR: rho = 0.30 (`u = 1.00`, start of snow / bright highlight)
+    //   BL: rho = 0.65 (`u = 2.167`, sunlit snowfield)
+    //   BR: rho = 0.90 (`u = 3.00`, peak alpine snow ridge -> strictly brighter, still < 255!)
+    let (sr, sg, sb) = (
+        SourceId::new(9960),
+        SourceId::new(9961),
+        SourceId::new(9962),
+    );
+    let val_fn = |x: u32, y: u32| -> f32 {
+        match (x < 16, y < 16) {
+            (true, true) => 0.24,
+            (false, true) => 0.30,
+            (true, false) => 0.65,
+            (false, false) => 0.90,
+        }
+    };
+    let (_, tr) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sr,
+        BandKey::Index(0),
+        32,
+        32,
+        val_fn,
+    );
+    let (_, tg) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sg,
+        BandKey::Index(0),
+        32,
+        32,
+        val_fn,
+    );
+    let (_, tb) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sb,
+        BandKey::Index(0),
+        32,
+        32,
+        val_fn,
+    );
+
+    let make_layer = |rgb_input_is_srgb: bool, rgb_max: [f32; 3]| DrawBandMathLayer {
+        mode: DrawBandMathMode::Rgb,
+        colormap: ColormapId::Grayscale,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 1.0,
+        rgb_min: [0.0; 3],
+        rgb_max,
+        rgb_gamma: 1.0,
+        rgb_input_is_srgb,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(&frame, sr, 1, 512, 512, 1.0, 0.0, Arc::clone(&tr)),
+                scratch_band(&frame, sg, 2, 512, 512, 1.0, 0.0, Arc::clone(&tg)),
+                scratch_band(&frame, sb, 3, 512, 512, 1.0, 0.0, Arc::clone(&tb)),
+            ],
+            qa: None,
+        }],
+    };
+
+    let mut snap_lin = build_empty_snapshot(cam, width, height, &config);
+    snap_lin.overlays.push(DrawOverlayLayer {
+        layer_id: 9960,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(make_layer(false, [0.30; 3]))),
+    });
+    let px_lin = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_lin),
+    );
+
+    let p24 = pixel_at(&px_lin, width, width / 2 - 20, height / 2 - 20);
+    let p30 = pixel_at(&px_lin, width, width / 2 + 20, height / 2 - 20);
+    let p65 = pixel_at(&px_lin, width, width / 2 - 20, height / 2 + 20);
+    let p90 = pixel_at(&px_lin, width, width / 2 + 20, height / 2 + 20);
+
+    // Exact identity at u = 0.80: linear 0.80 -> sRGB byte 231.
+    let expected_24 = linear_to_srgb_byte(0.80);
+    assert!(
+        p24[0].abs_diff(expected_24) <= 1 && p24[0] == p24[1] && p24[1] == p24[2],
+        "rho=0.24 (u=0.80) must preserve exact linear identity ({expected_24}), got {p24:?}"
+    );
+    // Snow highlights must be strictly increasing, neutral white-balanced, and never hard-clipped to 255!
+    assert!(
+        p24[0] < p30[0] && p30[0] < p65[0] && p65[0] < p90[0] && p90[0] < 255,
+        "snow highlights rho=0.24/0.30/0.65/0.90 must be strictly increasing and non-255: {p24:?} < {p30:?} < {p65:?} < {p90:?}"
+    );
+    assert!(
+        p90[0] == p90[1] && p90[1] == p90[2],
+        "neutral snow must stay neutral white-balanced without hue shift, got {p90:?}"
+    );
+
+    // Display-encoded sRGB inputs (`rgb_input_is_srgb = true`) must remain untouched (hard clamp at 1.0 -> 255).
+    let mut snap_srgb = build_empty_snapshot(cam, width, height, &config);
+    snap_srgb.overlays.push(DrawOverlayLayer {
+        layer_id: 9961,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(make_layer(true, [0.30; 3]))),
+    });
+    let px_srgb = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_srgb),
+    );
+    let srgb_90 = pixel_at(&px_srgb, width, width / 2 + 20, height / 2 + 20);
+    assert!(
+        srgb_90[0] >= 254 && srgb_90[1] >= 254 && srgb_90[2] >= 254,
+        "rgb_input_is_srgb=true must keep hard 1.0 clamp untouched, got {srgb_90:?}"
+    );
+
+    // Manual full-range linear stretch (`rgb_max = [0.90; 3]` > 0.55) disables the
+    // highlight shoulder so `rho = 0.90` (`u = 1.0`) reaches pure white `255`.
+    let mut snap_full = build_empty_snapshot(cam, width, height, &config);
+    snap_full.overlays.push(DrawOverlayLayer {
+        layer_id: 9962,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(make_layer(false, [0.90; 3]))),
+    });
+    let px_full = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_full),
+    );
+    let full_90 = pixel_at(&px_full, width, width / 2 + 20, height / 2 + 20);
+    assert!(
+        full_90[0] >= 254 && full_90[1] >= 254 && full_90[2] >= 254,
+        "manual high rgb_max stretch (0..0.90) must disable shoulder and reach pure 255 at u=1.0, got {full_90:?}"
+    );
+}
+
+#[test]
+fn qa_mask_gutter2_dilation_is_seamless_across_tiles_and_never_dilates_scl0() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (160u32, 160u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(32 * 1024 * 1024);
+    let frame = utm37_test_frame();
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(lat, lon, 60_000.0);
+    let config = QuadtreeConfig::default();
+
+    let (src_base, src_nir, src_red, src_scl) = (
+        SourceId::new(9970),
+        SourceId::new(9971),
+        SourceId::new(9972),
+        SourceId::new(9973),
+    );
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 0, 255, 255]
+        });
+    let (_, tex_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_nir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.8,
+    );
+    let (_, tex_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_red,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.1,
+    );
+
+    // Logical 32x32 SCL raster split into two adjacent `gutter = 2` tiles (each 16x32 valid -> 20x36 texels):
+    // - Left tile (global x in 0..16): ALL clear vegetation (SCL = 4).
+    // - Right tile (global x in 16..32):
+    //     - Upper half (global y < 16): Cloud High (SCL = 9) starting right on the seam `x = 16`!
+    //     - Lower half (global y >= 16): Swath NoData (SCL = 0) starting right on the seam `x = 16`!
+    let logical_scl = |gx: i32, gy: i32| -> u8 {
+        let cx = gx.clamp(0, 31);
+        let cy = gy.clamp(0, 31);
+        if cx < 16 {
+            4
+        } else if cy < 16 {
+            9
+        } else {
+            0
+        }
+    };
+    let tile_bytes = |origin_x: i32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 * 36);
+        for ly in 0..36i32 {
+            for lx in 0..20i32 {
+                out.push(logical_scl(origin_x + lx - 2, ly - 2));
+            }
+        }
+        out
+    };
+    let key_left = TileKey::from_stream(
+        src_scl,
+        TileStreamSpec::new(BandKey::Index(0), PixelFormat::R8Uint, 2, 2),
+        TileScheme::RasterPyramid { max_level: 0 },
+        0,
+        0,
+        0,
+    );
+    let key_right = TileKey::from_stream(
+        src_scl,
+        TileStreamSpec::new(BandKey::Index(0), PixelFormat::R8Uint, 2, 2),
+        TileScheme::RasterPyramid { max_level: 0 },
+        0,
+        1,
+        0,
+    );
+    let (tex_left, _) = gpu_cache
+        .upload_and_insert(
+            device,
+            queue,
+            key_left,
+            &DecodedTile::try_with_valid_region(
+                20,
+                36,
+                16,
+                32,
+                2,
+                PixelFormat::R8Uint,
+                tile_bytes(0),
+            )
+            .expect("left gutter=2"),
+        )
+        .expect("upload left gutter=2");
+    let (tex_right, _) = gpu_cache
+        .upload_and_insert(
+            device,
+            queue,
+            key_right,
+            &DecodedTile::try_with_valid_region(
+                20,
+                36,
+                16,
+                32,
+                2,
+                PixelFormat::R8Uint,
+                tile_bytes(16),
+            )
+            .expect("right gutter=2"),
+        )
+        .expect("upload right gutter=2");
+
+    let uv_inner = [2.0 / 20.0, 2.0 / 36.0, 16.0 / 20.0, 32.0 / 36.0];
+    let qa_two_tile = Some(DrawScratchMask {
+        warp: WarpPatchSet {
+            frame: Arc::clone(&frame),
+            image_width: 512,
+            image_height: 512,
+            segments: MIN_WARP_SEGMENTS,
+            patches: vec![
+                DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source: src_scl,
+                        relaid: 40,
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                        layout: OverlayVertexLayout::Standard,
+                    },
+                    cell_rect: [0.0, 0.0, 256.0, 512.0],
+                    uv_rect: uv_inner,
+                    carrier_level: 0,
+                    texture: tex_left,
+                },
+                DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source: src_scl,
+                        relaid: 40,
+                        level: 0,
+                        x: 1,
+                        y: 0,
+                        layout: OverlayVertexLayout::Standard,
+                    },
+                    cell_rect: [256.0, 0.0, 512.0, 512.0],
+                    uv_rect: uv_inner,
+                    carrier_level: 0,
+                    texture: tex_right,
+                },
+            ],
+        },
+        nodata_value: None,
+    });
+
+    let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(single_patch_layer(
+        &frame,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap.overlays.push(DrawOverlayLayer {
+        layer_id: 9970,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            mode: DrawBandMathMode::scalar(ndvi_expr),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -1.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
+            qa_mask: DrawQaMaskConfig {
+                enabled: true,
+                gpu_mode: 0,
+                mask_bits: (1u32 << 0) | (1u32 << 9),
+                dilate_mask_bits: 1u32 << 9, // strips SCL=0 swath edge!
+                dilate_radius_px: 2,
+            },
+            epochs: vec![DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_nir, 1, 512, 512, 1.0, 0.0, tex_nir),
+                    scratch_band(&frame, src_red, 2, 512, 512, 1.0, 0.0, tex_red),
+                ],
+                qa: qa_two_tile,
+            }],
+        })),
+    });
+
+    let pixels = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap));
+    let is_blue_base = |px: [u8; 4]| px[0] < 20 && px[1] < 20 && px[2] > 230;
+    let is_slate_matte =
+        |px: [u8; 4]| !is_blue_base(px) && px[2] > 140 && px[2] < 210 && px[0] > 10 && px[1] > 10;
+
+    // 1. Upper-left right next to tile seam (`x = width/2 - 3` falls inside left tile col 15,
+    //    within 2 QA texels of right tile's SCL=9 cloud at col 16): MUST dilate seamlessly across seam!
+    let seam_cloud_left = pixel_at(&pixels, width, width / 2 - 3, height / 2 - 40);
+    // 2. Upper-left far from seam (`x = width/2 - 35`, >= 4 QA texels away): clear NDVI green.
+    let far_clear_left = pixel_at(&pixels, width, width / 2 - 35, height / 2 - 40);
+    // 3. Lower-left right next to tile seam (`x = width/2 - 3, y = height/2 + 40`, well below the
+    //    upper-half SCL=9 cloud and directly adjacent to right tile's SCL=0 swath border):
+    //    MUST NOT dilate SCL=0 -> stays clear NDVI green!
+    let seam_nodata_left = pixel_at(&pixels, width, width / 2 - 3, height / 2 + 40);
+    // 4. Lower-right inside SCL=0 swath border: MUST stay transparent blue base (never matte!).
+    let swath_nodata_right = pixel_at(&pixels, width, width / 2 + 20, height / 2 + 40);
+
+    assert!(
+        is_slate_matte(seam_cloud_left),
+        "gutter=2 dilation must cross tile boundary cleanly onto left tile (slate matte), got {seam_cloud_left:?}"
+    );
+    assert!(
+        !is_blue_base(far_clear_left)
+            && far_clear_left[1] > 100
+            && far_clear_left[1] > far_clear_left[0],
+        "clear pixel beyond 2px dilation radius must stay NDVI green, got {far_clear_left:?}"
+    );
+    assert!(
+        !is_blue_base(seam_nodata_left)
+            && seam_nodata_left[1] > 100
+            && seam_nodata_left[1] > seam_nodata_left[0],
+        "SCL=0 swath edge must NEVER dilate into adjacent clear land, got {seam_nodata_left:?}"
+    );
+    assert!(
+        is_blue_base(swath_nodata_right),
+        "SCL=0 swath edge itself must stay transparent blue base (never slate matte), got {swath_nodata_right:?}"
+    );
+}
+
+#[test]
+fn scalar_cloud_free_composite_shows_slate_matte_only_when_all_scenes_masked() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (160u32, 160u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(32 * 1024 * 1024);
+    let frame = utm37_test_frame();
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(lat, lon, 25_000.0);
+    let config = QuadtreeConfig::default();
+
+    let (src_base, s0_nir, s0_red, s0_scl, s1_nir, s1_red, s1_scl) = (
+        SourceId::new(9980),
+        SourceId::new(9981),
+        SourceId::new(9982),
+        SourceId::new(9983),
+        SourceId::new(9984),
+        SourceId::new(9985),
+        SourceId::new(9986),
+    );
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 0, 255, 255]
+        });
+    // Bottom-right quadrant is NaN (out-of-footprint) in both scenes; others have valid reflectance.
+    let band_nir = |x: u32, y: u32| if x >= 16 && y >= 16 { f32::NAN } else { 0.8 };
+    let band_red = |x: u32, y: u32| if x >= 16 && y >= 16 { f32::NAN } else { 0.1 };
+    let (_, t0_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s0_nir,
+        BandKey::Index(0),
+        32,
+        32,
+        band_nir,
+    );
+    let (_, t0_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s0_red,
+        BandKey::Index(0),
+        32,
+        32,
+        band_red,
+    );
+    let (_, t1_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s1_nir,
+        BandKey::Index(0),
+        32,
+        32,
+        band_nir,
+    );
+    let (_, t1_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s1_red,
+        BandKey::Index(0),
+        32,
+        32,
+        band_red,
+    );
+
+    // Quadrants across 2 stacked scenes (Scene 0 bottom/older -> Scene 1 top/newer):
+    //   TL: Scene 0 clear (SCL=4), Scene 1 cloud (SCL=9) -> Scene 0 clear fallback wins (NDVI green)!
+    //   TR: Scene 0 cloud (SCL=9), Scene 1 snow (SCL=11) -> ALL scenes QA-masked in-footprint -> slate matte!
+    //   BL: Scene 0 swath nodata (SCL=0), Scene 1 swath nodata (SCL=0) -> transparent blue base!
+    //   BR: Scene 0 NaN + SCL=9, Scene 1 NaN + SCL=9 -> out-of-footprint optical NaN -> transparent blue base!
+    let (_, t0_scl) = upload_r8u_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s0_scl,
+        32,
+        32,
+        |x, y| match (x < 16, y < 16) {
+            (true, true) => 4,
+            (false, true) => 9,
+            (true, false) => 0,
+            (false, false) => 9,
+        },
+    );
+    let (_, t1_scl) = upload_r8u_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        s1_scl,
+        32,
+        32,
+        |x, y| match (x < 16, y < 16) {
+            (true, true) => 9,
+            (false, true) => 11,
+            (true, false) => 0,
+            (false, false) => 9,
+        },
+    );
+
+    let make_qa = |src: SourceId, relaid: u64, tex: Arc<GpuTile>| {
+        Some(DrawScratchMask {
+            warp: WarpPatchSet {
+                frame: Arc::clone(&frame),
+                image_width: 512,
+                image_height: 512,
+                segments: MIN_WARP_SEGMENTS,
+                patches: vec![DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source: src,
+                        relaid,
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                        layout: OverlayVertexLayout::Standard,
+                    },
+                    cell_rect: [0.0, 0.0, 512.0, 512.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    carrier_level: 0,
+                    texture: tex,
+                }],
+            },
+            nodata_value: None,
+        })
+    };
+
+    let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+    let scl_bits = (1u32 << 0) | (1u32 << 9) | (1u32 << 11);
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(single_patch_layer(
+        &frame,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap.overlays.push(DrawOverlayLayer {
+        layer_id: 9980,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            mode: DrawBandMathMode::scalar(ndvi_expr),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -1.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
+            qa_mask: DrawQaMaskConfig {
+                enabled: true,
+                gpu_mode: 0,
+                mask_bits: scl_bits,
+                dilate_mask_bits: scl_bits & !1,
+                dilate_radius_px: 0,
+            },
+            epochs: vec![
+                DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, s0_nir, 1, 512, 512, 1.0, 0.0, t0_nir),
+                        scratch_band(&frame, s0_red, 2, 512, 512, 1.0, 0.0, t0_red),
+                    ],
+                    qa: make_qa(s0_scl, 3, t0_scl),
+                },
+                DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, s1_nir, 4, 512, 512, 1.0, 0.0, t1_nir),
+                        scratch_band(&frame, s1_red, 5, 512, 512, 1.0, 0.0, t1_red),
+                    ],
+                    qa: make_qa(s1_scl, 6, t1_scl),
+                },
+            ],
+        })),
+    });
+
+    let pixels = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap));
+    let is_blue_base = |px: [u8; 4]| px[0] < 20 && px[1] < 20 && px[2] > 230;
+    let is_slate_matte =
+        |px: [u8; 4]| !is_blue_base(px) && px[2] > 140 && px[2] < 210 && px[0] > 10 && px[1] > 10;
+
+    let tl = pixel_at(&pixels, width, width / 2 - 20, height / 2 - 20);
+    let tr = pixel_at(&pixels, width, width / 2 + 20, height / 2 - 20);
+    let bl = pixel_at(&pixels, width, width / 2 - 20, height / 2 + 20);
+    let br = pixel_at(&pixels, width, width / 2 + 20, height / 2 + 20);
+
+    assert!(
+        !is_blue_base(tl) && tl[1] > 100 && tl[1] > tl[0],
+        "TL: clear older Scene 0 must survive upper Scene 1 SCL=9 cloud (NDVI green), got {tl:?}"
+    );
+    assert!(
+        is_slate_matte(tr),
+        "TR: all-scenes-masked in-footprint cloud+snow must render neutral dark slate matte, got {tr:?}"
+    );
+    assert!(
+        is_blue_base(bl),
+        "BL: SCL=0 swath nodata across all scenes must stay transparent blue base, got {bl:?}"
+    );
+    assert!(
+        is_blue_base(br),
+        "BR: out-of-footprint optical NaN must stay transparent blue base, got {br:?}"
     );
 }

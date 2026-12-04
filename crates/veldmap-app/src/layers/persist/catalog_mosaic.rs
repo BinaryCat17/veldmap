@@ -39,6 +39,8 @@ pub(crate) struct SavedCatalogMosaicEntry {
     pub(crate) compare: Option<CatalogMosaicCompareMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) style: Option<BandMathStyleSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qa_snow_user_overridden: Option<bool>,
     #[serde(flatten)]
     pub(crate) diff: SavedDiffStyle,
 }
@@ -55,6 +57,7 @@ impl Default for SavedCatalogMosaicEntry {
             max_cloud_cover: DEFAULT_MOSAIC_MAX_CLOUD_COVER,
             compare: Some(CatalogMosaicCompareMode::Single),
             style: None,
+            qa_snow_user_overridden: None,
             diff: SavedDiffStyle::default(),
         }
     }

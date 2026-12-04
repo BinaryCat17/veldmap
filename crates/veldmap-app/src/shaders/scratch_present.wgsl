@@ -14,11 +14,19 @@ const SCRATCH_PRESENT_RGBA0_PASSTHROUGH: u32 = 0u;
 const SCRATCH_PRESENT_RGBA0_MULTIPLY: u32 = 1u;
 const SCRATCH_PRESENT_RGBA_CROSS_FADE: u32 = 2u;
 
+/// Neutral dark slate matte matching `band_math_common.wgsl` (IEC sRGB
+/// `(0.11, 0.125, 0.157)` in linear light, straight alpha `0.58`).
+const QA_MATTE_LINEAR_RGB: vec3<f32> = vec3<f32>(0.011612245, 0.014443844, 0.021219010);
+const QA_MATTE_ALPHA: f32 = 0.58;
+
 struct ScratchPresentUniform {
     mode: u32,
     opacity: f32,
     blend_t: f32,
-    _pad0: u32,
+    /// When non-zero (`Rgba0Passthrough` on multi-scene scalar bakes), pixels
+    /// whose baked alpha sits in `(0.001, 0.75)` (sentinel `128 / 255`) render
+    /// as the neutral dark slate QA matte instead of raw baked RGB.
+    qa_matte_sentinel: u32,
 };
 
 @group(0) @binding(0) var rgba0_tex: texture_2d<f32>;
@@ -69,6 +77,9 @@ fn fs_present(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> 
         out_color = cross_fade_straight(c0, c1, params.blend_t);
     } else {
         out_color = load_rgba_safe(rgba0_tex, px);
+        if params.qa_matte_sentinel != 0u && out_color.a > 0.001 && out_color.a < 0.75 {
+            out_color = vec4<f32>(QA_MATTE_LINEAR_RGB, QA_MATTE_ALPHA);
+        }
     }
 
     let alpha = out_color.a * opacity;

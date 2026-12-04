@@ -24,6 +24,19 @@ use super::scratch_epoch::{
     record_band_epoch_scratch,
 };
 
+/// Upper `rgb_max` reflectance bound at or below which physical linear RGB
+/// enables the C1 highlight roll-off shoulder (covers built-in `0.30` True
+/// Color, `0.35` custom default, and `0.45` NIR/SWIR false-color presets while
+/// letting manual full-range `0..1` or unscaled DN stretches reach pure `1.0`).
+pub(super) const RGB_SHOULDER_MAX_REFLECTANCE: f32 = 0.55;
+
+pub(super) fn should_enable_rgb_shoulder(rgb_max: [f32; 3], rgb_input_is_srgb: bool) -> bool {
+    !rgb_input_is_srgb
+        && rgb_max
+            .iter()
+            .all(|&m| m.is_finite() && m > 0.0 && m <= RGB_SHOULDER_MAX_REFLECTANCE)
+}
+
 /// Shared inputs for packing and pushing one [`BandMathCompositeUniform`]
 /// across single-epoch `BandMath`, dual-epoch `TemporalDiff`, and `BandMathRgb`
 /// scratch bakes.
@@ -41,6 +54,8 @@ pub(super) struct CompositeUniformSpec {
     pub(super) has_active_mask: bool,
     pub(super) diff_slot: u32,
     pub(super) diff_sign: DiffSign,
+    pub(super) epoch_a_matte_enabled: bool,
+    pub(super) rgb_shoulder_enabled: bool,
 }
 
 impl CompositeUniformSpec {
@@ -71,6 +86,8 @@ impl CompositeUniformSpec {
             has_active_mask: false,
             diff_slot: 0,
             diff_sign: DiffSign::PostMinusPre,
+            epoch_a_matte_enabled: false,
+            rgb_shoulder_enabled: false,
         }
     }
 }
@@ -105,6 +122,10 @@ pub(super) fn push_composite_uniform(
         mask_enabled: u32::from(spec.has_active_mask),
         diff_slot: spec.diff_slot,
         diff_sign: spec.diff_sign.as_u32(),
+        epoch_a_matte_enabled: u32::from(spec.epoch_a_matte_enabled),
+        rgb_shoulder_enabled: u32::from(spec.rgb_shoulder_enabled),
+        _pad0: 0,
+        _pad1: 0,
     })
 }
 
@@ -114,11 +135,21 @@ pub(super) fn push_present_uniform(
     opacity: f32,
     blend_t: f32,
 ) -> u32 {
+    push_present_uniform_with_matte(arena, mode, opacity, blend_t, false)
+}
+
+pub(super) fn push_present_uniform_with_matte(
+    arena: &mut DynamicUniformArena,
+    mode: ScratchPresentMode,
+    opacity: f32,
+    blend_t: f32,
+    qa_matte_sentinel: bool,
+) -> u32 {
     arena.push(&ScratchPresentUniform {
         mode: mode.as_u32(),
         opacity,
         blend_t: blend_t.clamp(0.0, 1.0),
-        _pad0: 0,
+        qa_matte_sentinel: u32::from(qa_matte_sentinel),
     })
 }
 
@@ -130,6 +161,9 @@ pub(super) struct PreparedBandMathScene {
     pub(super) scissor: [u32; 4],
     pub(super) prepared: PreparedBandEpoch,
     pub(super) bake_composite_offset: Option<u32>,
+    /// Whether to run `composite_rgba_qa_matte` before `composite_rgba_bake`
+    /// to stamp sentinel alpha `128 / 255` on in-footprint QA-masked scalar pixels.
+    pub(super) record_qa_matte: bool,
 }
 
 /// Prepared dynamic uniform offsets and clamped scissor bounds for one
@@ -145,10 +179,6 @@ pub(super) struct PreparedBandMath {
 
 /// Push uniforms for every visible ready scene in `epochs`, intersecting each
 /// scene's projected AABB scissor with `layer_scissor`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper shared by BandMath, TemporalDiff, and BandMathRgb CrossFade"
-)]
 pub(super) fn push_visible_band_scenes(
     ctx: &BandMathUniformCtx<'_>,
     arena: &mut DynamicUniformArena,
@@ -157,7 +187,6 @@ pub(super) fn push_visible_band_scenes(
     band_count: usize,
     qa_mask: DrawQaMaskConfig,
     mrt_flags: &[bool],
-    dilate_mask: bool,
 ) -> Vec<PreparedBandMathScene> {
     let mut scenes = Vec::new();
     for (scene_idx, epoch) in epochs.iter().enumerate() {
@@ -179,13 +208,13 @@ pub(super) fn push_visible_band_scenes(
             epoch.qa.as_ref(),
             qa_mask,
             use_mrt,
-            dilate_mask,
         );
         scenes.push(PreparedBandMathScene {
             scene_idx,
             scissor: scene_scissor,
             prepared,
             bake_composite_offset: None,
+            record_qa_matte: false,
         });
     }
     scenes
@@ -200,6 +229,7 @@ pub(super) fn push_scene_bake_uniforms(
     scenes: &mut [PreparedBandMathScene],
     bake_spec: CompositeUniformSpec,
 ) {
+    let is_scalar_bake = bake_spec.mode == BandMathCompositeMode::ScalarExprBake;
     for scene in scenes {
         let bake_offset = push_composite_uniform(
             arena,
@@ -209,6 +239,8 @@ pub(super) fn push_scene_bake_uniforms(
             },
         );
         scene.bake_composite_offset = Some(bake_offset);
+        scene.record_qa_matte =
+            is_scalar_bake && (scene.prepared.has_active_mask || bake_spec.diff_slot != 0);
     }
 }
 
@@ -218,7 +250,7 @@ pub(super) fn push_scene_bake_uniforms(
 /// - `scenes.len() > 1`: per-scene full-alpha (`opacity = 1.0`) bake uniforms
 ///   stored in `scene.bake_composite_offset` plus one outer
 ///   `ScratchPresent(Rgba0Passthrough, base_spec.opacity)` uniform
-///   (`use_rgba_present = true`).
+///   (`use_rgba_present = true`, with `qa_matte_sentinel` enabled for scalar bakes).
 pub(super) fn push_scenes_composite_or_bake_uniforms(
     arena: &mut DynamicUniformArena,
     scenes: &mut [PreparedBandMathScene],
@@ -235,19 +267,27 @@ pub(super) fn push_scenes_composite_or_bake_uniforms(
         return (composite_offset, false);
     }
 
+    let is_scalar = base_spec.mode == BandMathCompositeMode::ScalarExpr;
+    let bake_mode = if is_scalar {
+        BandMathCompositeMode::ScalarExprBake
+    } else {
+        base_spec.mode
+    };
     push_scene_bake_uniforms(
         arena,
         scenes,
         CompositeUniformSpec {
+            mode: bake_mode,
             opacity: 1.0,
             ..base_spec
         },
     );
-    let present_offset = push_present_uniform(
+    let present_offset = push_present_uniform_with_matte(
         arena,
         ScratchPresentMode::Rgba0Passthrough,
         base_spec.opacity,
         0.0,
+        is_scalar,
     );
     (present_offset, true)
 }
@@ -311,6 +351,17 @@ pub(super) fn bake_band_scenes_to_rgba_slot<'a>(
         }
         let attachments = [color_load_attachment(target_view)];
         let mut pass = begin_color_only_pass(encoder, pass_label, &attachments);
+        if scene.record_qa_matte {
+            record_band_math_fullscreen_draw(
+                &mut pass,
+                &ctx.pipelines.composite_rgba_qa_matte,
+                scene.scissor,
+                scratch_bg,
+                ctx.arena,
+                bake_offset,
+                palette_bg,
+            );
+        }
         record_band_math_fullscreen_draw(
             &mut pass,
             &ctx.pipelines.composite_rgba_bake,
@@ -407,10 +458,6 @@ pub(super) fn push_band_math_uniforms(
     };
 
     let n = bm.mode.required_bands();
-    // Enable 3x3 source-texel QA dilation strictly for visual RGB composites
-    // (trimming 20 m cloud-edge halos) while preserving exact 1:1 source-texel
-    // masking for scientific scalar indices to match CPU CursorProber & Analytics.
-    let dilate_mask = matches!(bm.mode, DrawBandMathMode::Rgb);
     let mut scenes = push_visible_band_scenes(
         ctx,
         arena,
@@ -419,7 +466,6 @@ pub(super) fn push_band_math_uniforms(
         n,
         bm.qa_mask,
         mrt_flags,
-        dilate_mask,
     );
     if scenes.is_empty() {
         return PreparedBandMath {
@@ -441,6 +487,7 @@ pub(super) fn push_band_math_uniforms(
             rgb_max: bm.rgb_max,
             rgb_gamma: bm.rgb_gamma,
             invert_colormap: bm.invert_colormap,
+            rgb_shoulder_enabled: should_enable_rgb_shoulder(bm.rgb_max, bm.rgb_input_is_srgb),
             ..CompositeUniformSpec::from_mode(&bm.mode, bm.rgb_input_is_srgb, opacity)
         },
     );

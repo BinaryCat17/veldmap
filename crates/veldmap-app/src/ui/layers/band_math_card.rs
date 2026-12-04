@@ -298,7 +298,7 @@ pub(in crate::ui) fn show_qa_mask_controls(
     actions: &mut Vec<LayerUiAction>,
     wrap_edit: &mut impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
-    let default_bits = bm.qa_schema.default_masked_bits();
+    let default_bits = bm.qa_default_mask_bits;
     let header_title = format!("{} Mask", bm.qa_schema.name());
     ui.separator();
     ui.horizontal(|ui| {
@@ -315,7 +315,10 @@ pub(in crate::ui) fn show_qa_mask_controls(
                 wrap_edit(BandMathEdit::SetQaMaskEnabled(enabled)),
             ));
         }
-        if enabled && bm.qa_mask_bits != default_bits && ui.small_button("Default").clicked() {
+        if enabled
+            && (bm.qa_mask_bits != default_bits || bm.qa_snow_user_overridden)
+            && ui.small_button("Default").clicked()
+        {
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
                 wrap_edit(BandMathEdit::SetQaMaskBits(default_bits)),
@@ -325,6 +328,31 @@ pub(in crate::ui) fn show_qa_mask_controls(
     if !bm.qa_mask_enabled {
         return;
     }
+
+    let dilation_labels: [&str; 3] = match bm.qa_schema.id() {
+        "sentinel2_scl" => ["0 m", "20 m", "40 m"],
+        "landsat_qa_pixel" => ["0 m", "30 m", "60 m"],
+        _ => ["0 px", "1 px", "2 px"],
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(egui::RichText::new("Edge buffer").small())
+            .on_hover_text(
+                "Expand cloud/shadow/snow QA mask at native QA resolution (applied identically to RGB, scalar indices, cursor probing, and analytics)",
+            );
+        for (px, label) in dilation_labels.into_iter().enumerate() {
+            let px_u8 = px as u8;
+            if ui
+                .selectable_label(bm.qa_dilation_px == px_u8, egui::RichText::new(label).small())
+                .clicked()
+                && bm.qa_dilation_px != px_u8
+            {
+                actions.push(LayerUiAction::edit_raster(
+                    layer_id,
+                    wrap_edit(BandMathEdit::SetQaDilationPx(px_u8)),
+                ));
+            }
+        }
+    });
 
     let mut bits = bm.qa_mask_bits;
     let mut changed = false;

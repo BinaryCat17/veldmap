@@ -1,4 +1,4 @@
-//! Shared per-epoch `R32Float` + optional boolean-`R8Uint` QA mask scratch
+//! Shared per-epoch `R32Float` + optional tri-state `R8Uint` QA mask scratch
 //! uniform preparation and render-pass recording reused by single-epoch
 //! `BandMath` and dual-epoch temporal (`TemporalDiff`, `TemporalCrossFade`)
 //! layers.
@@ -257,27 +257,40 @@ fn push_mask_uniforms(
     eye: DVec3,
     qa: Option<&DrawScratchMask>,
     qa_mask: DrawQaMaskConfig,
-    dilate_mask: bool,
 ) -> (Vec<Option<u32>>, bool) {
     let has_active_mask = qa.is_some_and(|m| qa_mask.enabled && !m.warp.is_empty());
     let mask_offsets = if has_active_mask && let Some(qa) = qa {
         let has_nodata = u32::from(qa.nodata_value.is_some());
         let nodata_value = qa.nodata_value.unwrap_or(0);
-        let dilate = u32::from(dilate_mask);
+        let native_dilate_radius = u32::from(qa_mask.dilate_radius_px.min(2));
         stage_patch_uniforms(
             meshes,
             arena,
             eye,
             &qa.warp.patches,
             Some(OverlayVertexLayout::Standard),
-            |_, patch, offset_eye| ScratchMaskPatchUniform {
-                offset_eye,
-                qa_mode: qa_mask.gpu_mode,
-                uv_rect: patch.uv_rect,
-                qa_mask_bits: qa_mask.mask_bits,
-                has_nodata,
-                nodata_value,
-                dilate_mask: dilate,
+            |_, patch, offset_eye| {
+                // Only dilate at native QA resolution (`carrier_level == 0`) so
+                // coarse overviews (`carrier_level > 0`) never explode into
+                // 480–960 m holes.
+                let dilate_radius_px = if patch.carrier_level == 0 {
+                    native_dilate_radius
+                } else {
+                    0
+                };
+                ScratchMaskPatchUniform {
+                    offset_eye,
+                    qa_mode: qa_mask.gpu_mode,
+                    uv_rect: patch.uv_rect,
+                    qa_mask_bits: qa_mask.mask_bits,
+                    has_nodata,
+                    nodata_value,
+                    dilate_radius_px,
+                    dilate_mask_bits: qa_mask.dilate_mask_bits,
+                    gutter: u32::from(patch.texture.gutter),
+                    valid_w: patch.texture.valid_w,
+                    valid_h: patch.texture.valid_h,
+                }
             },
         )
     } else {
@@ -286,10 +299,6 @@ fn push_mask_uniforms(
     (mask_offsets, has_active_mask)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper bundles per-epoch band/mask uniform staging inputs"
-)]
 pub(super) fn push_band_epoch_uniforms(
     meshes: &OverlayMeshPool,
     arena: &mut DynamicUniformArena,
@@ -298,7 +307,6 @@ pub(super) fn push_band_epoch_uniforms(
     qa: Option<&DrawScratchMask>,
     qa_mask: DrawQaMaskConfig,
     use_mrt: bool,
-    dilate_mask: bool,
 ) -> PreparedBandEpoch {
     let (mrt_patch_offsets, per_band_offsets) =
         if use_mrt && bands.len() >= 2 && bands.iter().all(|b| b.single_piece().is_some()) {
@@ -309,8 +317,7 @@ pub(super) fn push_band_epoch_uniforms(
         } else {
             (None, push_per_band_uniforms(meshes, arena, eye, bands))
         };
-    let (mask_offsets, has_active_mask) =
-        push_mask_uniforms(meshes, arena, eye, qa, qa_mask, dilate_mask);
+    let (mask_offsets, has_active_mask) = push_mask_uniforms(meshes, arena, eye, qa, qa_mask);
     PreparedBandEpoch {
         mrt_patch_offsets,
         per_band_offsets,
@@ -410,8 +417,8 @@ pub(super) fn record_scratch_single_patches<'a>(
 
 /// Rasterize `band_count` `R32Float` bands (quiet-NaN initialized via merged
 /// `LoadOp::Clear(TRANSPARENT)` + scissored NaN fill) into `float_views[0..band_count]`
-/// plus optional boolean `R8Uint` QA mask (`0u` clear/uncovered, `1u` masked)
-/// into `mask_view`.
+/// plus optional tri-state `R8Uint` QA mask (`0u` clear/uncovered, `1u` swath
+/// nodata, `2u` in-footprint masked) into `mask_view`.
 pub(super) fn record_band_epoch_scratch<'a>(
     meshes: &'a OverlayMeshPool,
     encoder: &mut wgpu::CommandEncoder,
@@ -546,11 +553,11 @@ pub(super) fn record_band_epoch_scratch<'a>(
         && let Some(qa) = qa
         && let Some(mask_view) = ctx.scratch.mask_view()
     {
-        // Boolean QA mask scratch: cleared to `0u` (clear / uncovered).
+        // Tri-state QA mask scratch: cleared to `0u` (clear / uncovered).
         let attachments = [color_clear_attachment(mask_view, wgpu::Color::TRANSPARENT)];
         let mut pass = begin_color_only_pass(
             encoder,
-            "band-math R8Uint boolean QA mask scratch pass",
+            "band-math R8Uint tri-state QA mask scratch pass",
             &attachments,
         );
         pass.set_scissor_rect(sx, sy, sw, sh);
