@@ -15,6 +15,7 @@ pub use gpu_cache::{GpuTile, GpuTileCache};
 pub(crate) use upload_queue::{DEFAULT_UPLOAD_BYTE_BUDGET, DEFAULT_UPLOAD_TIME_BUDGET};
 pub use upload_queue::{
     PendingUploads, UploadBatchReport, UploadChannelClosed, UploadPassParams, UploadSender,
+    WantedTileSet,
 };
 
 /// Estimated GPU byte footprint of one square `Rgba8UnormSrgb` display tile

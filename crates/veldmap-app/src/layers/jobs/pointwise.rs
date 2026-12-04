@@ -376,6 +376,7 @@ fn spawn_remote_pointwise_job(
         let job_cancel = cancel.clone();
         let job = DecodeJob {
             key: DecodeJobKey::Tile(tile_key),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
             cancel,
             work: Box::new(move || {
@@ -416,6 +417,7 @@ fn submit_direct_pointwise_job(
     let pool = runtime.pool_for_source(source.is_remote());
     let job = DecodeJob {
         key: DecodeJobKey::Tile(tile_key),
+        priority: veldmap_core::tile::TilePriority::default(),
         queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
         cancel: cancel.clone(),
         work: Box::new(move || {

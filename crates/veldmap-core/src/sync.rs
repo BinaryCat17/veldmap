@@ -87,6 +87,13 @@ impl CancelToken {
         self.state.cancelled.load(Ordering::Acquire)
     }
 
+    /// Return whether `self` and `other` reference the exact same underlying
+    /// cancellation state (i.e., are clones of the same token).
+    #[inline]
+    pub fn same_token(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Trigger cancellation, waking every awaiting [`CancelledFuture`],
     /// cancelling all live child tokens, and invoking every registered
     /// [`Self::on_cancel_guarded`] callback outside the internal lock.

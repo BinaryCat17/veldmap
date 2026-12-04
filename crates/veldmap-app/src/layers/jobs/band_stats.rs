@@ -80,6 +80,7 @@ fn build_stats_decode_job(
             band,
             layer_tag,
         },
+        priority: veldmap_core::tile::TilePriority::default(),
         queued_bytes: 16 * 1024,
         cancel,
         work: Box::new(move || {

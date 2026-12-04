@@ -1,8 +1,9 @@
-//! Priority-evicting, byte-bounded, coarsest-first job queue backing
-//! [`super::DecodePool`].
+//! Priority-evicting, byte-bounded job queue backing [`super::DecodePool`],
+//! ordering tile decodes by pinned root, center-first coarse progressive
+//! ancestors, and center-first leaves (breaking ties coarsest-first).
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileKey};
+use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileKey, TilePriority};
 
 /// Deduplication and scheduling identity for a [`DecodeJob`], cleanly
 /// distinguishing remote opens, interactive cursor probes, background
@@ -30,7 +31,10 @@ pub enum DecodeJobKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct DecodeJobPriority(DecodeJobKey);
+pub(super) struct DecodeJobPriority {
+    key: DecodeJobKey,
+    tile_priority: TilePriority,
+}
 
 impl DecodeJobKey {
     const fn priority_tier(self) -> u8 {
@@ -47,11 +51,11 @@ impl DecodeJobKey {
 
 impl Ord for DecodeJobPriority {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let tier_cmp = self.0.priority_tier().cmp(&other.0.priority_tier());
+        let tier_cmp = self.key.priority_tier().cmp(&other.key.priority_tier());
         if tier_cmp != std::cmp::Ordering::Equal {
             return tier_cmp;
         }
-        match (self.0, other.0) {
+        match (self.key, other.key) {
             (DecodeJobKey::Open(a), DecodeJobKey::Open(b)) => a.cmp(&b),
             (DecodeJobKey::ClickInspect(a), DecodeJobKey::ClickInspect(b)) => a.cmp(&b),
             (
@@ -84,9 +88,10 @@ impl Ord for DecodeJobPriority {
                     layer_tag: l2,
                 },
             ) => (s1, b1, l1).cmp(&(s2, b2, l2)),
-            (DecodeJobKey::Tile(a), DecodeJobKey::Tile(b)) => {
-                a.coarsest_first_key().cmp(&b.coarsest_first_key())
-            }
+            (DecodeJobKey::Tile(a), DecodeJobKey::Tile(b)) => self
+                .tile_priority
+                .order_key(a)
+                .cmp(&other.tile_priority.order_key(b)),
             (DecodeJobKey::Pass(a), DecodeJobKey::Pass(b)) => a.cmp(&b),
             _ => std::cmp::Ordering::Equal,
         }
@@ -103,6 +108,7 @@ impl DecodeJobKey {
     /// Coarseness rank (smaller = higher priority). Open, Pass, Probe, and
     /// BandStats jobs run at equal rank `0` and never evict one another or root
     /// tiles.
+    #[cfg(test)]
     pub(super) const fn coarseness_rank(self) -> u8 {
         match self {
             Self::Tile(key) => key.scheme.coarseness_rank(key.level),
@@ -113,10 +119,44 @@ impl DecodeJobKey {
             | Self::BandStats { .. } => 0,
         }
     }
+}
 
-    /// Total deterministic priority key (smaller = dispatched first).
-    pub(super) const fn priority_key(self) -> DecodeJobPriority {
-        DecodeJobPriority(self)
+/// Return whether an incoming `(inc_key, inc_prio)` job is allowed to evict a
+/// queued `(vic_key, vic_prio)` job under queue cap / byte-budget pressure.
+///
+/// Never evicts non-tile control jobs (`Open`, `ClickInspect`, `Probe`,
+/// `BandStats`, `Pass`) or root `Tile` jobs (`vic_prio.is_pinned_root` or
+/// `coarseness_rank == 0`). For two `Tile` jobs, uses a strict comparison on
+/// `(tier, dist_rank, coarseness_rank)` (omitting `(x, y)` to prevent
+/// equal-priority churn).
+const fn can_evict_victim(
+    inc_key: DecodeJobKey,
+    inc_prio: TilePriority,
+    vic_key: DecodeJobKey,
+    vic_prio: TilePriority,
+) -> bool {
+    let DecodeJobKey::Tile(vic_tk) = vic_key else {
+        return false;
+    };
+    let vic_coarse = vic_tk.scheme.coarseness_rank(vic_tk.level);
+    if vic_prio.is_pinned_root || vic_coarse == 0 {
+        return false;
+    }
+    match inc_key {
+        DecodeJobKey::Tile(inc_tk) => {
+            let inc_coarse = inc_tk.scheme.coarseness_rank(inc_tk.level);
+            let inc_tuple = (inc_prio.tier(), inc_prio.dist_rank, inc_coarse);
+            let vic_tuple = (vic_prio.tier(), vic_prio.dist_rank, vic_coarse);
+            inc_tuple.0 < vic_tuple.0
+                || (inc_tuple.0 == vic_tuple.0
+                    && (inc_tuple.1 < vic_tuple.1
+                        || (inc_tuple.1 == vic_tuple.1 && inc_tuple.2 < vic_tuple.2)))
+        }
+        DecodeJobKey::Open(_)
+        | DecodeJobKey::ClickInspect(_)
+        | DecodeJobKey::Probe { .. }
+        | DecodeJobKey::BandStats { .. }
+        | DecodeJobKey::Pass(_) => true,
     }
 }
 
@@ -124,11 +164,24 @@ impl DecodeJobKey {
 /// [`super::DecodePoolHandle`].
 pub struct DecodeJob {
     pub key: DecodeJobKey,
+    /// Scheduling priority for `DecodeJobKey::Tile` jobs (pinned root ->
+    /// center-first coarse progressive ancestors -> center-first leaves).
+    pub priority: TilePriority,
     /// Accounted payload/working bytes charged against `max_pending_bytes`.
     pub queued_bytes: usize,
     pub cancel: CancelToken,
     /// Decode closure executed on a worker thread inside `catch_unwind`.
     pub work: Box<dyn FnOnce() + Send + 'static>,
+}
+
+impl DecodeJob {
+    /// Total deterministic priority key (smaller = dispatched first).
+    pub(super) const fn priority_key(&self) -> DecodeJobPriority {
+        DecodeJobPriority {
+            key: self.key,
+            tile_priority: self.priority,
+        }
+    }
 }
 
 /// Reason a [`DecodeJob`] was not admitted by [`super::DecodePoolHandle::try_submit`],
@@ -225,28 +278,31 @@ impl DecodeQueue {
     }
 
     /// Plan eviction victims transactionally before mutating the queue so
-    /// rejecting an incoming job never destroys valid finer queued jobs
-    /// (always permitting a single job into an empty queue).
-    fn plan_evictions(&self, key: DecodeJobKey, incoming_bytes: usize) -> Option<Vec<usize>> {
+    /// rejecting an incoming job never destroys valid queued jobs (always
+    /// permitting a single job into an empty queue).
+    fn plan_evictions(
+        &self,
+        key: DecodeJobKey,
+        priority: TilePriority,
+        incoming_bytes: usize,
+    ) -> Option<Vec<usize>> {
         if self.fits_incoming(self.jobs.len(), self.queued_bytes, incoming_bytes) {
             return Some(Vec::new());
         }
 
-        let incoming_coarse = key.coarseness_rank();
         let mut candidates: Vec<(usize, DecodeJobPriority, usize)> = self
             .jobs
             .iter()
             .enumerate()
             .filter_map(|(idx, j)| {
-                let victim_coarse = j.key.coarseness_rank();
-                (incoming_coarse < victim_coarse).then_some((
+                can_evict_victim(key, priority, j.key, j.priority).then_some((
                     idx,
-                    j.key.priority_key(),
+                    j.priority_key(),
                     j.queued_bytes,
                 ))
             })
             .collect();
-        // Finest-first victim order (highest priority tuple first).
+        // Lowest-priority victim first (largest `DecodeJobPriority` tuple first).
         candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
 
         let mut remaining_jobs = self.jobs.len();
@@ -277,7 +333,7 @@ impl DecodeQueue {
         if self.jobs.iter().any(|j| j.key == job.key) {
             return Err(SubmitError::Duplicate(job));
         }
-        let Some(mut victims) = self.plan_evictions(job.key, job.queued_bytes) else {
+        let Some(mut victims) = self.plan_evictions(job.key, job.priority, job.queued_bytes) else {
             return Err(SubmitError::Full(job));
         };
         // Remove in descending index order so `swap_remove` never invalidates
@@ -290,8 +346,8 @@ impl DecodeQueue {
         Ok(())
     }
 
-    /// Pop the highest-priority (coarsest) uncancelled job, or drain all
-    /// cancelled entries if none remain runnable.
+    /// Pop the highest-priority uncancelled job, or drain all cancelled entries
+    /// if none remain runnable.
     pub(super) fn pop_coarsest_or_drain_cancelled(
         &mut self,
     ) -> (Option<DecodeJob>, Vec<DecodeJob>) {
@@ -300,7 +356,7 @@ impl DecodeQueue {
             .iter()
             .enumerate()
             .filter(|(_, j)| !j.cancel.is_cancelled())
-            .min_by_key(|(_, j)| j.key.priority_key())
+            .min_by_key(|(_, j)| j.priority_key())
             .map(|(i, _)| i);
         match best_idx {
             Some(i) => (Some(self.swap_remove_job(i)), Vec::new()),

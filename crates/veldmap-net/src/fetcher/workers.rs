@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::{CancelGuard, CancelToken};
-use veldmap_core::tile::{QuadTileId, TileKey};
+use veldmap_core::tile::{TileKey, TilePriority};
 
 use crate::basemap::LiveBasemapSpec;
 use crate::{DecodeCompletion, DecodeFailure, DecodeRequest};
@@ -16,7 +16,9 @@ use super::download::{
     FetchFailure, FetchOutcome, TransientFetchError, TransientKind, download_capped,
 };
 use super::guards::{DiskSlotGuard, InFlightGuard, PermitGuard};
-use super::state::{PipelineState, TileTarget, Transition};
+use super::state::{
+    PipelineState, TileTarget, TransientBackoffParams, Transition, transient_backoff_delay,
+};
 
 /// Guarded disk-cache lookup task handed from the dispatcher to
 /// [`run_disk_lookup`].
@@ -73,20 +75,32 @@ fn schedule_decode_backpressure(guard: InFlightGuard, retry_disk: bool) {
 ///
 /// Rejections, post-acceptance queue evictions, or decoder panics all route to
 /// [`schedule_decode_backpressure`] unless cancelled/shutting down.
-async fn submit_and_await_decode(
-    ctx: &PipelineContext,
+struct DecodeJobSubmit {
     key: TileKey,
+    priority: TilePriority,
     bytes: Arc<[u8]>,
     premultiplied_alpha: bool,
+    retry_disk: bool,
+}
+
+/// Submit encoded tile bytes to the injected [`crate::TileDecodeExecutor`] and
+/// await its [`DecodeCompletion`] inside the owning Tokio task.
+///
+/// Rejections, post-acceptance queue evictions, or decoder panics all route to
+/// [`schedule_decode_backpressure`] unless cancelled/shutting down.
+async fn submit_and_await_decode(
+    ctx: &PipelineContext,
+    submit: DecodeJobSubmit,
     cancel: &CancelToken,
     guard: InFlightGuard,
-    retry_disk: bool,
 ) -> Option<(InFlightGuard, DecodeOutcome)> {
+    let retry_disk = submit.retry_disk;
     let (on_decoded, rx) = DecodeCompletion::channel();
     let req = DecodeRequest {
-        key,
-        bytes,
-        premultiplied_alpha,
+        key: submit.key,
+        priority: submit.priority,
+        bytes: submit.bytes,
+        premultiplied_alpha: submit.premultiplied_alpha,
         cancel: cancel.clone(),
         on_decoded,
     };
@@ -141,6 +155,7 @@ pub(super) async fn run_disk_lookup(
             TileTarget {
                 key,
                 id,
+                priority,
                 spec,
                 cancel,
             },
@@ -159,9 +174,19 @@ pub(super) async fn run_disk_lookup(
         DiskReadOutcome::Cancelled => {}
         DiskReadOutcome::Hit(bytes, lease) => {
             let premul = spec.premultiplied_alpha() || key.decode_rev != 0;
-            let Some((guard, outcome)) =
-                submit_and_await_decode(&ctx, key, Arc::from(bytes), premul, &cancel, guard, true)
-                    .await
+            let Some((guard, outcome)) = submit_and_await_decode(
+                &ctx,
+                DecodeJobSubmit {
+                    key,
+                    priority,
+                    bytes: Arc::from(bytes),
+                    premultiplied_alpha: premul,
+                    retry_disk: true,
+                },
+                &cancel,
+                guard,
+            )
+            .await
             else {
                 return;
             };
@@ -191,18 +216,26 @@ pub(super) async fn run_disk_lookup(
 
 async fn handle_http_payload(
     ctx: &PipelineContext,
-    spec: &Arc<LiveBasemapSpec>,
-    key: TileKey,
-    id: QuadTileId,
+    target: &TileTarget,
     bytes: Vec<u8>,
-    cancel: &CancelToken,
     guard: InFlightGuard,
 ) {
     let shared_bytes: Arc<[u8]> = Arc::from(bytes);
     let bytes_for_cache = Arc::clone(&shared_bytes);
-    let premul = spec.premultiplied_alpha() || key.decode_rev != 0;
-    let Some((guard, outcome)) =
-        submit_and_await_decode(ctx, key, shared_bytes, premul, cancel, guard, false).await
+    let premul = target.spec.premultiplied_alpha() || target.key.decode_rev != 0;
+    let Some((guard, outcome)) = submit_and_await_decode(
+        ctx,
+        DecodeJobSubmit {
+            key: target.key,
+            priority: target.priority,
+            bytes: shared_bytes,
+            premultiplied_alpha: premul,
+            retry_disk: false,
+        },
+        &target.cancel,
+        guard,
+    )
+    .await
     else {
         return;
     };
@@ -214,17 +247,17 @@ async fn handle_http_payload(
                 && let Some(gate) = &ctx.disk_cache
             {
                 gate.persist_async(
-                    Arc::clone(spec),
-                    key,
-                    id,
+                    Arc::clone(&target.spec),
+                    target.key,
+                    target.id,
                     bytes_for_cache,
                     ctx.shared.shutdown.clone(),
                 );
             }
         }
         DecodeOutcome::InvalidPayload(err) => {
-            let safe_msg = spec.redact_secrets(&err);
-            record_terminal_failure(ctx, cancel, guard, Some(safe_msg));
+            let safe_msg = target.spec.redact_secrets(&err);
+            record_terminal_failure(ctx, &target.cancel, guard, Some(safe_msg));
         }
     }
 }
@@ -242,52 +275,77 @@ fn handle_http_transient_failure(
         return;
     }
     let safe_msg = spec.redact_secrets(&err.msg);
-    let (offline, rate_limited, delay) = match err.kind {
-        TransientKind::Network { offline } => (offline, false, ctx.transient_retry_backoff),
-        TransientKind::ServerError => (false, false, ctx.transient_retry_backoff),
-        TransientKind::RateLimited { retry_after } => (
-            false,
-            true,
-            retry_after.unwrap_or(ctx.transient_retry_backoff),
-        ),
+    let (offline, rate_limited, retry_after) = match err.kind {
+        TransientKind::Network { offline } => (offline, false, None),
+        TransientKind::ServerError => (false, false, None),
+        TransientKind::RateLimited { retry_after } => (false, true, retry_after),
     };
-    let until = Instant::now() + delay;
-    tracing::debug!(
-        ?key,
-        offline,
-        delay_s = delay.as_secs(),
-        error = %safe_msg,
-        "Transient HTTP tile failure"
-    );
+    let now = Instant::now();
+    let mut applied_delay = None;
     finish_with_wakeup(ctx, guard, |st, key, generation| {
-        let tr = st.mark_transient_backoff(key, generation, until, offline, Some(safe_msg));
+        let (tr, scheduled) = st.mark_transient_backoff(
+            key,
+            generation,
+            TransientBackoffParams {
+                now,
+                base_backoff: ctx.transient_retry_backoff,
+                max_backoff: ctx.max_transient_retry_backoff,
+                retry_after,
+                offline,
+                error_msg: Some(safe_msg.clone()),
+            },
+        );
         // Record host cooldown atomically under `state -> host_limiters` lock
         // order and only if this task still belongs to the active source &
         // generation, preventing a cancelled/stale task from poisoning a newly
         // switched basemap that shares the same host.
-        if tr.is_applied() && rate_limited {
-            ctx.shared.host_limiters.record_cooldown(host, until);
+        if let Some(scheduled) = scheduled {
+            applied_delay = Some(scheduled.delay);
+            if tr.is_applied() && rate_limited {
+                if let Some(ra) = retry_after {
+                    ctx.shared.host_limiters.record_cooldown(host, now + ra);
+                } else {
+                    let (eff_attempt, host_delay, _) = ctx
+                        .shared
+                        .host_limiters
+                        .record_rate_limit_backoff(host, now, scheduled.attempt, |attempt| {
+                            transient_backoff_delay(
+                                ctx.transient_retry_backoff,
+                                ctx.max_transient_retry_backoff,
+                                attempt,
+                            )
+                        });
+                    if let Some(extended) =
+                        st.extend_transient_backoff(key, now, eff_attempt, host_delay)
+                    {
+                        applied_delay = Some(extended);
+                    }
+                }
+            }
         }
         tr
     });
+    if let Some(delay) = applied_delay {
+        tracing::debug!(
+            ?key,
+            offline,
+            delay_ms = delay.as_millis(),
+            error = %safe_msg,
+            "Transient HTTP tile failure"
+        );
+    }
 }
 
 pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
     let HttpTask {
-        target:
-            TileTarget {
-                key,
-                id,
-                spec,
-                cancel,
-            },
+        target,
         host,
         guard,
         permit_guard,
         _pause_guard,
     } = task;
 
-    if cancel.is_cancelled() {
+    if target.cancel.is_cancelled() {
         drop(permit_guard);
         if !ctx.shared.shutdown.is_cancelled() {
             // `requeue_offline_http` is generation- and wanted-checked: stale
@@ -300,12 +358,12 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
     }
 
     // Expand full tile URL outside `PipelineState`'s mutex.
-    let url = match spec.resolve_url(id) {
+    let url = match target.spec.resolve_url(target.id) {
         Ok(url) => url,
         Err(err) => {
             drop(permit_guard);
-            let safe_msg = spec.redact_secrets(&err.to_string());
-            record_terminal_failure(&ctx, &cancel, guard, Some(safe_msg));
+            let safe_msg = target.spec.redact_secrets(&err.to_string());
+            record_terminal_failure(&ctx, &target.cancel, guard, Some(safe_msg));
             return;
         }
     };
@@ -314,7 +372,7 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
         &ctx.client,
         &url,
         ctx.max_tile_bytes,
-        &cancel,
+        &target.cancel,
         Some(ctx.received_bytes.as_ref()),
     )
     .await;
@@ -322,7 +380,7 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
     // Release the per-host HTTP permit BEFORE submitting CPU decode / disk put.
     drop(permit_guard);
 
-    if cancel.is_cancelled() {
+    if target.cancel.is_cancelled() {
         if !ctx.shared.shutdown.is_cancelled() {
             guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
         }
@@ -331,9 +389,11 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
 
     match fetch_res {
         Ok(FetchOutcome::Payload(bytes)) => {
-            handle_http_payload(&ctx, &spec, key, id, bytes, &cancel, guard).await;
+            ctx.shared.host_limiters.record_success(&host);
+            handle_http_payload(&ctx, &target, bytes, guard).await;
         }
         Ok(FetchOutcome::Empty204) => {
+            ctx.shared.host_limiters.record_success(&host);
             // Valid empty/nodata tile: suppress infinite refetch without
             // bumping `failed_count` or displaying an error badge.
             finish_with_wakeup(&ctx, guard, |st, key, generation| {
@@ -342,12 +402,20 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
         }
         Ok(FetchOutcome::Cancelled) => {}
         Err(FetchFailure::Terminal(msg)) => {
-            let safe_msg = spec.redact_secrets(&msg);
-            tracing::debug!(?key, error = %safe_msg, "Terminal HTTP tile failure");
-            record_terminal_failure(&ctx, &cancel, guard, Some(safe_msg));
+            let safe_msg = target.spec.redact_secrets(&msg);
+            tracing::debug!(key = ?target.key, error = %safe_msg, "Terminal HTTP tile failure");
+            record_terminal_failure(&ctx, &target.cancel, guard, Some(safe_msg));
         }
         Err(FetchFailure::Transient(err)) => {
-            handle_http_transient_failure(&ctx, &spec, &host, key, &cancel, guard, err);
+            handle_http_transient_failure(
+                &ctx,
+                &target.spec,
+                &host,
+                target.key,
+                &target.cancel,
+                guard,
+                err,
+            );
         }
     }
 }

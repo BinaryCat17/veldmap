@@ -10,6 +10,7 @@ use veldmap_core::tile::TileKey;
 
 use crate::gpu_tiles::{
     DEFAULT_UPLOAD_BYTE_BUDGET, DEFAULT_UPLOAD_TIME_BUDGET, UploadBatchReport, UploadPassParams,
+    WantedTileSet,
 };
 use crate::layers::OverlayFrameCtx;
 use crate::render::{DrawSnapshot, SnapshotBuildParams, TileCarrierPolicy};
@@ -124,7 +125,9 @@ impl SceneState {
         queue: &wgpu::Queue,
     ) -> UploadBatchReport {
         let mut wanted = self.basemap.wanted_tile_sets().to_vec();
-        self.overlays.extend_wanted_tile_sets(&mut wanted);
+        let mut overlay_wanted = Vec::new();
+        self.overlays.extend_wanted_tile_sets(&mut overlay_wanted);
+        wanted.extend(overlay_wanted.into_iter().map(WantedTileSet::Set));
         let protected = self
             .cached_snapshot
             .as_ref()

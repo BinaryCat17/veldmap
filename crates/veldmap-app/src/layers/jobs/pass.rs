@@ -279,6 +279,7 @@ pub(super) fn submit_pass_job(spec: PassJobSpec) {
 
     let job = DecodeJob {
         key: DecodeJobKey::Pass(stream_key),
+        priority: veldmap_core::tile::TilePriority::default(),
         queued_bytes: queued_bytes.max(tile_stream_bytes(
             RASTER_TILE_SIZE,
             spec.meta.spec.format,

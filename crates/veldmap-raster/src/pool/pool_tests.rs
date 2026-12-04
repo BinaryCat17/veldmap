@@ -8,7 +8,7 @@ use veldmap_core::tile::{BandKey, PixelFormat, PlanetaryScheme, QuadTileId, Sour
 
 use crate::decode_map_tile_with_mipmaps;
 
-use veldmap_core::tile::TileKey;
+use veldmap_core::tile::{TileKey, TilePriority};
 
 use super::*;
 
@@ -54,6 +54,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     for x in 0..DEFAULT_MAX_PENDING_DECODE_JOBS as u32 {
         assert!(handle.submit(DecodeJob {
             key: tile_key(5, x, 0),
+            priority: TilePriority::default(),
             queued_bytes: 0,
             cancel: tok.clone(),
             work: Box::new(|| {}),
@@ -62,6 +63,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // Duplicate key is rejected.
     assert!(!handle.submit(DecodeJob {
         key: tile_key(5, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -69,6 +71,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // Finer incoming job (level 6) must be rejected without evicting level 5.
     assert!(!handle.submit(DecodeJob {
         key: tile_key(6, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -87,6 +90,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // Coarser incoming job (level 0) evicts one level 5 job and is admitted.
     assert!(handle.submit(DecodeJob {
         key: tile_key(0, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -104,12 +108,14 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     };
     assert!(peer_handle.submit(DecodeJob {
         key: tile_key(0, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
     }));
     assert!(peer_handle.submit(DecodeJob {
         key: tile_key(0, 1, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -125,6 +131,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     ));
     assert!(!peer_handle.submit(DecodeJob {
         key: peer_key,
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -140,6 +147,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     for x in 0..4u32 {
         assert!(byte_handle.submit(DecodeJob {
             key: tile_key(4, x, 0),
+            priority: TilePriority::default(),
             queued_bytes: chunk,
             cancel: tok.clone(),
             work: Box::new(|| {}),
@@ -152,6 +160,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // Finer 5th job exceeding 64 MiB is rejected.
     assert!(!byte_handle.submit(DecodeJob {
         key: tile_key(5, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 1024,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -159,6 +168,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // Coarser job evicts one 16 MiB finer job to fit within 64 MiB.
     assert!(byte_handle.submit(DecodeJob {
         key: tile_key(1, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: chunk,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -176,6 +186,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     for i in 0..4u32 {
         assert!(tx_handle.submit(DecodeJob {
             key: tile_key(0, i, 0),
+            priority: TilePriority::default(),
             queued_bytes: coarse_chunk,
             cancel: tok.clone(),
             work: Box::new(|| {}),
@@ -184,6 +195,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     let fine_key = tile_key(5, 0, 0);
     assert!(tx_handle.submit(DecodeJob {
         key: fine_key,
+        priority: TilePriority::default(),
         queued_bytes: 4 * 1024 * 1024,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -192,6 +204,7 @@ fn queue_cap_evicts_finer_for_coarser_and_enforces_byte_budget() {
     // even if `fine_key` were evicted -> must reject without dropping `fine_key`.
     assert!(!tx_handle.submit(DecodeJob {
         key: tile_key(2, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 16 * 1024 * 1024,
         cancel: tok,
         work: Box::new(|| {}),
@@ -219,12 +232,14 @@ fn pass_job_keys_deduplicate_and_two_lane_threads_carry_distinct_names() {
     };
     assert!(handle.submit(DecodeJob {
         key: DecodeJobKey::Pass(pass_key),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
     }));
     assert!(!handle.submit(DecodeJob {
         key: DecodeJobKey::Pass(pass_key),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: tok.clone(),
         work: Box::new(|| {}),
@@ -250,6 +265,7 @@ fn pass_job_keys_deduplicate_and_two_lane_threads_carry_distinct_names() {
     let (bulk_tx, bulk_rx) = mpsc::channel();
     assert!(fast_handle.submit(DecodeJob {
         key: tile_key(0, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: shutdown.child_token(),
         work: Box::new(move || {
@@ -259,6 +275,7 @@ fn pass_job_keys_deduplicate_and_two_lane_threads_carry_distinct_names() {
     }));
     assert!(bulk_handle.submit(DecodeJob {
         key: DecodeJobKey::Pass(pass_key),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: shutdown.child_token(),
         work: Box::new(move || {
@@ -314,6 +331,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
             self.2.fetch_add(1, Ordering::AcqRel);
             let _ = self.0.submit(DecodeJob {
                 key: tile_key(9, 0, 0),
+                priority: TilePriority::default(),
                 queued_bytes: 0,
                 cancel: self.1.clone(),
                 work: Box::new(|| {}),
@@ -327,6 +345,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
     );
     assert!(reentry_handle.submit(DecodeJob {
         key: tile_key(8, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: queued_cancel.clone(),
         work: Box::new(move || {
@@ -337,6 +356,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
     queued_cancel.cancel();
     assert!(reentry_handle.submit(DecodeJob {
         key: tile_key(7, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: reenter_tok,
         work: Box::new(|| {}),
@@ -346,6 +366,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
     // Panicking job is isolated without killing the worker thread.
     assert!(handle.submit(DecodeJob {
         key: tile_key(0, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 16,
         cancel: shutdown.child_token(),
         work: Box::new(|| panic!("simulated codec panic")),
@@ -357,6 +378,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
     let key_ok = tile_key(1, 0, 0);
     assert!(handle.submit(DecodeJob {
         key: key_ok,
+        priority: TilePriority::default(),
         queued_bytes: png.len(),
         cancel: shutdown.child_token(),
         work: Box::new(move || {
@@ -370,6 +392,7 @@ fn decodes_valid_tiles_isolates_panics_and_drops_cancelled_outside_lock() {
     let err_clone = Arc::clone(&err_hits);
     assert!(handle.submit(DecodeJob {
         key: tile_key(2, 0, 0),
+        priority: TilePriority::default(),
         queued_bytes: 17,
         cancel: shutdown.child_token(),
         work: Box::new(move || {
@@ -422,6 +445,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         .admit_job(
             DecodeJob {
                 key: root,
+                priority: TilePriority::default(),
                 queued_bytes: 16,
                 cancel: cancel.clone(),
                 work: Box::new(|| {}),
@@ -433,6 +457,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         .admit_job(
             DecodeJob {
                 key: fine,
+                priority: TilePriority::default(),
                 queued_bytes: 16,
                 cancel: cancel.clone(),
                 work: Box::new(|| {}),
@@ -447,6 +472,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         .admit_job(
             DecodeJob {
                 key: probe_a,
+                priority: TilePriority::default(),
                 queued_bytes: 16,
                 cancel: cancel.clone(),
                 work: Box::new(|| {}),
@@ -463,6 +489,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         queue.admit_job(
             DecodeJob {
                 key: probe_a,
+                priority: TilePriority::default(),
                 queued_bytes: 16,
                 cancel: cancel.clone(),
                 work: Box::new(|| {}),
@@ -477,6 +504,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         queue.admit_job(
             DecodeJob {
                 key: probe_b,
+                priority: TilePriority::default(),
                 queued_bytes: 16,
                 cancel: cancel.clone(),
                 work: Box::new(|| {}),
@@ -509,6 +537,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
             .admit_job(
                 DecodeJob {
                     key,
+                    priority: TilePriority::default(),
                     queued_bytes: 16,
                     cancel: cancel.clone(),
                     work: Box::new(|| {}),
@@ -557,4 +586,200 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
             .key,
         pass_key
     );
+}
+
+#[test]
+fn decode_queue_orders_pinned_root_then_coarse_ancestors_then_center_first_leaves() {
+    let mut queue = DecodeQueue::new(16, 4096);
+    let mut to_drop = Vec::new();
+    let cancel = CancelToken::new();
+
+    let root = tile_key(0, 0, 0);
+    let anc_center = tile_key(4, 8, 8);
+    let anc_outer = tile_key(2, 0, 0);
+    let center_z10 = tile_key(10, 512, 512);
+    let center_z9 = tile_key(9, 256, 256);
+    let peripheral_z8 = tile_key(8, 2, 2);
+
+    let r_center = TilePriority::dist_rank_from_dist_sq(10.0);
+    let r_mid = TilePriority::dist_rank_from_dist_sq(500.0);
+    let r_far = TilePriority::dist_rank_from_dist_sq(1.0e12);
+
+    for (key, priority) in [
+        (peripheral_z8, TilePriority::leaf(r_far)),
+        (center_z10, TilePriority::leaf(r_center)),
+        (center_z9, TilePriority::leaf(r_mid)),
+        (anc_outer, TilePriority::coarse_ancestor(r_far)),
+        (anc_center, TilePriority::coarse_ancestor(r_center)),
+        (root, TilePriority::PINNED_ROOT),
+    ] {
+        queue
+            .admit_job(
+                DecodeJob {
+                    key,
+                    priority,
+                    queued_bytes: 16,
+                    cancel: cancel.clone(),
+                    work: Box::new(|| {}),
+                },
+                &mut to_drop,
+            )
+            .expect("admit prioritized job");
+    }
+
+    let mut popped = Vec::new();
+    while let (Some(job), _) = queue.pop_coarsest_or_drain_cancelled() {
+        popped.push(job.key);
+    }
+    assert_eq!(
+        popped,
+        vec![
+            root,
+            anc_center,
+            anc_outer,
+            center_z10,
+            center_z9,
+            peripheral_z8,
+        ],
+        "center z10/z9 leaf tiles must decode before peripheral z8 leaves, after root and coarse ancestors"
+    );
+}
+
+#[test]
+fn decode_queue_eviction_respects_tile_priority_without_inverting_or_churning() {
+    let cancel = CancelToken::new();
+    let r_center = TilePriority::dist_rank_from_dist_sq(10.0);
+    let r_far = TilePriority::dist_rank_from_dist_sq(1.0e12);
+
+    let peripheral_z8 = tile_key(8, 2, 2);
+    let peripheral_z8_peer = tile_key(8, 1, 1);
+    let center_z10 = tile_key(10, 512, 512);
+    let center_z9_anc = tile_key(9, 256, 256);
+
+    // 1. Center z=10 leaf MUST evict peripheral z=8 leaf when queue is full.
+    let mut queue = DecodeQueue::new(1, 1024);
+    let mut to_drop = Vec::new();
+    queue
+        .admit_job(
+            DecodeJob {
+                key: peripheral_z8,
+                priority: TilePriority::leaf(r_far),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        )
+        .expect("admit peripheral z8");
+    // Equal-priority peer (same tier, dist_rank, coarseness) must NOT churn.
+    assert!(matches!(
+        queue.admit_job(
+            DecodeJob {
+                key: peripheral_z8_peer,
+                priority: TilePriority::leaf(r_far),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        ),
+        Err(SubmitError::Full(_))
+    ));
+    // Higher-priority center z=10 leaf evicts peripheral z=8 leaf!
+    queue
+        .admit_job(
+            DecodeJob {
+                key: center_z10,
+                priority: TilePriority::leaf(r_center),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        )
+        .expect("center z10 leaf must evict peripheral z8 leaf");
+    assert_eq!(to_drop.len(), 1);
+    assert_eq!(to_drop[0].key, peripheral_z8);
+    to_drop.clear();
+
+    // 2. Peripheral z=8 leaf MUST NOT evict center z=10 leaf (no priority inversion).
+    assert!(matches!(
+        queue.admit_job(
+            DecodeJob {
+                key: peripheral_z8,
+                priority: TilePriority::leaf(r_far),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        ),
+        Err(SubmitError::Full(_))
+    ));
+    assert!(to_drop.is_empty());
+    assert_eq!(queue.jobs()[0].key, center_z10);
+
+    // 3. Center z=9 coarse_ancestor evicts center z=10 leaf, and peripheral z=8
+    //    leaf MUST NOT evict center z=9 coarse_ancestor.
+    queue
+        .admit_job(
+            DecodeJob {
+                key: center_z9_anc,
+                priority: TilePriority::coarse_ancestor(r_center),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        )
+        .expect("center z9 coarse_ancestor must evict center z10 leaf");
+    assert_eq!(to_drop.len(), 1);
+    assert_eq!(to_drop[0].key, center_z10);
+    to_drop.clear();
+
+    assert!(matches!(
+        queue.admit_job(
+            DecodeJob {
+                key: peripheral_z8,
+                priority: TilePriority::leaf(r_far),
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        ),
+        Err(SubmitError::Full(_))
+    ));
+    assert!(to_drop.is_empty());
+    assert_eq!(queue.jobs()[0].key, center_z9_anc);
+
+    // 4. Pinned root tile (`is_pinned_root == true`) is never evicted even by
+    //    control jobs or coarse ancestors.
+    let mut pinned_q = DecodeQueue::new(1, 1024);
+    let pinned_tile = tile_key(2, 0, 0);
+    pinned_q
+        .admit_job(
+            DecodeJob {
+                key: pinned_tile,
+                priority: TilePriority::PINNED_ROOT,
+                queued_bytes: 16,
+                cancel: cancel.clone(),
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        )
+        .expect("admit pinned");
+    assert!(matches!(
+        pinned_q.admit_job(
+            DecodeJob {
+                key: DecodeJobKey::Open(1),
+                priority: TilePriority::default(),
+                queued_bytes: 16,
+                cancel,
+                work: Box::new(|| {}),
+            },
+            &mut to_drop,
+        ),
+        Err(SubmitError::Full(_))
+    ));
 }

@@ -23,7 +23,7 @@ pub(crate) const TILE_WRITE_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum pending tiles queued for [`TileWriteWorker`] before non-blocking
 /// enqueue drops excess persistence writes (never stalling `fast_pool` or
 /// Tokio fetcher tasks).
-const TILE_WRITE_QUEUE_CAPACITY: usize = 64;
+const TILE_WRITE_QUEUE_CAPACITY: usize = 256;
 
 /// Maximum coalescing window waited by [`TileWriteWorker`] after receiving the
 /// first tile of a batch before committing to SQLite (`50 ms`).
@@ -123,8 +123,8 @@ impl TileWriteHandle {
 
     /// Enqueue a pre-cloned mip-0 [`DecodedTile`] for off-thread QOI/LZ4
     /// encoding and batched SQLite persistence. Strictly non-blocking: drops
-    /// the write if the bounded queue (`64` tiles) is saturated, closed, or
-    /// `source_cancel` fired.
+    /// the write if the bounded queue ([`TILE_WRITE_QUEUE_CAPACITY`], `256`
+    /// tiles) is saturated, closed, or `source_cancel` fired.
     pub(crate) fn enqueue_mip0_tile(
         &self,
         source_id: SourceId,

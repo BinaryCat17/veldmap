@@ -483,6 +483,7 @@ impl ClickInspector {
             let job_cancel = cancel.clone();
             let job = DecodeJob {
                 key: DecodeJobKey::ClickInspect(nonce),
+                priority: veldmap_core::tile::TilePriority::default(),
                 queued_bytes: 8 * 1024,
                 cancel: cancel.clone(),
                 work: Box::new(move || {

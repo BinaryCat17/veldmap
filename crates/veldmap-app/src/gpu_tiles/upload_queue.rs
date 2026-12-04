@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
-use veldmap_core::tile::{DecodedTile, SourceId, StreamKey, TileKey, TileScheme};
+use veldmap_core::tile::{DecodedTile, SourceId, StreamKey, TileKey, TilePriority, TileScheme};
 
 use super::gpu_cache::{GpuTileCache, UploadInsertOutcome};
 
@@ -36,6 +36,39 @@ impl fmt::Display for UploadChannelClosed {
 
 impl std::error::Error for UploadChannelClosed {}
 
+/// Borrowed desired-tile collection passed into
+/// [`PendingUploads::drain_and_upload`], supporting both unprioritized overlay
+/// sets and center-first prioritized basemap/XYZ maps.
+#[derive(Clone, Copy, Debug)]
+pub enum WantedTileSet<'a> {
+    Set(&'a HashSet<TileKey>),
+    Prioritized(&'a HashMap<TileKey, TilePriority>),
+}
+
+impl WantedTileSet<'_> {
+    fn priority_of(&self, key: &TileKey) -> Option<TilePriority> {
+        match self {
+            Self::Set(set) => set.contains(key).then_some(TilePriority::LEAF_DEFAULT),
+            Self::Prioritized(map) => map.get(key).copied(),
+        }
+    }
+
+    fn for_each_key(&self, mut f: impl FnMut(&TileKey, TilePriority)) {
+        match self {
+            Self::Set(set) => {
+                for key in *set {
+                    f(key, TilePriority::LEAF_DEFAULT);
+                }
+            }
+            Self::Prioritized(map) => {
+                for (key, &priority) in *map {
+                    f(key, priority);
+                }
+            }
+        }
+    }
+}
+
 /// Parameters governing one frame's [`PendingUploads::drain_and_upload`] pass.
 ///
 /// Pinned root streams are configured once via
@@ -43,10 +76,11 @@ impl std::error::Error for UploadChannelClosed {}
 /// shedding and drain-time pruning always share a single source of truth.
 #[derive(Clone, Copy, Debug)]
 pub struct UploadPassParams<'a> {
-    /// Currently desired tile key sets across all active layers (an empty
+    /// Currently desired tile key sets/maps across all active layers (an empty
     /// slice skips `wanted` pruning; otherwise a non-pinned tile is kept if it
-    /// appears in any set).
-    pub wanted: &'a [&'a HashSet<TileKey>],
+    /// appears in any set or is a useful ancestor finer than a wanted leaf's
+    /// current VRAM carrier).
+    pub wanted: &'a [WantedTileSet<'a>],
     /// Active-frame carrier keys protected from LRU eviction during upload.
     pub protected: Option<&'a HashSet<TileKey>>,
     pub byte_budget: usize,
@@ -104,8 +138,83 @@ fn is_pinned_root(key: &TileKey, pinned_root_streams: &[StreamKey]) -> bool {
     pinned_root_streams.contains(&key.stream_key()) && key.is_root_of(key.source)
 }
 
-fn is_in_any_wanted(key: &TileKey, wanted: &[&HashSet<TileKey>]) -> bool {
-    wanted.iter().any(|set| set.contains(key))
+fn collect_useful_upload_ancestors(
+    wanted: &[WantedTileSet<'_>],
+    cache_contains: &impl Fn(&TileKey) -> bool,
+) -> HashMap<TileKey, TilePriority> {
+    let mut useful: HashMap<TileKey, TilePriority> = HashMap::new();
+    for set in wanted {
+        set.for_each_key(|w, w_prio| {
+            if cache_contains(w) {
+                return;
+            }
+            let candidate = TilePriority::coarse_ancestor(w_prio.dist_rank);
+            let mut cursor = w.parent();
+            while let Some(cur) = cursor {
+                if cache_contains(&cur) {
+                    break;
+                }
+                match useful.entry(cur) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        if *occ.get() <= candidate {
+                            break;
+                        }
+                        *occ.get_mut() = occ.get().merge(candidate);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(candidate);
+                    }
+                }
+                cursor = cur.parent();
+            }
+        });
+    }
+    useful
+}
+
+fn resolve_upload_priority(
+    key: &TileKey,
+    pinned_root_streams: &[StreamKey],
+    wanted: &[WantedTileSet<'_>],
+    cache_contains: &impl Fn(&TileKey) -> bool,
+    useful_ancestors: &mut Option<HashMap<TileKey, TilePriority>>,
+) -> Option<TilePriority> {
+    if cache_contains(key) {
+        return None;
+    }
+    let pinned_root = is_pinned_root(key, pinned_root_streams);
+    if wanted.is_empty() {
+        return Some(if pinned_root {
+            TilePriority::PINNED_ROOT
+        } else {
+            TilePriority::LEAF_DEFAULT
+        });
+    }
+
+    if pinned_root {
+        return Some(TilePriority::PINNED_ROOT);
+    }
+
+    let mut direct: Option<TilePriority> = None;
+    for set in wanted {
+        if let Some(p) = set.priority_of(key) {
+            direct = Some(match direct {
+                Some(prev) => prev.merge(p),
+                None => p,
+            });
+        }
+    }
+    if let Some(p) = direct {
+        return Some(p);
+    }
+
+    // Ancestor retention grace: keep an already-decoded tile if it is a strict
+    // ancestor of any currently wanted uncached tile AND strictly finer than
+    // that wanted tile's current VRAM carrier, uploading it immediately as a
+    // coarse ancestor to sharpen the viewport while finer leaves finish.
+    let ancestors = useful_ancestors
+        .get_or_insert_with(|| collect_useful_upload_ancestors(wanted, cache_contains));
+    ancestors.get(key).copied()
 }
 
 struct SharedUploadQueue {
@@ -337,6 +446,17 @@ impl PendingUploads {
         lock_unpoisoned(&self.shared).queued.contains_key(key)
     }
 
+    /// Snapshot all currently queued [`TileKey`]s under a single lock so
+    /// callers can reconcile background providers without nesting provider
+    /// mutexes over [`SharedUploadQueue`].
+    pub fn queued_keys_snapshot(&self) -> HashSet<TileKey> {
+        lock_unpoisoned(&self.shared)
+            .queued
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Count queued decoded tiles belonging to `source`.
     #[cfg(test)]
     pub(crate) fn count_for_source(&self, source: SourceId) -> usize {
@@ -375,9 +495,58 @@ impl PendingUploads {
         drop(to_drop);
     }
 
+    fn prune_and_plan_upload_order_with(
+        &mut self,
+        wanted: &[WantedTileSet<'_>],
+        cache_contains: impl Fn(&TileKey) -> bool,
+    ) -> Vec<TileKey> {
+        let mut to_drop = Vec::new();
+        let order: Vec<TileKey> = {
+            let mut state = lock_unpoisoned(&self.shared);
+            if state.closed || state.queued.is_empty() {
+                return Vec::new();
+            }
+
+            let mut priorities: HashMap<TileKey, TilePriority> =
+                HashMap::with_capacity(state.queued.len());
+            let mut useful_ancestors: Option<HashMap<TileKey, TilePriority>> = None;
+            state.retain_keys(
+                |key, pinned| {
+                    if let Some(prio) = resolve_upload_priority(
+                        key,
+                        pinned,
+                        wanted,
+                        &cache_contains,
+                        &mut useful_ancestors,
+                    ) {
+                        priorities.insert(*key, prio);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                &mut to_drop,
+            );
+            state.enforce_cap(&mut to_drop);
+
+            let mut keys: Vec<(TilePriority, TileKey)> = state
+                .queued
+                .keys()
+                .copied()
+                .map(|k| (priorities.get(&k).copied().unwrap_or_default(), k))
+                .collect();
+            keys.sort_by_key(|&(prio, key)| prio.order_key(key));
+            keys.into_iter().map(|(_, k)| k).collect()
+        };
+        drop(to_drop);
+        order
+    }
+
     /// Prune cached/unwanted tiles (retaining roots configured via
-    /// [`Self::set_pinned_root_streams`]), enforce `max_queued_bytes`, and
-    /// upload coarsest-first within `(byte_budget, time_budget)` while
+    /// [`Self::set_pinned_root_streams`] and already-decoded ancestors finer
+    /// than current VRAM carriers), enforce `max_queued_bytes`, and upload in
+    /// priority order (pinned root -> center-first coarse ancestors ->
+    /// center-first leaves) within `(byte_budget, time_budget)` while
     /// protecting active-frame carriers and guaranteeing `>= 1` tile per frame
     /// whenever an admissible tile is queued.
     pub fn drain_and_upload(
@@ -387,33 +556,7 @@ impl PendingUploads {
         cache: &mut GpuTileCache,
         params: UploadPassParams<'_>,
     ) -> UploadBatchReport {
-        let mut to_drop = Vec::new();
-        let order: Vec<TileKey> = {
-            let mut state = lock_unpoisoned(&self.shared);
-            if state.closed || state.queued.is_empty() {
-                return UploadBatchReport::default();
-            }
-
-            state.retain_keys(
-                |key, pinned| {
-                    if cache.contains(key) {
-                        return false;
-                    }
-                    if params.wanted.is_empty() {
-                        true
-                    } else {
-                        is_in_any_wanted(key, params.wanted) || is_pinned_root(key, pinned)
-                    }
-                },
-                &mut to_drop,
-            );
-            state.enforce_cap(&mut to_drop);
-
-            let mut keys: Vec<TileKey> = state.queued.keys().copied().collect();
-            keys.sort_by_key(TileKey::coarsest_first_key);
-            keys
-        };
-        drop(to_drop);
+        let order = self.prune_and_plan_upload_order_with(params.wanted, |k| cache.contains(k));
 
         if order.is_empty() {
             return UploadBatchReport::default();

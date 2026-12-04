@@ -11,14 +11,14 @@ mod ports;
 mod state;
 mod workers;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
-use veldmap_core::tile::{SourceId, TileKey};
+use veldmap_core::tile::{SourceId, TileKey, TilePriority};
 
 use crate::basemap::LiveBasemapSpec;
 use crate::context::{NetContext, NetworkGate};
@@ -38,9 +38,13 @@ use self::state::PipelineState;
 /// Default maximum encoded response body accepted for one live tile (`16 MiB`).
 const DEFAULT_MAX_TILE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default backoff duration after transient HTTP / network errors before
-/// retrying a tile.
-const DEFAULT_TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+/// Default initial backoff duration after a transient HTTP / network error
+/// before retrying a tile (scales exponentially `2s -> 5s -> 12s`, capped at
+/// [`DEFAULT_MAX_TRANSIENT_RETRY_BACKOFF`]).
+const DEFAULT_TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Default upper cap on exponential transient HTTP retry backoff (`15 s`).
+const DEFAULT_MAX_TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
 /// Shared control-plane handles held by both [`LiveTilePipeline`] and
 /// [`PipelineContext`].
@@ -71,6 +75,7 @@ struct PipelineContext {
     wakeup: Wakeup,
     max_tile_bytes: usize,
     transient_retry_backoff: Duration,
+    max_transient_retry_backoff: Duration,
 }
 
 /// Per-pipeline configuration for [`LiveTilePipeline`].
@@ -81,7 +86,12 @@ struct PipelineContext {
 #[derive(Clone, Debug)]
 pub struct FetcherConfig {
     pub max_tile_bytes: usize,
+    /// Initial backoff duration after the first transient HTTP / network
+    /// error (scales exponentially `1x -> 2.5x -> 6x`, capped at
+    /// `max_transient_retry_backoff`).
     pub transient_retry_backoff: Duration,
+    /// Maximum backoff duration after repeated consecutive transient failures.
+    pub max_transient_retry_backoff: Duration,
 }
 
 impl Default for FetcherConfig {
@@ -89,6 +99,7 @@ impl Default for FetcherConfig {
         Self {
             max_tile_bytes: DEFAULT_MAX_TILE_RESPONSE_BYTES,
             transient_retry_backoff: DEFAULT_TRANSIENT_RETRY_BACKOFF,
+            max_transient_retry_backoff: DEFAULT_MAX_TRANSIENT_RETRY_BACKOFF,
         }
     }
 }
@@ -133,6 +144,7 @@ impl LiveTilePipeline {
             wakeup,
             max_tile_bytes: config.max_tile_bytes,
             transient_retry_backoff: config.transient_retry_backoff,
+            max_transient_retry_backoff: config.max_transient_retry_backoff,
         });
 
         net.handle().spawn(async move {
@@ -164,14 +176,16 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
-    /// Replace the visible-first fetch queue with `wanted`, immediately
-    /// cancelling any in-flight HTTP or decode request no longer wanted
-    /// (retaining active-source coarsest roots `key.is_root_of(active_source)`).
+    /// Replace the visible-first prioritized fetch queue with `wanted`,
+    /// immediately cancelling any in-flight HTTP or decode request no longer
+    /// wanted unless it is an active pinned root or a still-useful ancestor of
+    /// a wanted tile without a finer ready carrier.
     ///
-    /// Preserves already-checked tiles waiting in `pending_http` so they never
-    /// bounce back to disk-cache lookups on every frame/upload. Strictly
-    /// filters out `PolarCap` keys and any `level > spec.max_level()`.
-    pub fn reconcile_wanted<F>(&self, wanted: &HashSet<TileKey>, is_ready: F)
+    /// Preserves already-checked tiles waiting in `pending_http` (reprioritizing
+    /// them in place so they never bounce back to disk-cache lookups on every
+    /// frame/upload). Strictly filters out `PolarCap` keys and any
+    /// `level > spec.max_level()`.
+    pub fn reconcile_wanted<F>(&self, wanted: &HashMap<TileKey, TilePriority>, is_ready: F)
     where
         F: Fn(&TileKey) -> bool,
     {

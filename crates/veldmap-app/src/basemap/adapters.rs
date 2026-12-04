@@ -1,7 +1,7 @@
 //! Adapters bridging `veldmap-storage` and `veldmap-raster` into `veldmap-net`'s
 //! storage- and codec-agnostic traits (`TileBlobStore` and `TileDecodeExecutor`).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::QuadTileId;
@@ -27,6 +27,11 @@ pub(super) struct SqliteBlobStore {
     cache: Arc<TileDiskCache>,
     writer: Option<TileWriteHandle>,
     write_gen: u64,
+    /// First [`CancelToken`] bound 1:1 to `write_gen` (typically
+    /// `LiveTilePipeline`'s shutdown token). Any call passing a distinct
+    /// [`CancelToken`] allocates a dedicated `write_gen` so two distinct
+    /// tokens can never collide in `TileWriteWorker`'s grouped SQLite commits.
+    bound_cancel: OnceLock<CancelToken>,
 }
 
 impl SqliteBlobStore {
@@ -36,6 +41,7 @@ impl SqliteBlobStore {
             cache,
             writer,
             write_gen,
+            bound_cancel: OnceLock::new(),
         }
     }
 
@@ -87,11 +93,17 @@ impl TileBlobStore for SqliteBlobStore {
         let key = Self::disk_key(source_key, id);
         if let Some(writer) = &self.writer {
             if self.cache.max_bytes() > 0 && !cancel.is_cancelled() {
+                let primary = self.bound_cancel.get_or_init(|| cancel.clone());
+                let write_gen = if primary.same_token(cancel) {
+                    self.write_gen
+                } else {
+                    writer.alloc_write_gen()
+                };
                 writer.enqueue_pre_encoded(
                     key,
                     TileBlobEncoding::EncodedImage,
                     payload.to_vec(),
-                    self.write_gen,
+                    write_gen,
                     cancel.clone(),
                 );
             }
@@ -111,6 +123,10 @@ impl TileBlobStore for SqliteBlobStore {
             .delete_entry(entry)
             .map(|_| ())
             .map_err(Self::map_err)
+    }
+
+    fn put_is_non_blocking(&self) -> bool {
+        self.writer.is_some()
     }
 }
 
@@ -139,6 +155,7 @@ impl TileDecodeExecutor for RasterDecodeExecutor {
 
         self.pool.submit(DecodeJob {
             key: DecodeJobKey::Tile(key),
+            priority: req.priority,
             queued_bytes,
             cancel: req.cancel,
             work: Box::new(move || {
@@ -207,7 +224,10 @@ mod tests {
         );
         let shutdown = CancelToken::new();
         let (mut worker, handle) = TileWriteWorker::spawn(Arc::clone(&cache), shutdown.clone());
+        let blocking_store = SqliteBlobStore::new(Arc::clone(&cache), None);
+        assert!(!blocking_store.put_is_non_blocking());
         let store = SqliteBlobStore::new(Arc::clone(&cache), Some(handle));
+        assert!(store.put_is_non_blocking());
 
         let tile_a = QuadTileId {
             scheme: PlanetaryScheme::WebMercator,
@@ -254,6 +274,59 @@ mod tests {
             "stable sort must preserve FIFO overwrite order for duplicate keys"
         );
         assert_eq!(got_b, blob_b);
+
+        // Distinct CancelTokens must never collide under one write_gen:
+        // cancelling `tok_cancelled` immediately after enqueueing alongside an
+        // active `shutdown` write must keep the active write intact while
+        // preventing the cancelled write from piggybacking on `shutdown`'s gen.
+        let tile_c_active = QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 4,
+            x: 9,
+            y: 5,
+        };
+        let tile_d_cancelled = QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 4,
+            x: 10,
+            y: 5,
+        };
+        let tok_cancelled = CancelToken::new();
+        store
+            .put("osm-test", tile_c_active, b"\x89PNG-active-c", &shutdown)
+            .expect("enqueue active c");
+        store
+            .put(
+                "osm-test",
+                tile_d_cancelled,
+                b"\x89PNG-cancelled-d",
+                &tok_cancelled,
+            )
+            .expect("enqueue cancelled d");
+        tok_cancelled.cancel();
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        loop {
+            if store
+                .get("osm-test", tile_c_active)
+                .expect("get tile_c_active")
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for active tile_c flush"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            store
+                .get("osm-test", tile_d_cancelled)
+                .expect("get tile_d_cancelled")
+                .is_none(),
+            "cancelled distinct CancelToken must not commit under primary write_gen"
+        );
 
         shutdown.cancel();
         worker.join();

@@ -135,7 +135,7 @@ impl OnlineScope<'_> {
 }
 
 /// Default maximum concurrent HTTP requests per remote host.
-const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 6;
+const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 16;
 
 /// Default Tokio worker thread count for shared network I/O (minimum 2 so
 /// concurrent basemap, COG range, and STAC streams never serialize on 1 core).
@@ -177,7 +177,7 @@ impl Default for NetConfig {
             worker_threads: DEFAULT_RUNTIME_WORKER_THREADS,
             max_concurrent_per_host: DEFAULT_MAX_CONCURRENT_PER_HOST,
             connect_timeout: Duration::from_secs(10),
-            read_timeout: Duration::from_secs(20),
+            read_timeout: Duration::from_secs(10),
             range_block_pool_bytes: budget.range_block_pool_bytes,
             remote_prefetch_bytes: budget.remote_prefetch_bytes,
             start_offline: false,

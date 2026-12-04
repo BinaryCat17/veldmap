@@ -232,3 +232,94 @@ fn clear_stream_spec_prunes_superseded_decode_rev_roots_and_keeps_new_rev() {
     );
     assert_eq!(pending.count_for_source(src), 1);
 }
+
+#[test]
+fn pending_uploads_prioritizes_center_leaves_over_peripheral_and_retains_useful_decoded_ancestors()
+{
+    let mut pending = PendingUploads::new();
+    let tx = pending.sender().expect("sender");
+    let src = SourceId::from_stable_key("live-zoom-test");
+    pending.set_pinned_root_streams(&[StreamKey::display(src)]);
+
+    let root = wm_key(src, 0, 0, 0);
+    let anc_z4 = wm_key(src, 4, 8, 8);
+    let mid_z5_decoded = wm_key(src, 5, 16, 16); // not directly wanted, ancestor of center_z10!
+    let unrelated_z5 = wm_key(src, 5, 31, 31); // not wanted and not ancestor of any wanted tile!
+    let center_z10 = wm_key(src, 10, 16 << 5, 16 << 5);
+    let center_z9 = wm_key(src, 9, (16 << 4) + 1, 16 << 4);
+    let peripheral_z8 = wm_key(src, 8, 4, 4);
+
+    for key in [
+        peripheral_z8,
+        unrelated_z5,
+        center_z9,
+        center_z10,
+        mid_z5_decoded,
+        anc_z4,
+        root,
+    ] {
+        tx.send((key, tile_1x1())).expect("enqueue decoded tile");
+    }
+
+    let r_center = TilePriority::dist_rank_from_dist_sq(20.0);
+    let r_mid = TilePriority::dist_rank_from_dist_sq(400.0);
+    let r_far = TilePriority::dist_rank_from_dist_sq(1.0e12);
+    let wanted_map = HashMap::from([
+        (root, TilePriority::PINNED_ROOT),
+        (anc_z4, TilePriority::coarse_ancestor(r_center)),
+        (center_z10, TilePriority::leaf(r_center)),
+        (center_z9, TilePriority::leaf(r_mid)),
+        (peripheral_z8, TilePriority::leaf(r_far)),
+    ]);
+
+    let snapshot = pending.queued_keys_snapshot();
+    assert_eq!(snapshot.len(), 7);
+    assert!(snapshot.contains(&mid_z5_decoded));
+
+    // VRAM currently holds only z=2 carrier `(2, 2, 2)` covering center_z10/z9
+    // -> decoded z=5 ancestor is finer than z=2 and MUST be retained and
+    // scheduled ahead of leaf tiles, while unrelated z=5 is pruned!
+    let cached_z2 = wm_key(src, 2, 2, 2);
+    let order = pending
+        .prune_and_plan_upload_order_with(&[WantedTileSet::Prioritized(&wanted_map)], |k| {
+            *k == cached_z2
+        });
+    assert!(
+        !pending.contains(&unrelated_z5),
+        "unrelated unwanted tile must be pruned"
+    );
+    assert!(
+        pending.contains(&mid_z5_decoded),
+        "decoded ancestor finer than VRAM carrier must be retained"
+    );
+    assert_eq!(
+        order,
+        vec![
+            root,
+            anc_z4,
+            mid_z5_decoded,
+            center_z10,
+            center_z9,
+            peripheral_z8,
+        ],
+        "upload order must be root -> coarse ancestors (including retained z5) -> center z10/z9 -> peripheral z8"
+    );
+
+    // Once VRAM caches z=6 carrier `(6, 32, 32)` covering both center_z10 and
+    // center_z9, decoded z=5 is superseded and MUST be pruned cleanly.
+    let cached_z6 = wm_key(src, 6, 32, 32);
+    let order_after_z6 = pending
+        .prune_and_plan_upload_order_with(&[WantedTileSet::Prioritized(&wanted_map)], |k| {
+            *k == cached_z6 || *k == cached_z2
+        });
+    assert!(
+        !pending.contains(&mid_z5_decoded),
+        "decoded ancestor superseded by finer VRAM carrier must be pruned"
+    );
+    assert!(!order_after_z6.contains(&mid_z5_decoded));
+    assert!(
+        order_after_z6.iter().position(|k| *k == center_z10)
+            < order_after_z6.iter().position(|k| *k == peripheral_z8),
+        "center z10 leaf must still upload ahead of peripheral z8 leaf"
+    );
+}

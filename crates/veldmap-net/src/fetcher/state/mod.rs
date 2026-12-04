@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{SourceId, TileKey};
+use veldmap_core::tile::{SourceId, TileKey, TilePriority};
 
 use crate::basemap::LiveBasemapSpec;
 
 use self::failures::{BackoffEntry, FailureMarker, FailureTracker};
+pub(in crate::fetcher) use self::failures::{ScheduledBackoff, transient_backoff_delay};
 use self::in_flight::InFlightTable;
 pub(in crate::fetcher) use self::plan::TileTarget;
 use self::queue::PendingQueues;
@@ -36,15 +37,50 @@ pub struct NetworkStatus {
 /// Returns `true` when `key` is currently requested in `wanted` or is a pinned
 /// coarsest `decode_rev == 0` root tile of an active spec with `pin_root()`.
 pub(super) fn is_wanted_or_pinned_root(
-    wanted: &HashSet<TileKey>,
+    wanted: &HashMap<TileKey, TilePriority>,
     specs: &HashMap<SourceId, Arc<LiveBasemapSpec>>,
     key: &TileKey,
 ) -> bool {
-    wanted.contains(key)
+    wanted.contains_key(key)
         || (key.decode_rev == 0
             && specs
                 .get(&key.source)
                 .is_some_and(|spec| spec.pin_root() && key.is_root_of(key.source)))
+}
+
+/// Precompute the set of non-root strict ancestors (`level >= 1`) of unready
+/// entries in `last_wanted` that have no strictly finer ready carrier between
+/// them and at least one wanted descendant.
+///
+/// Runs in one `O(W × D)` upward walk (stopping early on `level == 0`,
+/// `is_ready`, or an already-visited ancestor), turning every in-flight
+/// retention check into an `O(1)` lookup.
+fn collect_useful_in_flight_ancestors(
+    last_wanted: &HashMap<TileKey, TilePriority>,
+    is_ready: &impl Fn(&TileKey) -> bool,
+) -> HashSet<TileKey> {
+    let mut useful = HashSet::new();
+    for w in last_wanted.keys() {
+        let mut cursor = w.parent();
+        while let Some(cur) = cursor {
+            if cur.level == 0 || is_ready(&cur) || !useful.insert(cur) {
+                break;
+            }
+            cursor = cur.parent();
+        }
+    }
+    useful
+}
+
+/// Parameters describing one transient HTTP/network failure for
+/// [`PipelineState::mark_transient_backoff`].
+pub(in crate::fetcher) struct TransientBackoffParams {
+    pub(in crate::fetcher) now: Instant,
+    pub(in crate::fetcher) base_backoff: Duration,
+    pub(in crate::fetcher) max_backoff: Duration,
+    pub(in crate::fetcher) retry_after: Option<Duration>,
+    pub(in crate::fetcher) offline: bool,
+    pub(in crate::fetcher) error_msg: Option<String>,
 }
 
 /// Explicit side-effect summary returned by in-flight state transitions.
@@ -114,7 +150,7 @@ fn is_pending_eligible(
     specs: &HashMap<SourceId, Arc<LiveBasemapSpec>>,
     in_flight: &InFlightTable,
     failures: &FailureTracker,
-    last_wanted: &HashSet<TileKey>,
+    last_wanted: &HashMap<TileKey, TilePriority>,
     key: &TileKey,
     is_ready: &impl Fn(&TileKey) -> bool,
 ) -> bool {
@@ -127,9 +163,10 @@ fn is_pending_eligible(
 pub(in crate::fetcher) struct PipelineState {
     has_disk_cache: bool,
     specs: HashMap<SourceId, Arc<LiveBasemapSpec>>,
-    /// Unready, active-source, contract-valid keys from the most recent
-    /// `reconcile_wanted`, used by idle backoff retries and `retry_failed`.
-    last_wanted: HashSet<TileKey>,
+    /// Unready, active-source, contract-valid keys and their priorities from
+    /// the most recent `reconcile_wanted`, used by idle backoff retries and
+    /// `retry_failed`.
+    last_wanted: HashMap<TileKey, TilePriority>,
     pending: PendingQueues,
     in_flight: InFlightTable,
     disk_in_flight: usize,
@@ -163,6 +200,21 @@ impl PipelineState {
         self.is_active_source(key.source)
     }
 
+    fn priority_for_key(&self, key: &TileKey) -> TilePriority {
+        if let Some(&prio) = self.last_wanted.get(key) {
+            return prio;
+        }
+        if key.decode_rev == 0
+            && self
+                .specs
+                .get(&key.source)
+                .is_some_and(|spec| spec.pin_root() && key.is_root_of(key.source))
+        {
+            return TilePriority::PINNED_ROOT;
+        }
+        TilePriority::LEAF_DEFAULT
+    }
+
     fn requeue_eligible_entries(
         &mut self,
         entries: impl IntoIterator<Item = (TileKey, bool)>,
@@ -179,8 +231,9 @@ impl PipelineState {
                 &is_ready,
             ) && !self.pending.contains(&key)
             {
+                let priority = self.priority_for_key(&key);
                 self.pending
-                    .insert_unique(key, retry_disk && has_disk_cache);
+                    .insert_unique(key, priority, retry_disk && has_disk_cache);
             }
         }
     }
@@ -253,7 +306,7 @@ impl PipelineState {
             .in_flight
             .retain_and_collect_cancelled(|k| !removed_or_changed.contains(&k.source));
         self.last_wanted
-            .retain(|k| !removed_or_changed.contains(&k.source));
+            .retain(|k, _| !removed_or_changed.contains(&k.source));
         self.pending
             .retain(|k| !removed_or_changed.contains(&k.source));
         self.failures
@@ -275,7 +328,7 @@ impl PipelineState {
 
     pub(in crate::fetcher) fn reconcile_wanted<F>(
         &mut self,
-        wanted: &HashSet<TileKey>,
+        wanted: &HashMap<TileKey, TilePriority>,
         is_ready: &F,
         now: Instant,
     ) -> Option<Vec<CancelToken>>
@@ -288,24 +341,35 @@ impl PipelineState {
             return None;
         }
 
-        let specs = &self.specs;
-        let cancelled = self.in_flight.retain_and_collect_cancelled(|key| {
-            specs.contains_key(&key.source)
-                && !is_ready(key)
-                && is_wanted_or_pinned_root(wanted, specs, key)
-        });
-
         self.last_wanted.clear();
-        for &key in wanted {
+        for (&key, &priority) in wanted {
             if let Some(spec) = self.specs.get(&key.source)
                 && !is_ready(&key)
                 && key
                     .quad_id()
                     .is_some_and(|id| spec.validate_tile(id).is_ok())
             {
-                self.last_wanted.insert(key);
+                self.last_wanted.insert(key, priority);
             }
         }
+
+        let specs = &self.specs;
+        let last_wanted = &self.last_wanted;
+        let mut useful_ancestors: Option<HashSet<TileKey>> = None;
+        let cancelled = self.in_flight.retain_and_collect_cancelled(|key| {
+            if !specs.contains_key(&key.source) || is_ready(key) {
+                return false;
+            }
+            if is_wanted_or_pinned_root(last_wanted, specs, key) {
+                return true;
+            }
+            if key.level == 0 {
+                return false;
+            }
+            let ancestors = useful_ancestors
+                .get_or_insert_with(|| collect_useful_in_flight_ancestors(last_wanted, is_ready));
+            ancestors.contains(key)
+        });
 
         // Retain still-wanted / active-pinned-root entries in place: keep
         // `http` entries out of `disk` so disk misses never bounce back.
@@ -323,9 +387,9 @@ impl PipelineState {
         self.requeue_eligible_entries(expired, is_ready);
 
         let has_disk_cache = self.has_disk_cache;
-        for &key in &self.last_wanted {
+        for (&key, &priority) in &self.last_wanted {
             if self.is_queue_eligible(&key) {
-                self.pending.insert_unique(key, has_disk_cache);
+                self.pending.insert_unique(key, priority, has_disk_cache);
             }
         }
 
@@ -430,8 +494,12 @@ impl PipelineState {
         if !self.finish_in_flight(&key, generation) {
             return Transition::Stale;
         }
-        if can_requeue && !self.failures.is_suppressed(&key) {
-            self.pending.insert_http(key);
+        if can_requeue
+            && is_wanted_or_pinned_root(&self.last_wanted, &self.specs, &key)
+            && !self.failures.is_suppressed(&key)
+        {
+            let priority = self.priority_for_key(&key);
+            self.pending.insert_http(key, priority);
         }
         Transition::APPLIED_SILENT
     }
@@ -447,7 +515,8 @@ impl PipelineState {
         if is_wanted_or_pinned_root(&self.last_wanted, &self.specs, &key)
             && !self.failures.is_suppressed(&key)
         {
-            self.pending.insert_http(key);
+            let priority = self.priority_for_key(&key);
+            self.pending.insert_http(key, priority);
         }
         Transition::APPLIED_SILENT
     }
@@ -466,6 +535,7 @@ impl PipelineState {
             return Transition::Stale;
         }
         self.last_wanted.remove(&key);
+        self.failures.clear_transient_attempts(&key);
         let counters = self.counters.entry(key.source).or_default();
         if from_disk {
             counters.completed_from_disk = counters.completed_from_disk.saturating_add(1);
@@ -514,25 +584,35 @@ impl PipelineState {
         &mut self,
         key: TileKey,
         generation: u64,
-        until: Instant,
-        offline: bool,
-        error_msg: Option<String>,
-    ) -> Transition {
+        params: TransientBackoffParams,
+    ) -> (Transition, Option<ScheduledBackoff>) {
         if !self.finish_in_flight(&key, generation) {
-            return Transition::Stale;
+            return (Transition::Stale, None);
         }
-        self.failures.insert_backoff(
+        let scheduled = self.failures.record_transient_backoff(
             key,
-            BackoffEntry {
-                until,
-                retry_disk: false,
-            },
+            params.now,
+            params.base_backoff,
+            params.max_backoff,
+            params.retry_after,
+            &self.last_wanted,
         );
         self.counters
             .entry(key.source)
             .or_default()
-            .record_failure(offline, error_msg);
-        Transition::APPLIED_WAKEUP
+            .record_failure(params.offline, params.error_msg);
+        (Transition::APPLIED_WAKEUP, scheduled)
+    }
+
+    pub(in crate::fetcher) fn extend_transient_backoff(
+        &mut self,
+        key: TileKey,
+        now: Instant,
+        attempt: u8,
+        base_delay: Duration,
+    ) -> Option<Duration> {
+        self.failures
+            .extend_backoff_delay(key, now, attempt, base_delay)
     }
 
     pub(in crate::fetcher) fn schedule_decode_backpressure(
@@ -555,6 +635,8 @@ impl PipelineState {
                     until: now + backoff,
                     retry_disk: retry_disk && self.has_disk_cache,
                 },
+                now,
+                &self.last_wanted,
             );
         }
         Transition::APPLIED_SILENT

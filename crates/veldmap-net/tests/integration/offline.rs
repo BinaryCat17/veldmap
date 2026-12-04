@@ -2,14 +2,20 @@
 //! (`LiveTilePipeline` warm-cache preservation, `HttpRangeSource` cache/offline
 //! split, and `StacClient` offline rejection).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use veldmap_core::io::IoError;
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
-use veldmap_core::tile::{PlanetaryScheme, QuadTileId, TileKey};
+use veldmap_core::tile::{PlanetaryScheme, QuadTileId, TileKey, TilePriority};
+
+fn wanted_map(keys: impl IntoIterator<Item = TileKey>) -> HashMap<TileKey, TilePriority> {
+    keys.into_iter()
+        .map(|k| (k, TilePriority::LEAF_DEFAULT))
+        .collect()
+}
 use veldmap_net::test_support::{
     MockHttpResponse, MockHttpServer, ParsedByteRange, parse_byte_range, serve_byte_range,
     write_http_response, write_mock_response,
@@ -117,7 +123,7 @@ fn runtime_offline_gate_preserves_warm_caches_and_blocks_http_across_subsystems(
     assert!(net.set_offline(true));
     pipeline.on_network_mode_changed();
 
-    let wanted = HashSet::from([cached_key, uncached_key]);
+    let wanted = wanted_map([cached_key, uncached_key]);
     pipeline.reconcile_wanted(&wanted, |_| false);
 
     // Warm disk tile MUST still be served while offline!
@@ -232,7 +238,7 @@ fn live_tile_pipeline_requeues_inflight_http_across_rapid_offline_online_toggle(
     );
     pipeline.set_active_specs([spec]);
 
-    let wanted = HashSet::from([tile_key]);
+    let wanted = wanted_map([tile_key]);
     pipeline.reconcile_wanted(&wanted, |_| false);
 
     assert!(
@@ -410,7 +416,7 @@ fn net_context_received_bytes_accumulates_across_tiles_range_and_stac() {
         wakeup,
     );
     pipeline.set_active_specs([spec]);
-    pipeline.reconcile_wanted(&HashSet::from([tile_key]), |_| false);
+    pipeline.reconcile_wanted(&wanted_map([tile_key]), |_| false);
     assert!(wait_until(Duration::from_secs(2), || {
         decoder.decoded_keys().contains(&tile_key)
     }));

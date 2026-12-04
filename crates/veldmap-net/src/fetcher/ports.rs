@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{QuadTileId, TileKey};
+use veldmap_core::tile::{QuadTileId, TileKey, TilePriority};
 
 /// Structured error returned across the [`TileBlobStore`] seam.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -71,6 +71,13 @@ pub trait TileBlobStore: Send + Sync + 'static {
     /// Delete the exact cached tile entry represented by `lease` (e.g. if a
     /// cached payload fails decode validation).
     fn delete(&self, lease: BlobLease) -> Result<(), BlobStoreError>;
+
+    /// Return `true` if [`Self::put`] is already non-blocking (e.g. enqueues
+    /// onto a dedicated background batch writer) and should be invoked inline
+    /// without `spawn_blocking` or a serialized write semaphore.
+    fn put_is_non_blocking(&self) -> bool {
+        false
+    }
 }
 
 /// Typed decode failure reported through [`DecodeCompletion`].
@@ -156,6 +163,7 @@ pub mod test_support {
 /// to an injected [`TileDecodeExecutor`].
 pub struct DecodeRequest {
     pub key: TileKey,
+    pub priority: TilePriority,
     pub bytes: Arc<[u8]>,
     /// Whether the executor should premultiply RGB by alpha in linear light
     /// (true for Pass-2 transparent XYZ overlays, false for Pass-1 basemaps).

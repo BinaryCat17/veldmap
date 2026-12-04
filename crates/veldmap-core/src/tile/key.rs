@@ -245,7 +245,7 @@ impl TileKey {
     }
 
     /// Return this tile's immediate coarser parent key, or `None` at the root.
-    pub(super) const fn parent(&self) -> Option<Self> {
+    pub const fn parent(&self) -> Option<Self> {
         let Some((level, x, y)) = self.scheme.parent(self.level, self.x, self.y) else {
             return None;
         };
@@ -255,6 +255,24 @@ impl TileKey {
             y,
             ..*self
         })
+    }
+
+    /// Return whether `self` is a strictly coarser ancestor of `descendant`
+    /// within the exact same `(source, scheme, stream_spec)` pyramid.
+    pub fn is_strict_ancestor_of(&self, descendant: &Self) -> bool {
+        if self.source != descendant.source
+            || self.scheme != descendant.scheme
+            || self.stream_spec() != descendant.stream_spec()
+        {
+            return false;
+        }
+        let Some(dz) = descendant.scheme.level_delta(descendant.level, self.level) else {
+            return false;
+        };
+        if dz == 0 || dz >= 31 {
+            return false;
+        }
+        (descendant.x >> dz) == self.x && (descendant.y >> dz) == self.y
     }
 
     /// Compute the power-of-two UV sub-rectangle
@@ -297,6 +315,166 @@ pub fn compose_uv_rect(outer: [f32; 4], inner: [f32; 4]) -> [f32; 4] {
         outer[2] * inner[2],
         outer[3] * inner[3],
     ]
+}
+
+/// Scheduling priority shared across fetch queues (`PendingQueues`), CPU decode
+/// queues (`DecodeQueue`), and GPU upload queues (`PendingUploads`).
+///
+/// Smaller values sort first (highest priority):
+/// 1. Pinned coarsest root (`is_pinned_root == true`),
+/// 2. Coarse progressive ancestors (`is_coarse_ancestor == true`) ordered by
+///    screen-center `dist_rank` ascending,
+/// 3. Leaf tiles ordered by screen-center `dist_rank` ascending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TilePriority {
+    /// Whether this tile is a pinned coarsest root (`level == 0` for planetary
+    /// schemes or `max_level` for raster pyramids).
+    pub is_pinned_root: bool,
+    /// Whether this tile is a coarse progressive ancestor bridging a carrier
+    /// resolution gap ahead of finer leaf tiles.
+    pub is_coarse_ancestor: bool,
+    /// Quantized squared distance from the camera / screen center (`0` = screen
+    /// center; `u32::MAX` = farthest / unspecified).
+    pub dist_rank: u32,
+}
+
+impl Default for TilePriority {
+    fn default() -> Self {
+        Self::LEAF_DEFAULT
+    }
+}
+
+impl TilePriority {
+    /// Highest scheduling priority for pinned coarsest roots.
+    pub const PINNED_ROOT: Self = Self {
+        is_pinned_root: true,
+        is_coarse_ancestor: false,
+        dist_rank: 0,
+    };
+
+    /// Default priority for leaf tiles without an explicit screen-center rank.
+    pub const LEAF_DEFAULT: Self = Self {
+        is_pinned_root: false,
+        is_coarse_ancestor: false,
+        dist_rank: u32::MAX,
+    };
+
+    /// Construct a coarse progressive ancestor priority with screen-center
+    /// `dist_rank`.
+    pub const fn coarse_ancestor(dist_rank: u32) -> Self {
+        Self {
+            is_pinned_root: false,
+            is_coarse_ancestor: true,
+            dist_rank,
+        }
+    }
+
+    /// Construct a visible leaf tile priority with screen-center `dist_rank`.
+    pub const fn leaf(dist_rank: u32) -> Self {
+        Self {
+            is_pinned_root: false,
+            is_coarse_ancestor: false,
+            dist_rank,
+        }
+    }
+
+    /// Quantize a squared ECEF distance (`f64`) into an order-preserving `u32`
+    /// rank (`0` = closest / negative / `-0.0`; `u32::MAX` = non-finite or
+    /// overflowing `f32::MAX`).
+    pub fn dist_rank_from_dist_sq(dist_sq: f64) -> u32 {
+        if !dist_sq.is_finite() {
+            return u32::MAX;
+        }
+        if dist_sq <= 0.0 {
+            return 0;
+        }
+        // Non-negative finite IEEE-754 `f32` bit patterns are strictly
+        // order-preserving as `u32`, maintaining ~7 digits of relative
+        // precision across all Earth-scale squared distances (`0..~1e16 m^2`).
+        let f = dist_sq as f32;
+        if f.is_finite() { f.to_bits() } else { u32::MAX }
+    }
+
+    /// Coarse priority tier (`0` = pinned root, `1` = coarse ancestor,
+    /// `2` = leaf).
+    pub const fn tier(self) -> u8 {
+        if self.is_pinned_root {
+            0
+        } else if self.is_coarse_ancestor {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Merge two priorities for a shared tile, retaining the highest-priority
+    /// tier and closest `dist_rank`.
+    pub const fn merge(self, other: Self) -> Self {
+        let is_pinned_root = self.is_pinned_root || other.is_pinned_root;
+        let is_coarse_ancestor =
+            !is_pinned_root && (self.is_coarse_ancestor || other.is_coarse_ancestor);
+        let dist_rank = if is_pinned_root {
+            0
+        } else if self.dist_rank < other.dist_rank {
+            self.dist_rank
+        } else {
+            other.dist_rank
+        };
+        Self {
+            is_pinned_root,
+            is_coarse_ancestor,
+            dist_rank,
+        }
+    }
+
+    /// Combine `self` and `key` into a total deterministic queue ordering key
+    /// (smaller sorts first, breaking ties coarsest-first).
+    pub const fn order_key(self, key: TileKey) -> PrioritizedTileOrder {
+        PrioritizedTileOrder {
+            priority: self,
+            key,
+        }
+    }
+}
+
+impl Ord for TilePriority {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.tier()
+            .cmp(&other.tier())
+            .then_with(|| self.dist_rank.cmp(&other.dist_rank))
+            .then_with(|| self.is_pinned_root.cmp(&other.is_pinned_root))
+            .then_with(|| self.is_coarse_ancestor.cmp(&other.is_coarse_ancestor))
+    }
+}
+
+impl PartialOrd for TilePriority {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Total deterministic queue sort key pairing a [`TilePriority`] with a
+/// [`TileKey`], strictly consistent with [`Eq`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrioritizedTileOrder {
+    priority: TilePriority,
+    key: TileKey,
+}
+
+impl Ord for PrioritizedTileOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority.cmp(&other.priority).then_with(|| {
+            self.key
+                .coarsest_first_key()
+                .cmp(&other.key.coarsest_first_key())
+        })
+    }
+}
+
+impl PartialOrd for PrioritizedTileOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[cfg(test)]

@@ -104,6 +104,7 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
         let reject_cancel = self.cancel.clone();
         let job = DecodeJob {
             key: DecodeJobKey::Open(open_id),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 64 * 1024,
             cancel,
             work: Box::new(move || {

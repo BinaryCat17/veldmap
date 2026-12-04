@@ -3,13 +3,14 @@
 //! XYZ tile overlays over [`BundledBasemapProvider`] and multi-source
 //! `LiveTilePipeline`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{
-    PlanetaryScheme, QuadTileId, QuadtreeConfig, SourceId, StreamKey, TileKey, TileScheme,
+    PlanetaryScheme, QuadTileId, QuadtreeConfig, SourceId, StreamKey, TileKey, TilePriority,
+    TileScheme,
 };
 use veldmap_net::{
     FetcherConfig, LiveBasemapSpec, LiveTilePipeline, NetContext, NetError, TileBlobStore,
@@ -26,7 +27,9 @@ use super::polar_rim::PolarRimTracker;
 use super::policy::{BasemapCarrierPolicy, PASS2_XYZ_DECODE_REV};
 use super::xyz_overlays::XyzOverlayLayer;
 use super::{BasemapStatusSnapshot, BasemapSyncOutcome, LiveStreamStatus};
-use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
+use crate::gpu_tiles::{
+    GpuTileCache, PendingUploads, UploadBatchReport, UploadSender, WantedTileSet,
+};
 use crate::storage::settings::{BasemapConfigView, BasemapSelection, XyzSettings};
 use crate::tile_writer::TileWriteHandle;
 
@@ -94,8 +97,8 @@ pub(crate) struct TileStreamManager {
     polar_rim: Arc<PolarRimTracker>,
     polar_revs: [u32; 2],
     polar_fallback_revs: [u32; 2],
-    pub(super) wanted_bundled: HashSet<TileKey>,
-    pub(super) wanted_live: HashSet<TileKey>,
+    pub(super) wanted_bundled: HashMap<TileKey, TilePriority>,
+    pub(super) wanted_live: HashMap<TileKey, TilePriority>,
 }
 
 impl Drop for TileStreamManager {
@@ -182,8 +185,8 @@ impl TileStreamManager {
             polar_rim,
             polar_revs: [0, 0],
             polar_fallback_revs: [0, 0],
-            wanted_bundled: HashSet::new(),
-            wanted_live: HashSet::new(),
+            wanted_bundled: HashMap::new(),
+            wanted_live: HashMap::new(),
         };
 
         manager.sync_active_spec(config);
@@ -202,7 +205,7 @@ impl TileStreamManager {
             .active_live_spec
             .as_ref()
             .map(LiveBasemapSpec::source_id);
-        self.wanted_live.retain(|key| {
+        self.wanted_live.retain(|key, _| {
             if key.decode_rev == PASS2_XYZ_DECODE_REV {
                 self.xyz_overlays.iter().any(|ov| {
                     ov.visible
@@ -242,28 +245,34 @@ impl TileStreamManager {
         if let Some((cols, rows)) = planetary.grid_dims(0) {
             for y in 0..rows {
                 for x in 0..cols {
-                    self.wanted_bundled.insert(TileKey::display_quad(
-                        SourceId::BUNDLED_BASEMAP,
-                        QuadTileId {
-                            scheme: planetary,
-                            level: 0,
-                            x,
-                            y,
-                        },
-                    ));
+                    self.wanted_bundled.insert(
+                        TileKey::display_quad(
+                            SourceId::BUNDLED_BASEMAP,
+                            QuadTileId {
+                                scheme: planetary,
+                                level: 0,
+                                x,
+                                y,
+                            },
+                        ),
+                        TilePriority::PINNED_ROOT,
+                    );
                 }
             }
         }
         for north in [true, false] {
-            self.wanted_bundled.insert(TileKey::display_quad(
-                SourceId::BUNDLED_BASEMAP,
-                QuadTileId {
-                    scheme: PlanetaryScheme::PolarCap { north },
-                    level: 0,
-                    x: 0,
-                    y: 0,
-                },
-            ));
+            self.wanted_bundled.insert(
+                TileKey::display_quad(
+                    SourceId::BUNDLED_BASEMAP,
+                    QuadTileId {
+                        scheme: PlanetaryScheme::PolarCap { north },
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                    },
+                ),
+                TilePriority::PINNED_ROOT,
+            );
         }
         self.bundled_provider.seed_roots(scheme);
     }
@@ -286,7 +295,7 @@ impl TileStreamManager {
         // Retain Pass-2 transparent XYZ overlay wanted keys across Pass-1
         // basemap switches so active reference overlays never blink or stall.
         self.wanted_live
-            .retain(|k| k.decode_rev == PASS2_XYZ_DECODE_REV);
+            .retain(|k, _| k.decode_rev == PASS2_XYZ_DECODE_REV);
         self.wanted_bundled.clear();
         if self.is_textured() {
             self.seed_bundled_roots();
@@ -491,10 +500,13 @@ impl TileStreamManager {
         }
     }
 
-    /// Borrow both active wanted sets (live + bundled/polar fallback) without
-    /// duplicating them into a merged `HashSet`.
-    pub(crate) fn wanted_tile_sets(&self) -> [&HashSet<TileKey>; 2] {
-        [&self.wanted_live, &self.wanted_bundled]
+    /// Borrow both active prioritized wanted maps (live + bundled/polar
+    /// fallback) without duplicating them into a merged collection.
+    pub(crate) fn wanted_tile_sets(&self) -> [WantedTileSet<'_>; 2] {
+        [
+            WantedTileSet::Prioritized(&self.wanted_live),
+            WantedTileSet::Prioritized(&self.wanted_bundled),
+        ]
     }
 
     /// Update observed live tile byte size from an upload batch so VRAM
@@ -623,7 +635,8 @@ impl TileStreamManager {
         gpu_cache: &GpuTileCache,
         pending_uploads: &PendingUploads,
     ) {
-        let is_ready = |k: &TileKey| gpu_cache.contains(k) || pending_uploads.contains(k);
+        let queued_uploads = pending_uploads.queued_keys_snapshot();
+        let is_ready = |k: &TileKey| gpu_cache.contains(k) || queued_uploads.contains(k);
         self.bundled_provider
             .reconcile(&self.wanted_bundled, is_ready);
         if let Some(pipeline) = &self.live_pipeline {

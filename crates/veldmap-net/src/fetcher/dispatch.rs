@@ -13,7 +13,7 @@ use super::workers::{DiskTask, HttpTask, run_disk_lookup, run_http_fetch};
 
 /// Maximum concurrent blocking disk-cache lookup tasks so cached tiles stay
 /// responsive and never starve behind slow HTTP hosts.
-const MAX_CONCURRENT_DISK_LOOKUPS: usize = 4;
+const MAX_CONCURRENT_DISK_LOOKUPS: usize = 8;
 
 struct DispatchBatch {
     disk_tasks: Vec<DiskTask>,

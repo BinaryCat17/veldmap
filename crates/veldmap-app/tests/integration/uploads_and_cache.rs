@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use veldmap_app::BUNDLED_MAX_LEVEL;
 use veldmap_app::basemap_policy::{bundled_tile_key, source_tile_key};
-use veldmap_app::gpu_tiles::{GpuTileCache, PendingUploads, UploadPassParams};
+use veldmap_app::gpu_tiles::{GpuTileCache, PendingUploads, UploadPassParams, WantedTileSet};
 use veldmap_core::geo::Camera;
 use veldmap_core::tile::{
     DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, QuadtreeConfig, SourceId,
@@ -289,7 +289,7 @@ fn live_source_mipmaps_polar_fallback_and_active_frame_protection() {
         queue,
         &mut cache,
         UploadPassParams {
-            wanted: &[&HashSet::from([live_root])],
+            wanted: &[WantedTileSet::Set(&HashSet::from([live_root]))],
             protected: Some(&fallback_carriers),
             byte_budget: 1024 * 1024,
             time_budget: Duration::from_secs(1),
@@ -318,7 +318,7 @@ fn live_source_mipmaps_polar_fallback_and_active_frame_protection() {
         queue,
         &mut cache,
         UploadPassParams {
-            wanted: &[&HashSet::from([south_polar_root])],
+            wanted: &[WantedTileSet::Set(&HashSet::from([south_polar_root]))],
             protected: Some(&all_protected),
             byte_budget: 1024 * 1024,
             time_budget: Duration::from_secs(1),
@@ -359,7 +359,7 @@ fn live_source_mipmaps_polar_fallback_and_active_frame_protection() {
         queue,
         &mut cache,
         UploadPassParams {
-            wanted: &[&HashSet::from([south_polar_root])],
+            wanted: &[WantedTileSet::Set(&HashSet::from([south_polar_root]))],
             protected: Some(&live_carriers),
             byte_budget: 1024 * 1024,
             time_budget: Duration::from_secs(1),

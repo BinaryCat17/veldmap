@@ -19,16 +19,28 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 /// multi-host sessions.
 const HOST_LIMITER_PRUNE_THRESHOLD: usize = 64;
 
+/// Keep consecutive host-level `429`/`503` attempt counters alive briefly after
+/// a cooldown expires so lazy pruning cannot reset escalation before the next
+/// probe wave fires.
+const RATE_LIMIT_MEMORY_WINDOW: Duration = Duration::from_secs(60);
+
 struct HostEntry {
     semaphore: Arc<Semaphore>,
     cooldown_until: Option<Instant>,
     cooldown_notify: Arc<Notify>,
+    rate_limit_attempts: u8,
+    last_cooldown_attempt: u8,
 }
 
 impl HostEntry {
     fn is_active(&self, max_per_host: usize, now: Instant) -> bool {
         let has_cooldown = self.cooldown_until.is_some_and(|u| u > now);
+        let has_recent_rate_limit = self.rate_limit_attempts > 0
+            && self
+                .cooldown_until
+                .is_some_and(|u| now.saturating_duration_since(u) < RATE_LIMIT_MEMORY_WINDOW);
         has_cooldown
+            || has_recent_rate_limit
             || Arc::strong_count(&self.semaphore) > 1
             || self.semaphore.available_permits() < max_per_host
             || Arc::strong_count(&self.cooldown_notify) > 1
@@ -79,6 +91,8 @@ impl HostLimiters {
             semaphore: Arc::new(Semaphore::new(self.max_per_host)),
             cooldown_until: None,
             cooldown_notify: Arc::new(Notify::new()),
+            rate_limit_attempts: 0,
+            last_cooldown_attempt: 0,
         });
         f(entry)
     }
@@ -167,8 +181,9 @@ impl HostLimiters {
         }
     }
 
-    /// Record or extend a per-host cooldown window (e.g. on HTTP `429`/`503`),
-    /// avoiding string allocation when `host` is already tracked.
+    /// Record or extend a per-host cooldown window (e.g. on HTTP `429`/`503`
+    /// with an explicit `Retry-After`), avoiding string allocation when `host`
+    /// is already tracked.
     pub(crate) fn record_cooldown(&self, host: &str, until: Instant) {
         self.with_entry(host, |entry| {
             entry.cooldown_until = Some(match entry.cooldown_until {
@@ -176,6 +191,51 @@ impl HostLimiters {
                 _ => until,
             });
         });
+    }
+
+    /// Record an escalating per-host cooldown on HTTP `429`/`503` without
+    /// `Retry-After`, using `max(tile_attempt, host_rate_limit_attempt)` so
+    /// panning onto fresh tiles does not reset a rate-limited host back to
+    /// attempt `0`.
+    ///
+    /// Concurrent failures arriving while an existing cooldown is already
+    /// active (`cooldown_until > now`) reuse the active wave's attempt without
+    /// over-escalating within one in-flight burst.
+    ///
+    /// Returns `(effective_attempt, delay, cooldown_until)`.
+    pub(crate) fn record_rate_limit_backoff(
+        &self,
+        host: &str,
+        now: Instant,
+        tile_attempt: u8,
+        delay_for_attempt: impl FnOnce(u8) -> Duration,
+    ) -> (u8, Duration, Instant) {
+        self.with_entry(host, |entry| {
+            if let Some(existing_until) = entry.cooldown_until.filter(|&u| u > now) {
+                let active_attempt = entry.last_cooldown_attempt.max(tile_attempt);
+                let delay = delay_for_attempt(active_attempt);
+                let until = (now + delay).max(existing_until);
+                entry.cooldown_until = Some(until);
+                return (active_attempt, delay, until);
+            }
+            let effective_attempt = tile_attempt.max(entry.rate_limit_attempts);
+            let delay = delay_for_attempt(effective_attempt);
+            let until = now + delay;
+            entry.cooldown_until = Some(until);
+            entry.last_cooldown_attempt = effective_attempt;
+            entry.rate_limit_attempts = effective_attempt.saturating_add(1);
+            (effective_attempt, delay, until)
+        })
+    }
+
+    /// Reset consecutive host-level `429`/`503` backoff escalation after any
+    /// successful HTTP response from `host`.
+    pub(crate) fn record_success(&self, host: &str) {
+        let mut map = lock_unpoisoned(&self.map);
+        if let Some(entry) = map.get_mut(host) {
+            entry.rate_limit_attempts = 0;
+            entry.last_cooldown_attempt = 0;
+        }
     }
 
     /// Clear cooldowns strictly for `hosts` (leaving unrelated hosts untouched)
@@ -186,10 +246,12 @@ impl HostLimiters {
             let mut map = lock_unpoisoned(&self.map);
             let now = Instant::now();
             for host in hosts {
-                if let Some(entry) = map.get_mut(host)
-                    && entry.cooldown_until.take().is_some()
-                {
-                    to_notify.push(Arc::clone(&entry.cooldown_notify));
+                if let Some(entry) = map.get_mut(host) {
+                    entry.rate_limit_attempts = 0;
+                    entry.last_cooldown_attempt = 0;
+                    if entry.cooldown_until.take().is_some() {
+                        to_notify.push(Arc::clone(&entry.cooldown_notify));
+                    }
                 }
             }
             let max_per_host = self.max_per_host;
@@ -309,5 +371,62 @@ mod tests {
             assert!(map.contains_key("trigger.example.org"));
         }
         drop(held_permit);
+    }
+
+    #[test]
+    fn host_rate_limit_backoff_escalates_across_waves_and_resets_on_success() {
+        let limiters = HostLimiters::new(4);
+        let delay_fn = |attempt: u8| match attempt {
+            0 => Duration::from_secs(2),
+            1 => Duration::from_secs(5),
+            2 => Duration::from_secs(12),
+            _ => Duration::from_secs(15),
+        };
+        let t0 = Instant::now();
+
+        // Wave 1: fresh tile (attempt 0) sets 2s cooldown and bumps host to 1.
+        let (a0, d0, u0) = limiters.record_rate_limit_backoff("tiles.test", t0, 0, delay_fn);
+        assert_eq!(
+            (a0, d0, u0),
+            (0, Duration::from_secs(2), t0 + Duration::from_secs(2))
+        );
+
+        // Concurrent sibling arriving 10ms later during Wave 1 must NOT over-escalate.
+        let (a0_sib, d0_sib, u0_sib) = limiters.record_rate_limit_backoff(
+            "tiles.test",
+            t0 + Duration::from_millis(10),
+            0,
+            delay_fn,
+        );
+        assert_eq!(a0_sib, 0);
+        assert_eq!(d0_sib, Duration::from_secs(2));
+        assert!(u0_sib >= u0);
+
+        // Wave 2 after cooldown expiry: brand-new tile (tile_attempt = 0) escalates to 5s!
+        let t1 = u0_sib;
+        let (a1, d1, u1) = limiters.record_rate_limit_backoff("tiles.test", t1, 0, delay_fn);
+        assert_eq!(
+            (a1, d1, u1),
+            (1, Duration::from_secs(5), t1 + Duration::from_secs(5))
+        );
+
+        // Wave 3 after cooldown expiry: brand-new tile escalates to 12s!
+        let (a2, d2, u2) = limiters.record_rate_limit_backoff("tiles.test", u1, 0, delay_fn);
+        assert_eq!(
+            (a2, d2, u2),
+            (2, Duration::from_secs(12), u1 + Duration::from_secs(12))
+        );
+
+        // Successful HTTP response resets host escalation back to attempt 0 (2s).
+        limiters.record_success("tiles.test");
+        let (a_reset, d_reset, _) =
+            limiters.record_rate_limit_backoff("tiles.test", u2, 0, delay_fn);
+        assert_eq!((a_reset, d_reset), (0, Duration::from_secs(2)));
+
+        // clear_cooldowns_for also resets host escalation.
+        limiters.clear_cooldowns_for(["tiles.test"]);
+        let (a_cleared, d_cleared, _) =
+            limiters.record_rate_limit_backoff("tiles.test", u2, 0, delay_fn);
+        assert_eq!((a_cleared, d_cleared), (0, Duration::from_secs(2)));
     }
 }

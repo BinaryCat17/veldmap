@@ -1,6 +1,10 @@
+use std::collections::HashSet;
+
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::Camera;
-use veldmap_core::tile::{DecodedTile, GlobeScheme, PixelFormat, TileScheme, traverse};
+use veldmap_core::tile::{
+    DecodedTile, GlobeScheme, PixelFormat, TilePriority, TileScheme, traverse,
+};
 use veldmap_net::test_support::decode_completion_channel;
 use veldmap_net::{DecodeFailure, DecodeRequest, NetConfig, NetContext};
 use veldmap_raster::{DecodePool, DecodePoolConfig, TwoLaneDecodePool, TwoLaneDecodePoolConfig};
@@ -218,8 +222,8 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         polar_rim,
         polar_revs: [0, 0],
         polar_fallback_revs: [0, 0],
-        wanted_bundled: HashSet::new(),
-        wanted_live: HashSet::new(),
+        wanted_bundled: HashMap::new(),
+        wanted_live: HashMap::new(),
     };
 
     let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
@@ -244,7 +248,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
     );
     assert!(manager.wanted_live.is_empty());
     assert!(
-        manager.wanted_bundled.iter().any(|k| k.level >= 2),
+        manager.wanted_bundled.keys().any(|k| k.level >= 2),
         "unavailable live pipeline must allow full z=0..3 bundled fallback instead of z<=1 cap"
     );
 
@@ -282,14 +286,14 @@ fn schedule_for_tiles_enforces_polar_exclusion_max_level_and_source_switch_evict
     assert!(
         h.manager
             .wanted_live
-            .iter()
+            .keys()
             .all(|k| !matches!(k.scheme, TileScheme::PolarCap { .. }) && k.level <= 8),
         "wanted_live must never include PolarCap or levels above max_level"
     );
     assert!(
         h.manager
             .wanted_bundled
-            .iter()
+            .keys()
             .any(|k| matches!(k.scheme, TileScheme::PolarCap { north: false })),
         "South PolarCap must be scheduled on bundled offline provider"
     );
@@ -359,6 +363,7 @@ fn rejected_or_cancelled_decode_request_signals_aborted() {
     });
     let accepted = executor.submit(DecodeRequest {
         key,
+        priority: TilePriority::default(),
         bytes: Arc::from([0u8; 4]),
         premultiplied_alpha: false,
         cancel,
@@ -423,10 +428,11 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
     let gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
     let live_src = h.manager.active_source();
 
-    // Horizon z=3 tile (dist_sq = 1e12) vs screen-center z=5 tile (dist_sq = 10.0).
-    // Even with a tight budget where bundled fallbacks are capped at 25% of
-    // appetite, live streaming retains >=75% (never deadlocking) and admits
-    // z=0 root + z=2 center carrier + z=5 center leaf ahead of the horizon tile.
+    // Horizon z=3 tile (dist_sq = 1e12) vs two screen-center z=5 tiles
+    // (dist_sq = 10.0, 25.0). With `tile_bytes * 4`, bundled fallback is
+    // capped at 25% (1 tile) and live streaming retains 75% (`live_tile_cap = 3`:
+    // 1 root + 2 screen-center leaves, plus progressive z=2/z=4 carriers for
+    // admitted leaves) while the distant horizon tile waits behind.
     let horizon_coarse = QuadTileId {
         scheme: PlanetaryScheme::WebMercator,
         level: 3,
@@ -439,9 +445,19 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
         x: 16,
         y: 16,
     };
+    let center_neighbor = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 5,
+        x: 17,
+        y: 16,
+    };
     let tile_bytes = TileStreamManager::bundled_tile_byte_size();
     h.manager.schedule_for_prioritized_tiles(
-        [(horizon_coarse, 1e12), (center_fine, 10.0)],
+        [
+            (horizon_coarse, 1e12),
+            (center_fine, 10.0),
+            (center_neighbor, 25.0),
+        ],
         Vec::new(),
         &gpu_cache,
         &h.pending,
@@ -449,20 +465,31 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
     );
     let center_key = source_tile_key(live_src, center_fine);
     let center_z2_key = source_tile_key(live_src, center_fine.clamp_to_level(2).0);
+    let center_z4_key = source_tile_key(live_src, center_fine.clamp_to_level(4).0);
     let horizon_key = source_tile_key(live_src, horizon_coarse);
+    let horizon_z2_key = source_tile_key(live_src, horizon_coarse.clamp_to_level(2).0);
     assert!(
-        h.manager.wanted_live.contains(&center_key),
+        h.manager.wanted_live.contains_key(&center_key),
         "screen-center tile must be admitted ahead of distant horizon tile; wanted={:?}",
         h.manager.wanted_live
     );
     assert!(
-        h.manager.wanted_live.contains(&center_z2_key),
+        h.manager.wanted_live.contains_key(&center_z2_key),
         "z=2 progressive carrier for center tile must be admitted; wanted={:?}",
         h.manager.wanted_live
     );
     assert!(
-        !h.manager.wanted_live.contains(&horizon_key),
-        "distant horizon tile must wait behind screen-center tiles under tight budget"
+        h.manager.wanted_live.contains_key(&center_z4_key),
+        "z=4 progressive intermediate ancestor for center tile must be admitted; wanted={:?}",
+        h.manager.wanted_live
+    );
+    assert!(
+        !h.manager.wanted_live.contains_key(&horizon_key),
+        "distant horizon leaf tile must wait behind screen-center tiles under tight budget"
+    );
+    assert!(
+        !h.manager.wanted_live.contains_key(&horizon_z2_key),
+        "progressive ancestors of non-admitted horizon tiles must not be admitted"
     );
 
     // Ingesting a South polar-rim live WebMercator tile bumps south polar rev
@@ -707,8 +734,12 @@ fn hiding_or_removing_shared_source_pass2_overlay_prunes_only_pass2_wanted_keys(
     };
     let pass1_key = source_tile_key(shared_src, tile_id);
     let pass2_key = super::super::policy::pass2_xyz_tile_key(shared_src, tile_id);
-    h.manager.wanted_live.insert(pass1_key);
-    h.manager.wanted_live.insert(pass2_key);
+    h.manager
+        .wanted_live
+        .insert(pass1_key, TilePriority::LEAF_DEFAULT);
+    h.manager
+        .wanted_live
+        .insert(pass2_key, TilePriority::LEAF_DEFAULT);
 
     // Hiding the Pass-2 overlay prunes PASS2_XYZ_DECODE_REV without touching Pass-1.
     assert!(
@@ -716,8 +747,8 @@ fn hiding_or_removing_shared_source_pass2_overlay_prunes_only_pass2_wanted_keys(
             .edit_xyz_overlay(ov_id, XyzOverlayEdit::SetVisible(false))
             .changed
     );
-    assert!(h.manager.wanted_live.contains(&pass1_key));
-    assert!(!h.manager.wanted_live.contains(&pass2_key));
+    assert!(h.manager.wanted_live.contains_key(&pass1_key));
+    assert!(!h.manager.wanted_live.contains_key(&pass2_key));
 
     // Re-showing and removing likewise prunes only Pass-2 keys on the shared SourceId.
     assert!(
@@ -725,11 +756,13 @@ fn hiding_or_removing_shared_source_pass2_overlay_prunes_only_pass2_wanted_keys(
             .edit_xyz_overlay(ov_id, XyzOverlayEdit::SetVisible(true))
             .changed
     );
-    h.manager.wanted_live.insert(pass2_key);
+    h.manager
+        .wanted_live
+        .insert(pass2_key, TilePriority::LEAF_DEFAULT);
     let mut_out = h.manager.edit_xyz_overlay(ov_id, XyzOverlayEdit::Remove);
     assert_eq!(mut_out.evict_pass2_source, Some(shared_src));
-    assert!(h.manager.wanted_live.contains(&pass1_key));
-    assert!(!h.manager.wanted_live.contains(&pass2_key));
+    assert!(h.manager.wanted_live.contains_key(&pass1_key));
+    assert!(!h.manager.wanted_live.contains_key(&pass2_key));
 }
 
 #[test]
@@ -773,6 +806,7 @@ fn pass2_premultiplied_decode_skips_polar_rim_and_preserves_decode_rev_partition
     let (on_decoded, mut rx) = decode_completion_channel();
     assert!(executor.submit(DecodeRequest {
         key,
+        priority: TilePriority::default(),
         bytes: Arc::from(png_bytes),
         premultiplied_alpha: true,
         cancel: CancelToken::new(),
@@ -953,8 +987,12 @@ fn pass1_switch_to_bundled_blue_marble_preserves_pass2_xyz_keys_and_seeds_geodet
         },
     );
     pass2_key.decode_rev = PASS2_XYZ_DECODE_REV;
-    h.manager.wanted_live.insert(pass1_key);
-    h.manager.wanted_live.insert(pass2_key);
+    h.manager
+        .wanted_live
+        .insert(pass1_key, TilePriority::LEAF_DEFAULT);
+    h.manager
+        .wanted_live
+        .insert(pass2_key, TilePriority::LEAF_DEFAULT);
 
     // 2. Switch Pass-1 basemap to BundledBlueMarble (Geodetic).
     storage.mutate_settings(|s| s.active_basemap = BasemapSelection::BundledBlueMarble);
@@ -966,11 +1004,11 @@ fn pass1_switch_to_bundled_blue_marble_preserves_pass2_xyz_keys_and_seeds_geodet
 
     // Pass-1 EOX key must be removed from wanted_live, while Pass-2 XYZ key survives intact!
     assert!(
-        !h.manager.wanted_live.contains(&pass1_key),
+        !h.manager.wanted_live.contains_key(&pass1_key),
         "stale Pass-1 EOX key must be removed from wanted_live"
     );
     assert!(
-        h.manager.wanted_live.contains(&pass2_key),
+        h.manager.wanted_live.contains_key(&pass2_key),
         "Pass-2 XYZ overlay key must be preserved across Pass-1 basemap transitions"
     );
 
@@ -978,13 +1016,223 @@ fn pass1_switch_to_bundled_blue_marble_preserves_pass2_xyz_keys_and_seeds_geodet
     assert!(
         h.manager
             .wanted_bundled
-            .iter()
+            .keys()
             .any(|k| k.scheme == TileScheme::Geodetic && k.level == 0)
-            && h.manager.wanted_bundled.iter().all(|k| matches!(
+            && h.manager.wanted_bundled.keys().all(|k| matches!(
                 k.scheme,
                 TileScheme::Geodetic | TileScheme::PolarCap { .. }
             ) && k.level == 0),
         "switching to Geodetic BundledBlueMarble must immediately track Geodetic + PolarCap root keys in wanted_bundled: {:?}",
         h.manager.wanted_bundled
     );
+}
+
+#[test]
+fn scheduler_emits_progressive_intermediate_ancestors_bundled_z3_and_pass2_xyz_ancestors() {
+    let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
+    let mut h = BasemapTestHarness::without_storage(&settings);
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    let live_src = h.manager.active_source();
+
+    // Two visible z=10 leaves sharing the same z=2..z=8 ancestor chain:
+    // center leaf (dist_sq = 25.0) and slightly offset sibling (dist_sq = 400.0).
+    let leaf_center = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 10,
+        x: 512,
+        y: 340,
+    };
+    let leaf_sibling = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 10,
+        x: 513,
+        y: 340,
+    };
+    let appetite = 32 * 1024 * 1024;
+    h.manager.schedule_for_prioritized_tiles(
+        [(leaf_sibling, 400.0), (leaf_center, 25.0)],
+        Vec::new(),
+        &gpu_cache,
+        &h.pending,
+        appetite,
+    );
+
+    // 1. Progressive intermediate ancestors z0 -> z2 -> z4 -> z6 -> z8 -> z10
+    //    must ALL be scheduled, with shared ancestors inheriting the closest
+    //    (center leaf's) dist_rank and `is_coarse_ancestor = true`.
+    let expected_center_rank = TilePriority::dist_rank_from_dist_sq(25.0);
+    let root_key = source_tile_key(live_src, leaf_center.clamp_to_level(0).0);
+    assert_eq!(
+        h.manager.wanted_live.get(&root_key),
+        Some(&TilePriority::PINNED_ROOT)
+    );
+    for rung in [2u8, 4, 6, 8] {
+        let anc_key = source_tile_key(live_src, leaf_center.clamp_to_level(rung).0);
+        assert_eq!(
+            h.manager.wanted_live.get(&anc_key),
+            Some(&TilePriority::coarse_ancestor(expected_center_rank)),
+            "missing or wrongly prioritized progressive ancestor at z={rung}"
+        );
+    }
+    let leaf_center_key = source_tile_key(live_src, leaf_center);
+    assert_eq!(
+        h.manager.wanted_live.get(&leaf_center_key),
+        Some(&TilePriority::leaf(expected_center_rank))
+    );
+
+    // 2. Bundled offline fallback must unlock up to BUNDLED_MAX_LEVEL (z = 3),
+    //    not stay clamped to z = 2.
+    let bundled_z3_key = bundled_tile_key(leaf_center.clamp_to_level(BUNDLED_MAX_LEVEL).0);
+    assert_eq!(bundled_z3_key.level, 3);
+    assert!(
+        h.manager.wanted_bundled.contains_key(&bundled_z3_key),
+        "live fallback must unlock bundled z=3 (BUNDLED_MAX_LEVEL); wanted_bundled={:?}",
+        h.manager.wanted_bundled
+    );
+
+    // 3. Pass-2 transparent XYZ overlay must emit coarse ancestors (z=2 plus
+    //    intermediate rungs z=4, z=6, ...) when not resident in VRAM.
+    let xyz_settings = XyzSettings::default();
+    let _ov_id = h.manager.add_xyz_overlay(
+        XyzOverlayOpenSpec {
+            profile_name: None,
+            name: "Pass2 Progressive".to_owned(),
+            url_template: "https://overlay.example.test/{z}/{x}/{y}.png".to_owned(),
+            tms_flip_y: false,
+            max_level: 14,
+            attribution: "Overlay".to_owned(),
+            visible: true,
+            opacity: 0.8,
+        },
+        &xyz_settings,
+    );
+    let cam = Camera::at(48.0, 11.0, 40_000.0);
+    let mut carrier_keys = HashSet::new();
+    let (_draws, pass2_candidates) =
+        h.manager
+            .build_xyz_overlay_draws(&cam, 1280, 720, 16, &mut gpu_cache, &mut carrier_keys);
+    let max_pass2_level = pass2_candidates
+        .iter()
+        .map(|(k, _)| k.level)
+        .max()
+        .expect("non-empty pass2 candidates");
+    assert!(
+        max_pass2_level >= 8,
+        "camera at 40 km should traverse high Pass-2 zoom, got max z={max_pass2_level}"
+    );
+    assert!(
+        pass2_candidates
+            .iter()
+            .any(|(k, p)| k.level == 2 && p.is_coarse_ancestor),
+        "Pass-2 XYZ must emit z=2 coarse ancestor"
+    );
+    assert!(
+        pass2_candidates
+            .iter()
+            .any(|(k, p)| k.level >= 4 && k.level < max_pass2_level && p.is_coarse_ancestor),
+        "Pass-2 XYZ must emit intermediate coarse ancestor rungs below leaves"
+    );
+}
+
+#[test]
+fn tight_live_tile_cap_smaller_than_roots_plus_ancestors_still_admits_screen_center_leaf() {
+    let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
+    let mut h = BasemapTestHarness::without_storage(&settings);
+    let gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    let live_src = h.manager.active_source();
+
+    // 1 screen-center z=10 leaf (4 progressive ancestors: z=2, 4, 6, 8) +
+    // 4 distant horizon z=6 leaves in distinct quadrants (8 more distinct
+    // coarse ancestors: z=2, 4 x 4) -> 1 root + 12 coarse ancestors = 13 tiles!
+    let center_leaf = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 10,
+        x: 512,
+        y: 340,
+    };
+    let horizon_leaves = [
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 6,
+            x: 0,
+            y: 0,
+        },
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 6,
+            x: 63,
+            y: 0,
+        },
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 6,
+            x: 0,
+            y: 63,
+        },
+        QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 6,
+            x: 63,
+            y: 63,
+        },
+    ];
+
+    let visible = [
+        (horizon_leaves[0], 1.0e12),
+        (horizon_leaves[1], 1.2e12),
+        (horizon_leaves[2], 1.4e12),
+        (horizon_leaves[3], 1.6e12),
+        (center_leaf, 10.0),
+    ];
+
+    // Tight budget: `tile_bytes * 2` -> `bundled` gets 0 tiles, `live_tile_cap = 2`
+    // (strictly smaller than 1 root + 4 center ancestors = 5, and far smaller
+    // than 1 root + 12 all visible coarse ancestors = 13!).
+    let tile_bytes = TileStreamManager::bundled_tile_byte_size();
+    h.manager.schedule_for_prioritized_tiles(
+        visible,
+        Vec::new(),
+        &gpu_cache,
+        &h.pending,
+        tile_bytes * 2,
+    );
+
+    let root_key = source_tile_key(live_src, center_leaf.clamp_to_level(0).0);
+    let center_key = source_tile_key(live_src, center_leaf);
+    let center_z2 = source_tile_key(live_src, center_leaf.clamp_to_level(2).0);
+    let center_z4 = source_tile_key(live_src, center_leaf.clamp_to_level(4).0);
+    let expected_center_rank = TilePriority::dist_rank_from_dist_sq(10.0);
+
+    assert_eq!(
+        h.manager.wanted_live.get(&root_key),
+        Some(&TilePriority::PINNED_ROOT)
+    );
+    assert_eq!(
+        h.manager.wanted_live.get(&center_key),
+        Some(&TilePriority::leaf(expected_center_rank)),
+        "screen-center leaf MUST stay admitted even when live_tile_cap < roots + coarse ancestors; wanted={:?}",
+        h.manager.wanted_live
+    );
+    assert_eq!(
+        h.manager.wanted_live.get(&center_z2),
+        Some(&TilePriority::coarse_ancestor(expected_center_rank)),
+        "nearest missing progressive rung (z=2) for admitted center leaf must be scheduled"
+    );
+    assert_eq!(
+        h.manager.wanted_live.get(&center_z4),
+        Some(&TilePriority::coarse_ancestor(expected_center_rank)),
+        "second progressive rung (z=4) within sub-budget must be scheduled"
+    );
+    for h_leaf in horizon_leaves {
+        let h_key = source_tile_key(live_src, h_leaf);
+        let h_z2 = source_tile_key(live_src, h_leaf.clamp_to_level(2).0);
+        assert!(
+            !h.manager.wanted_live.contains_key(&h_key),
+            "distant horizon leaf {h_leaf:?} must not displace screen-center leaf"
+        );
+        assert!(
+            !h.manager.wanted_live.contains_key(&h_z2),
+            "peripheral horizon ancestor {h_z2:?} must not be admitted when its leaf is not admitted"
+        );
+    }
 }

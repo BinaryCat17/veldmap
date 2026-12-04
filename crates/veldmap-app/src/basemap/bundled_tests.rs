@@ -66,7 +66,11 @@ fn reconcile_cancels_and_clears_satisfied_and_terminal_failures() {
         st.failed.insert(k_failed);
     }
 
-    let wanted = HashSet::from([k_satisfied, k_failed, k_active]);
+    let wanted = HashMap::from([
+        (k_satisfied, TilePriority::LEAF_DEFAULT),
+        (k_failed, TilePriority::LEAF_DEFAULT),
+        (k_active, TilePriority::LEAF_DEFAULT),
+    ]);
     provider.reconcile(&wanted, |k| *k == k_satisfied);
 
     assert!(!provider.is_in_flight(&k_satisfied));
@@ -130,6 +134,7 @@ fn evicted_bundled_job_clears_in_flight_via_captured_guard() {
     );
     assert!(pool.handle().submit(DecodeJob {
         key: DecodeJobKey::Tile(blocker_key),
+        priority: TilePriority::default(),
         queued_bytes: 0,
         cancel: shutdown.child_token(),
         work: Box::new(move || {
@@ -151,7 +156,7 @@ fn evicted_bundled_job_clears_in_flight_via_captured_guard() {
             y: 1,
         },
     );
-    assert!(provider.request(fine_bundled));
+    assert!(provider.request(fine_bundled, TilePriority::LEAF_DEFAULT));
     assert!(provider.is_in_flight(&fine_bundled));
 
     let coarse_evictor = TileKey::display_quad(
@@ -165,6 +170,7 @@ fn evicted_bundled_job_clears_in_flight_via_captured_guard() {
     );
     assert!(pool.handle().submit(DecodeJob {
         key: DecodeJobKey::Tile(coarse_evictor),
+        priority: TilePriority::PINNED_ROOT,
         queued_bytes: 0,
         cancel: shutdown.child_token(),
         work: Box::new(|| {}),

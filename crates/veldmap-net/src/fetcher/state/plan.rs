@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{QuadTileId, TileKey};
+use veldmap_core::tile::{QuadTileId, TileKey, TilePriority};
 
 use crate::basemap::LiveBasemapSpec;
 use crate::limiter::PermitDenied;
@@ -17,6 +17,7 @@ use super::{PipelineState, is_wanted_or_pinned_root};
 pub(in crate::fetcher) struct TileTarget {
     pub(in crate::fetcher) key: TileKey,
     pub(in crate::fetcher) id: QuadTileId,
+    pub(in crate::fetcher) priority: TilePriority,
     pub(in crate::fetcher) spec: Arc<LiveBasemapSpec>,
     pub(in crate::fetcher) cancel: CancelToken,
 }
@@ -110,7 +111,7 @@ impl PipelineState {
         }
         let mut tasks = Vec::new();
         while self.disk_in_flight < max_concurrent_disk {
-            let Some(key) = self.pending.pop_disk() else {
+            let Some((key, priority)) = self.pending.pop_disk() else {
                 break;
             };
             if !self.is_queue_eligible(&key) {
@@ -128,6 +129,7 @@ impl PipelineState {
                 target: TileTarget {
                     key,
                     id,
+                    priority,
                     spec,
                     cancel,
                 },
@@ -157,7 +159,7 @@ impl PipelineState {
         let mut deferred_http = Vec::new();
         let mut tasks = Vec::new();
 
-        while let Some(key) = self.pending.pop_http() {
+        while let Some((key, priority)) = self.pending.pop_http() {
             if !self.is_queue_eligible(&key) {
                 continue;
             }
@@ -169,7 +171,7 @@ impl PipelineState {
             };
             let host = spec.host_for(id);
             if denied_hosts.contains(host) {
-                deferred_http.push(key);
+                deferred_http.push((key, priority));
                 continue;
             }
             match try_acquire_permit(host) {
@@ -179,6 +181,7 @@ impl PipelineState {
                         target: TileTarget {
                             key,
                             id,
+                            priority,
                             spec: Arc::clone(&spec),
                             cancel,
                         },
@@ -191,7 +194,7 @@ impl PipelineState {
                     if let PermitDenied::Cooldown(until) = denied {
                         *earliest_wakeup = min_instant(*earliest_wakeup, until);
                     }
-                    deferred_http.push(key);
+                    deferred_http.push((key, priority));
                     denied_hosts.insert(host.to_owned());
                     if denied_hosts.len() >= total_hosts {
                         break;

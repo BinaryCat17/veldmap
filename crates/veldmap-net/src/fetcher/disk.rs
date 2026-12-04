@@ -16,8 +16,9 @@ use crate::{BlobLease, BlobStoreError, TileBlobStore};
 const MAX_CONCURRENT_DISK_WRITES: usize = 1;
 
 /// Maximum total pending + active post-decode disk-cache write/delete tasks so
-/// slow disk writes never accumulate unbounded queued tasks and payloads.
-const MAX_QUEUED_DISK_WRITES: usize = 32;
+/// slow blocking disk writes never accumulate unbounded queued tasks while
+/// absorbing bursts from concurrent HTTP tile fetches.
+const MAX_QUEUED_DISK_WRITES: usize = 128;
 
 /// Maximum concurrent best-effort LRU recency touch tasks so burst disk-cache
 /// hits never pile up unbounded `spawn_blocking` tasks.
@@ -193,8 +194,12 @@ impl DiskCacheGate {
         .await;
     }
 
-    /// Spawn a bounded best-effort background write persisting decode-validated
-    /// bytes to disk.
+    /// Persist decode-validated bytes to disk.
+    ///
+    /// When the injected [`TileBlobStore`] is already non-blocking (e.g.
+    /// backed by a dedicated batched background writer), invokes `store.put`
+    /// inline with zero `tokio::spawn` / `spawn_blocking` / 1-permit overhead;
+    /// otherwise spawns a bounded best-effort blocking write.
     pub(super) fn persist_async(
         &self,
         spec: Arc<LiveBasemapSpec>,
@@ -204,6 +209,17 @@ impl DiskCacheGate {
         shutdown: CancelToken,
     ) {
         if shutdown.is_cancelled() {
+            return;
+        }
+        if self.store.put_is_non_blocking() {
+            if let Err(err) = self.store.put(spec.cache_key(), id, &bytes, &shutdown) {
+                tracing::debug!(
+                    ?key,
+                    error = %err,
+                    op = "persist_tile",
+                    "Disk cache write failed"
+                );
+            }
             return;
         }
         let Ok(queue_permit) = Arc::clone(&self.put_queue_sem).try_acquire_owned() else {
@@ -224,5 +240,80 @@ impl DiskCacheGate {
             "persist_tile",
             move |store, cancel| store.put(spec.cache_key(), id, &bytes, cancel),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use veldmap_core::tile::PlanetaryScheme;
+
+    use super::*;
+
+    struct NonBlockingCounterStore {
+        puts: AtomicUsize,
+    }
+
+    impl TileBlobStore for NonBlockingCounterStore {
+        fn get(
+            &self,
+            _source_key: &str,
+            _id: QuadTileId,
+        ) -> Result<Option<(Vec<u8>, BlobLease)>, BlobStoreError> {
+            Ok(None)
+        }
+
+        fn touch(&self, _lease: BlobLease) {}
+
+        fn put(
+            &self,
+            _source_key: &str,
+            _id: QuadTileId,
+            _payload: &[u8],
+            _cancel: &CancelToken,
+        ) -> Result<(), BlobStoreError> {
+            self.puts.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn delete(&self, _lease: BlobLease) -> Result<(), BlobStoreError> {
+            Ok(())
+        }
+
+        fn put_is_non_blocking(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn non_blocking_store_persists_burst_inline_without_semaphore_drops() {
+        let store = Arc::new(NonBlockingCounterStore {
+            puts: AtomicUsize::new(0),
+        });
+        let gate = DiskCacheGate::new(Arc::clone(&store) as Arc<dyn TileBlobStore>);
+        let spec = Arc::new(LiveBasemapSpec::eox_sentinel2_cloudless());
+        let shutdown = CancelToken::new();
+        let bytes: Arc<[u8]> = Arc::from([1u8, 2, 3, 4]);
+
+        // Runs synchronously outside any Tokio runtime, proving zero
+        // `tokio::spawn` / `spawn_blocking` / 32-permit drop bottleneck.
+        for x in 0..80u32 {
+            let id = QuadTileId {
+                scheme: PlanetaryScheme::WebMercator,
+                level: 8,
+                x,
+                y: 0,
+            };
+            gate.persist_async(
+                Arc::clone(&spec),
+                spec.tile_key(id),
+                id,
+                Arc::clone(&bytes),
+                shutdown.clone(),
+            );
+        }
+
+        assert_eq!(store.puts.load(Ordering::Acquire), 80);
     }
 }

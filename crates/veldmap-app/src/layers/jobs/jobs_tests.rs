@@ -253,6 +253,7 @@ fn remote_io_queue_full_arms_backoff_and_reports_is_full_reason() {
         &rt.remote_pool,
         DecodeJob {
             key: DecodeJobKey::Open(1),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 1024,
             cancel: c1,
             work: Box::new(move || {
@@ -270,6 +271,7 @@ fn remote_io_queue_full_arms_backoff_and_reports_is_full_reason() {
         &rt.remote_pool,
         DecodeJob {
             key: DecodeJobKey::Open(2),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 1024,
             cancel: c2,
             work: Box::new(|| {}),
@@ -285,6 +287,7 @@ fn remote_io_queue_full_arms_backoff_and_reports_is_full_reason() {
         &rt.remote_pool,
         DecodeJob {
             key: DecodeJobKey::Open(3),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 1024,
             cancel: c3,
             work: Box::new(|| {}),

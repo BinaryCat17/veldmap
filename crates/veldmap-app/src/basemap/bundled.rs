@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
-use veldmap_core::tile::{GlobeScheme, PlanetaryScheme, QuadTileId, SourceId, TileKey};
+use veldmap_core::tile::{
+    GlobeScheme, PlanetaryScheme, QuadTileId, SourceId, TileKey, TilePriority,
+};
 use veldmap_raster::{
     BundledBasemap, BundledBasemapConfig, DecodeJob, DecodeJobKey, DecodePoolHandle,
     render_harmonic_polar_cap_with_mipmaps,
@@ -111,9 +113,10 @@ impl BundledBasemapProvider {
         self.basemap.get().is_some()
     }
 
-    /// Submit `key` to the shared decode pool if not already in flight or
-    /// terminally failed. Returns `true` if a new job was admitted.
-    pub(super) fn request(&self, key: TileKey) -> bool {
+    /// Submit `key` to the shared decode pool with scheduling `priority` if not
+    /// already in flight or terminally failed. Returns `true` if a new job was
+    /// admitted.
+    pub(super) fn request(&self, key: TileKey, priority: TilePriority) -> bool {
         if self.shutdown.is_cancelled() {
             return false;
         }
@@ -147,6 +150,7 @@ impl BundledBasemapProvider {
 
         self.pool.submit(DecodeJob {
             key: DecodeJobKey::Tile(key),
+            priority,
             queued_bytes: 0,
             cancel: job_cancel,
             work: Box::new(move || {
@@ -214,7 +218,7 @@ impl BundledBasemapProvider {
 
     /// Cancel and clear in-flight markers for tiles that are already satisfied
     /// (`is_satisfied`), failed terminally, or are no longer requested.
-    pub(super) fn reconcile<F>(&self, wanted: &HashSet<TileKey>, is_satisfied: F)
+    pub(super) fn reconcile<F>(&self, wanted: &HashMap<TileKey, TilePriority>, is_satisfied: F)
     where
         F: Fn(&TileKey) -> bool,
     {
@@ -236,7 +240,7 @@ impl BundledBasemapProvider {
                             k.is_root_of(SourceId::BUNDLED_BASEMAP) && k.decode_rev == 0;
                         is_satisfied(k)
                             || failed.contains(k)
-                            || (!wanted.contains(k) && !is_base_root)
+                            || (!wanted.contains_key(k) && !is_base_root)
                     })
                     .collect();
                 for k in remove_keys {
@@ -259,28 +263,34 @@ impl BundledBasemapProvider {
         if let Some((cols, rows)) = planetary.grid_dims(0) {
             for y in 0..rows {
                 for x in 0..cols {
-                    self.request(TileKey::display_quad(
-                        SourceId::BUNDLED_BASEMAP,
-                        QuadTileId {
-                            scheme: planetary,
-                            level: 0,
-                            x,
-                            y,
-                        },
-                    ));
+                    self.request(
+                        TileKey::display_quad(
+                            SourceId::BUNDLED_BASEMAP,
+                            QuadTileId {
+                                scheme: planetary,
+                                level: 0,
+                                x,
+                                y,
+                            },
+                        ),
+                        TilePriority::PINNED_ROOT,
+                    );
                 }
             }
         }
         for north in [true, false] {
-            self.request(TileKey::display_quad(
-                SourceId::BUNDLED_BASEMAP,
-                QuadTileId {
-                    scheme: PlanetaryScheme::PolarCap { north },
-                    level: 0,
-                    x: 0,
-                    y: 0,
-                },
-            ));
+            self.request(
+                TileKey::display_quad(
+                    SourceId::BUNDLED_BASEMAP,
+                    QuadTileId {
+                        scheme: PlanetaryScheme::PolarCap { north },
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                    },
+                ),
+                TilePriority::PINNED_ROOT,
+            );
         }
     }
 

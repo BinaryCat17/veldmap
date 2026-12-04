@@ -233,3 +233,135 @@ fn clamp_to_level_handles_large_level_delta_without_panicking() {
     assert_eq!(clamped.level, 0);
     assert_eq!(uv, [0.0, 0.0, 0.0, 0.0]);
 }
+
+#[test]
+fn tile_priority_orders_root_then_coarse_ancestors_then_center_first_leaves() {
+    assert_eq!(TilePriority::dist_rank_from_dist_sq(0.0), 0);
+    assert_eq!(TilePriority::dist_rank_from_dist_sq(-0.0), 0);
+    assert_eq!(TilePriority::dist_rank_from_dist_sq(-10.0), 0);
+    assert_eq!(TilePriority::dist_rank_from_dist_sq(f64::NAN), u32::MAX);
+    assert_eq!(
+        TilePriority::dist_rank_from_dist_sq(f64::INFINITY),
+        u32::MAX
+    );
+    assert_eq!(
+        TilePriority::dist_rank_from_dist_sq(f64::NEG_INFINITY),
+        u32::MAX
+    );
+    assert_eq!(TilePriority::dist_rank_from_dist_sq(f64::MAX), u32::MAX);
+
+    let r_center = TilePriority::dist_rank_from_dist_sq(100.0);
+    let r_mid = TilePriority::dist_rank_from_dist_sq(1.0e8);
+    let r_far = TilePriority::dist_rank_from_dist_sq(1.0e14);
+    assert!(r_center < r_mid && r_mid < r_far);
+
+    let root = make_key(TileScheme::WebMercator, 0, 0, 0);
+    let anc_z2 = make_key(TileScheme::WebMercator, 2, 1, 1);
+    let anc_z4 = make_key(TileScheme::WebMercator, 4, 4, 4);
+    let center_z10 = make_key(TileScheme::WebMercator, 10, 512, 512);
+    let periph_z8 = make_key(TileScheme::WebMercator, 8, 10, 10);
+
+    let mut entries = [
+        (TilePriority::leaf(r_far), periph_z8),
+        (TilePriority::leaf(r_center), center_z10),
+        (TilePriority::coarse_ancestor(r_mid), anc_z2),
+        (TilePriority::coarse_ancestor(r_center), anc_z4),
+        (TilePriority::PINNED_ROOT, root),
+    ];
+    entries.sort_by_key(|&(p, k)| p.order_key(k));
+    assert_eq!(
+        entries.map(|(_, k)| k),
+        [root, anc_z4, anc_z2, center_z10, periph_z8]
+    );
+
+    // Same dist_rank breaks ties coarsest-first.
+    assert!(
+        TilePriority::coarse_ancestor(r_center).order_key(anc_z2)
+            < TilePriority::coarse_ancestor(r_center).order_key(anc_z4)
+    );
+
+    // Merging shared ancestor priorities retains the best tier and closest rank.
+    let merged = TilePriority::leaf(r_far).merge(TilePriority::coarse_ancestor(r_center));
+    assert_eq!(merged, TilePriority::coarse_ancestor(r_center));
+    assert_eq!(
+        merged.merge(TilePriority::PINNED_ROOT),
+        TilePriority::PINNED_ROOT
+    );
+}
+
+#[test]
+fn is_strict_ancestor_of_checks_pyramid_lineage_and_stream_partition() {
+    let z2 = make_key(TileScheme::WebMercator, 2, 1, 1);
+    let z5 = make_key(TileScheme::WebMercator, 5, 1 << 3 | 3, 1 << 3 | 2);
+    let z10 = make_key(
+        TileScheme::WebMercator,
+        10,
+        ((1 << 3 | 3) << 5) | 7,
+        ((1 << 3 | 2) << 5) | 4,
+    );
+    let other_branch = make_key(TileScheme::WebMercator, 5, 0, 0);
+    let pass2_z10 = TileKey {
+        decode_rev: 1,
+        ..z10
+    };
+    let other_src_z10 = TileKey {
+        source: SourceId::new(99),
+        ..z10
+    };
+
+    assert!(z2.is_strict_ancestor_of(&z5));
+    assert!(z5.is_strict_ancestor_of(&z10));
+    assert!(z2.is_strict_ancestor_of(&z10));
+    assert!(!z5.is_strict_ancestor_of(&z5));
+    assert!(!z10.is_strict_ancestor_of(&z5));
+    assert!(!z2.is_strict_ancestor_of(&other_branch));
+    assert!(!z5.is_strict_ancestor_of(&pass2_z10));
+    assert!(!z5.is_strict_ancestor_of(&other_src_z10));
+
+    // RasterPyramid has inverted level direction (max_level is coarsest).
+    let pyr = TileScheme::RasterPyramid { max_level: 4 };
+    let pyr_coarse = make_key(pyr, 3, 1, 2);
+    let pyr_fine = make_key(pyr, 1, (1 << 2) + 1, (2 << 2) + 3);
+    assert!(pyr_coarse.is_strict_ancestor_of(&pyr_fine));
+    assert!(!pyr_fine.is_strict_ancestor_of(&pyr_coarse));
+
+    // Shift-overflow guard: dz >= 31 and deep levels (>= 32) must never panic.
+    let root = make_key(TileScheme::WebMercator, 0, 0, 0);
+    let dz_30 = make_key(TileScheme::WebMercator, 30, 0, 0);
+    let dz_31 = make_key(TileScheme::WebMercator, 31, 0, 0);
+    let dz_40 = make_key(TileScheme::WebMercator, 40, 0, 0);
+    let deep_anc = make_key(TileScheme::WebMercator, 32, 0, 0);
+    let deep_desc_31 = make_key(TileScheme::WebMercator, 63, 0, 0);
+    let deep_desc_1 = make_key(TileScheme::WebMercator, 33, 0, 0);
+    assert!(root.is_strict_ancestor_of(&dz_30));
+    assert!(!root.is_strict_ancestor_of(&dz_31));
+    assert!(!root.is_strict_ancestor_of(&dz_40));
+    assert!(!deep_anc.is_strict_ancestor_of(&deep_desc_31));
+    assert!(deep_anc.is_strict_ancestor_of(&deep_desc_1));
+
+    let deep_pyr = TileScheme::RasterPyramid { max_level: 40 };
+    let deep_pyr_root = make_key(deep_pyr, 40, 0, 0);
+    let deep_pyr_fine = make_key(deep_pyr, 0, 0, 0);
+    assert!(!deep_pyr_root.is_strict_ancestor_of(&deep_pyr_fine));
+
+    // Non-power-of-two RasterPyramid edge tiles (e.g. 5x3 grid at level 0):
+    // rightmost/bottommost clipped edge tile (4, 2) walks cleanly through
+    // (1, 2, 1) -> (2, 1, 0) -> (3, 0, 0) -> None and matches strict ancestry.
+    let npot_pyr = TileScheme::RasterPyramid { max_level: 3 };
+    let edge_l0 = make_key(npot_pyr, 0, 4, 2);
+    let edge_l1 = make_key(npot_pyr, 1, 2, 1);
+    let edge_l2 = make_key(npot_pyr, 2, 1, 0);
+    let edge_l3 = make_key(npot_pyr, 3, 0, 0);
+    let neighbor_l1 = make_key(npot_pyr, 1, 1, 1);
+    let neighbor_l2 = make_key(npot_pyr, 2, 0, 0);
+
+    assert_eq!(edge_l0.parent(), Some(edge_l1));
+    assert_eq!(edge_l1.parent(), Some(edge_l2));
+    assert_eq!(edge_l2.parent(), Some(edge_l3));
+    assert_eq!(edge_l3.parent(), None);
+    assert!(edge_l1.is_strict_ancestor_of(&edge_l0));
+    assert!(edge_l2.is_strict_ancestor_of(&edge_l0));
+    assert!(edge_l3.is_strict_ancestor_of(&edge_l0));
+    assert!(!neighbor_l1.is_strict_ancestor_of(&edge_l0));
+    assert!(!neighbor_l2.is_strict_ancestor_of(&edge_l0));
+}

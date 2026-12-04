@@ -4,7 +4,15 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::Wakeup;
-use veldmap_core::tile::{DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, TileKey};
+use veldmap_core::tile::{
+    DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, TileKey, TilePriority,
+};
+
+fn wanted_map(keys: impl IntoIterator<Item = TileKey>) -> HashMap<TileKey, TilePriority> {
+    keys.into_iter()
+        .map(|k| (k, TilePriority::LEAF_DEFAULT))
+        .collect()
+}
 use veldmap_net::{
     CustomBasemapConfig, DecodeFailure, DecodeRequest, FetcherConfig, LiveBasemapSpec,
     LiveTilePipeline, NetConfig, NetContext, TileBlobStore, TileDecodeExecutor,
@@ -293,9 +301,9 @@ fn streams_mipmapped_tiles_enforces_host_limit_max_level_polar_and_disk_cache() 
     });
     let forbidden_above_max = h.wm_key(3, 0, 0);
 
-    let mut wanted: HashSet<TileKey> = valid_keys.iter().copied().collect();
-    wanted.insert(forbidden_polar);
-    wanted.insert(forbidden_above_max);
+    let mut wanted = wanted_map(valid_keys.iter().copied());
+    wanted.insert(forbidden_polar, TilePriority::LEAF_DEFAULT);
+    wanted.insert(forbidden_above_max, TilePriority::LEAF_DEFAULT);
     h.pipeline().reconcile_wanted(&wanted, |_| false);
 
     let mut received = HashMap::new();
@@ -336,7 +344,7 @@ fn streams_mipmapped_tiles_enforces_host_limit_max_level_polar_and_disk_cache() 
     assert_eq!(h.pipeline().status().completed_from_net, 4);
 
     let hits_before_cache = h.server().hits.load(Ordering::Acquire);
-    let single_wanted = HashSet::from([valid_keys[0]]);
+    let single_wanted = wanted_map([valid_keys[0]]);
     h.pipeline().reconcile_wanted(&single_wanted, |_| false);
     let (cached_key, cached_tile) = h
         .done_rx
@@ -384,7 +392,7 @@ fn corrupt_disk_blob_self_heals_from_http_and_cached_tiles_do_not_starve_behind_
     );
 
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_corrupt]), |_| false);
+        .reconcile_wanted(&wanted_map([k_corrupt]), |_| false);
     let (healed_key, _) = h
         .done_rx
         .recv_timeout(Duration::from_secs(3))
@@ -392,7 +400,7 @@ fn corrupt_disk_blob_self_heals_from_http_and_cached_tiles_do_not_starve_behind_
     assert_eq!(healed_key, k_corrupt);
 
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_slow]), |_| false);
+        .reconcile_wanted(&wanted_map([k_slow]), |_| false);
     let wait_slow = Instant::now() + Duration::from_secs(2);
     while h.server().hits.load(Ordering::Acquire) < 2 && Instant::now() < wait_slow {
         std::thread::sleep(Duration::from_millis(5));
@@ -400,7 +408,7 @@ fn corrupt_disk_blob_self_heals_from_http_and_cached_tiles_do_not_starve_behind_
 
     let start = Instant::now();
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_slow, k_cached]), |_| false);
+        .reconcile_wanted(&wanted_map([k_slow, k_cached]), |_| false);
     let (fast_key, _) = h
         .done_rx
         .recv_timeout(Duration::from_secs(2))
@@ -456,7 +464,7 @@ fn handles_http_204_404_corrupt_200_idle_retry_and_resets_failed_count() {
     let k_flaky = h.wm_key(1, 0, 1);
 
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_204]), |_| false);
+        .reconcile_wanted(&wanted_map([k_204]), |_| false);
     let d1 = Instant::now() + Duration::from_secs(2);
     while {
         let st = h.pipeline().status();
@@ -469,12 +477,12 @@ fn handles_http_204_404_corrupt_200_idle_retry_and_resets_failed_count() {
     assert!(h.pipeline().status().last_error.is_none());
     let hits_after_204 = h.server().hits.load(Ordering::Acquire);
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_204]), |_| false);
+        .reconcile_wanted(&wanted_map([k_204]), |_| false);
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(h.server().hits.load(Ordering::Acquire), hits_after_204);
 
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_corrupt]), |_| false);
+        .reconcile_wanted(&wanted_map([k_corrupt]), |_| false);
     let d2 = Instant::now() + Duration::from_secs(2);
     while h.pipeline().status().failed_count == 0 && Instant::now() < d2 {
         std::thread::sleep(Duration::from_millis(10));
@@ -486,7 +494,7 @@ fn handles_http_204_404_corrupt_200_idle_retry_and_resets_failed_count() {
     );
 
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_flaky]), |_| false);
+        .reconcile_wanted(&wanted_map([k_flaky]), |_| false);
     let (retried_key, _) = h
         .done_rx
         .recv_timeout(Duration::from_secs(3))
@@ -511,8 +519,7 @@ fn cancel_token_aborts_slow_inflight_request_promptly_on_shutdown() {
     );
 
     let k0 = h.wm_key(0, 0, 0);
-    h.pipeline()
-        .reconcile_wanted(&HashSet::from([k0]), |_| false);
+    h.pipeline().reconcile_wanted(&wanted_map([k0]), |_| false);
 
     let wait_hit = Instant::now() + Duration::from_secs(2);
     while h.server().hits.load(Ordering::Acquire) == 0 && Instant::now() < wait_hit {
@@ -563,8 +570,7 @@ fn dropped_or_evicted_decode_request_requeues_instead_of_orphaning() {
     );
 
     let k0 = h.wm_key(0, 0, 0);
-    h.pipeline()
-        .reconcile_wanted(&HashSet::from([k0]), |_| false);
+    h.pipeline().reconcile_wanted(&wanted_map([k0]), |_| false);
 
     let (got_key, _) = h
         .done_rx
@@ -606,7 +612,7 @@ fn streaming_paused_cancels_inflight_http_serves_disk_cache_and_resumes_cleanly(
 
     // 1. Start slow HTTP fetch for `k_slow`.
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_slow]), |_| false);
+        .reconcile_wanted(&wanted_map([k_slow]), |_| false);
     let hit_deadline = Instant::now() + Duration::from_secs(2);
     while slow_hits.load(Ordering::Acquire) < 1 && Instant::now() < hit_deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -636,7 +642,7 @@ fn streaming_paused_cancels_inflight_http_serves_disk_cache_and_resumes_cleanly(
     //    cold keys (`k_cold`, `k_slow`) issue ZERO new HTTP requests.
     let hits_while_paused = h.server().hits.load(Ordering::Acquire);
     h.pipeline()
-        .reconcile_wanted(&HashSet::from([k_slow, k_cached, k_cold]), |_| false);
+        .reconcile_wanted(&wanted_map([k_slow, k_cached, k_cold]), |_| false);
     let (got_cached, _) = h
         .done_rx
         .recv_timeout(Duration::from_secs(2))
@@ -665,4 +671,348 @@ fn streaming_paused_cancels_inflight_http_serves_disk_cache_and_resumes_cleanly(
     }
     assert!(resumed.contains(&k_slow), "re-queued k_slow must resume");
     assert!(resumed.contains(&k_cold), "queued k_cold must resume");
+}
+
+#[test]
+fn live_pipeline_dispatches_center_first_and_retains_mid_zoom_in_flight_ancestor() {
+    use std::sync::Mutex;
+
+    // Part 1: Center-first dispatch ordering with max_concurrent_per_host = 1.
+    let payload = make_valid_tile_bytes(7);
+    let gate_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_open_srv = Arc::clone(&gate_open);
+    let request_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_srv = Arc::clone(&request_order);
+    let payload_srv = payload.clone();
+
+    let server = MockHttpServer::start(move |req, mut socket, stop_t| {
+        let gate_t = Arc::clone(&gate_open_srv);
+        let order_t = Arc::clone(&order_srv);
+        let body = payload_srv.clone();
+        async move {
+            order_t
+                .lock()
+                .expect("order lock")
+                .push(req.path_and_query.clone());
+            if req.path_and_query.contains("/1/0/0") {
+                while !gate_t.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = stop_t.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+            write_http_response(&mut socket, 200, "OK", "Content-Type: image/png\r\n", &body).await;
+        }
+    });
+
+    let spec = custom_spec(server.addr(), 12);
+    let (done_tx, done_rx) = mpsc::channel();
+    let wakeup: Wakeup = Arc::new(|| {});
+    let decoder: Arc<dyn TileDecodeExecutor> = Arc::new(TestDecodeExecutor {
+        done_tx,
+        wakeup: Arc::clone(&wakeup),
+    });
+    let net = Arc::new(
+        NetContext::new(NetConfig {
+            max_concurrent_per_host: 1,
+            ..NetConfig::default()
+        })
+        .expect("net context"),
+    );
+    let pipeline = LiveTilePipeline::spawn_with_context(
+        Arc::clone(&net),
+        FetcherConfig::default(),
+        None,
+        decoder,
+        wakeup,
+    );
+    pipeline.set_active_specs([spec.clone()]);
+
+    let gate_key = spec.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 1,
+        x: 0,
+        y: 0,
+    });
+    let coarse_z4 = spec.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 4,
+        x: 8,
+        y: 8,
+    });
+    let center_z10 = spec.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 10,
+        x: 512,
+        y: 512,
+    });
+    let peripheral_z8 = spec.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 8,
+        x: 2,
+        y: 2,
+    });
+
+    // Hold the single per-host permit with `gate_key` so the prioritized batch
+    // queues up together before dispatch.
+    pipeline.reconcile_wanted(
+        &HashMap::from([(gate_key, TilePriority::PINNED_ROOT)]),
+        |_| false,
+    );
+    let wait_gate = Instant::now() + Duration::from_secs(2);
+    while request_order.lock().expect("order").is_empty() && Instant::now() < wait_gate {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let r_center = TilePriority::dist_rank_from_dist_sq(10.0);
+    let r_far = TilePriority::dist_rank_from_dist_sq(1.0e12);
+    pipeline.reconcile_wanted(
+        &HashMap::from([
+            (gate_key, TilePriority::PINNED_ROOT),
+            (peripheral_z8, TilePriority::leaf(r_far)),
+            (center_z10, TilePriority::leaf(r_center)),
+            (coarse_z4, TilePriority::coarse_ancestor(r_center)),
+        ]),
+        |_| false,
+    );
+    gate_open.store(true, Ordering::Release);
+
+    let mut received = HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while received.len() < 4 && Instant::now() < deadline {
+        if let Ok((k, _)) = done_rx.recv_timeout(Duration::from_millis(100)) {
+            received.insert(k);
+        }
+    }
+    assert_eq!(received.len(), 4);
+    let recorded = request_order.lock().expect("order").clone();
+    assert_eq!(
+        recorded,
+        vec!["/1/0/0.png", "/4/8/8.png", "/10/512/512.png", "/8/2/2.png",],
+        "HTTP dispatch must send coarse ancestor, then center z=10 leaf ahead of peripheral z=8 leaf"
+    );
+
+    pipeline.shutdown();
+    net.shutdown();
+    drop(server);
+
+    // Part 2: Mid-zoom in-flight ancestor retention vs unrelated sibling cancellation.
+    let zoom_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let zoom_gate_srv = Arc::clone(&zoom_gate);
+    let z5_hits = Arc::new(AtomicUsize::new(0));
+    let z5_hits_srv = Arc::clone(&z5_hits);
+    let payload2 = make_valid_tile_bytes(8);
+
+    let server2 = MockHttpServer::start(move |req, mut socket, stop_t| {
+        let gate_t = Arc::clone(&zoom_gate_srv);
+        let hits_t = Arc::clone(&z5_hits_srv);
+        let body = payload2.clone();
+        async move {
+            if req.path_and_query.starts_with("/5/") {
+                hits_t.fetch_add(1, Ordering::AcqRel);
+                while !gate_t.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = stop_t.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+            write_http_response(&mut socket, 200, "OK", "Content-Type: image/png\r\n", &body).await;
+        }
+    });
+
+    let spec2 = custom_spec(server2.addr(), 12);
+    let (done_tx2, done_rx2) = mpsc::channel();
+    let wakeup2: Wakeup = Arc::new(|| {});
+    let decoder2: Arc<dyn TileDecodeExecutor> = Arc::new(TestDecodeExecutor {
+        done_tx: done_tx2,
+        wakeup: Arc::clone(&wakeup2),
+    });
+    let net2 = Arc::new(
+        NetContext::new(NetConfig {
+            max_concurrent_per_host: 3,
+            ..NetConfig::default()
+        })
+        .expect("net context"),
+    );
+    let pipeline2 = LiveTilePipeline::spawn_with_context(
+        Arc::clone(&net2),
+        FetcherConfig::default(),
+        None,
+        decoder2,
+        wakeup2,
+    );
+    pipeline2.set_active_specs([spec2.clone()]);
+
+    let anc_z5 = spec2.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 5,
+        x: 16,
+        y: 10,
+    });
+    let unrelated_z5 = spec2.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 5,
+        x: 0,
+        y: 0,
+    });
+    let leaf_z10 = spec2.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 10,
+        x: 16 << 5,
+        y: 10 << 5,
+    });
+
+    pipeline2.reconcile_wanted(&wanted_map([anc_z5, unrelated_z5]), |_| false);
+    let wait_z5 = Instant::now() + Duration::from_secs(2);
+    while z5_hits.load(Ordering::Acquire) < 2 && Instant::now() < wait_z5 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(z5_hits.load(Ordering::Acquire), 2);
+
+    // Rapidly zoom to z=10 (dropping both z=5 keys from wanted): `anc_z5` must
+    // stay alive while `unrelated_z5` is cancelled.
+    pipeline2.reconcile_wanted(&HashMap::from([(leaf_z10, TilePriority::leaf(10))]), |_| {
+        false
+    });
+    let mut got2 = HashSet::new();
+    // Wait for leaf_z10 first (immediate response) so unrelated_z5 cancel has settled.
+    let (first_k, _) = done_rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive leaf_z10");
+    got2.insert(first_k);
+    zoom_gate.store(true, Ordering::Release);
+
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while !got2.contains(&anc_z5) && Instant::now() < deadline2 {
+        if let Ok((k, _)) = done_rx2.recv_timeout(Duration::from_millis(100)) {
+            got2.insert(k);
+        }
+    }
+    // Give any unexpected cancelled response a brief window to prove it was dropped.
+    if let Ok((k, _)) = done_rx2.recv_timeout(Duration::from_millis(80)) {
+        got2.insert(k);
+    }
+    assert!(got2.contains(&leaf_z10), "wanted z=10 leaf must complete");
+    assert!(
+        got2.contains(&anc_z5),
+        "in-flight z=5 ancestor must be retained and delivered mid-zoom"
+    );
+    assert!(
+        !got2.contains(&unrelated_z5),
+        "unrelated z=5 in-flight sibling must be cancelled mid-zoom"
+    );
+
+    pipeline2.shutdown();
+    net2.shutdown();
+    drop(server2);
+}
+
+#[test]
+fn host_429_without_retry_after_escalates_across_fresh_tiles_and_resets_on_success() {
+    use std::sync::Mutex;
+
+    let payload = make_valid_tile_bytes(9);
+    let payload_srv = payload.clone();
+    let hit_times: Arc<Mutex<Vec<(Instant, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hit_times_srv = Arc::clone(&hit_times);
+
+    // Base = 100ms, max = 800ms -> host cooldown progression: 100ms -> 250ms -> 600ms -> 800ms.
+    let cfg = FetcherConfig {
+        transient_retry_backoff: Duration::from_millis(100),
+        max_transient_retry_backoff: Duration::from_millis(800),
+        ..FetcherConfig::default()
+    };
+    let h = TestPipelineHarness::spawn(1, cfg, false, 8, move |path, hit_no| {
+        hit_times_srv
+            .lock()
+            .expect("hit_times")
+            .push((Instant::now(), path.to_owned()));
+        // Hits 1, 2 -> 429 without Retry-After (escalates 100ms -> 250ms).
+        // Hit 3 -> 200 OK (resets host rate-limit attempt to 0).
+        // Hit 4 -> 429 without Retry-After (must restart at 100ms, NOT 600ms!).
+        // Hit 5+ -> 200 OK.
+        if matches!(hit_no, 1 | 2 | 4) {
+            MockResponse {
+                status: 429,
+                headers: String::new(),
+                body: Vec::new(),
+                delay: Duration::ZERO,
+            }
+        } else {
+            MockResponse::ok_tile(payload_srv.clone(), Duration::ZERO)
+        }
+    });
+
+    let tile_a = h.wm_key(4, 0, 0);
+    let tile_b = h.wm_key(4, 1, 0);
+    let tile_c = h.wm_key(4, 2, 0);
+    let tile_d = h.wm_key(4, 3, 0);
+    let tile_e = h.wm_key(4, 4, 0);
+
+    let wait_hits = |target: usize| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hit_times.lock().expect("hit_times").len() < target && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            hit_times.lock().expect("hit_times").len() >= target,
+            "timed out waiting for {target} HTTP hits"
+        );
+    };
+
+    // Wave 1: fresh tile_a hits 429 (attempt 0 -> 100ms host cooldown).
+    h.pipeline()
+        .reconcile_wanted(&wanted_map([tile_a]), |_| false);
+    wait_hits(1);
+
+    // Wave 2: pan onto brand-new tile_b (tile_attempt = 0) -> hits 429 after ~100ms
+    // and escalates host cooldown to attempt 1 (250ms)!
+    h.pipeline()
+        .reconcile_wanted(&wanted_map([tile_b]), |_| false);
+    wait_hits(2);
+
+    // Wave 3: pan onto brand-new tile_c (tile_attempt = 0) -> must wait for the
+    // escalated ~250ms host cooldown, then succeed with 200 OK (resetting escalation!).
+    h.pipeline()
+        .reconcile_wanted(&wanted_map([tile_c]), |_| false);
+    let (got_c, _) = h
+        .done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("tile_c should complete after escalated cooldown");
+    assert_eq!(got_c, tile_c);
+    wait_hits(3);
+
+    // Wave 4: fresh tile_d hits 429 again -> since hit 3 returned 200 OK, host
+    // escalation must have reset back to attempt 0 (~100ms, NOT ~600ms!).
+    h.pipeline()
+        .reconcile_wanted(&wanted_map([tile_d]), |_| false);
+    wait_hits(4);
+
+    h.pipeline()
+        .reconcile_wanted(&wanted_map([tile_e]), |_| false);
+    let (got_e, _) = h
+        .done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("tile_e should complete after reset 100ms cooldown");
+    assert_eq!(got_e, tile_e);
+    wait_hits(5);
+
+    let recorded = hit_times.lock().expect("hit_times").clone();
+    let gap_1_to_2 = recorded[1].0.saturating_duration_since(recorded[0].0);
+    let gap_2_to_3 = recorded[2].0.saturating_duration_since(recorded[1].0);
+    let gap_4_to_5 = recorded[4].0.saturating_duration_since(recorded[3].0);
+    assert!(
+        gap_1_to_2 >= Duration::from_millis(75),
+        "first 429 cooldown should be ~100ms, got {gap_1_to_2:?}"
+    );
+    assert!(
+        gap_2_to_3 >= Duration::from_millis(190),
+        "second 429 on fresh tile must escalate host cooldown to ~250ms instead of resetting to 100ms, got {gap_2_to_3:?}"
+    );
+    assert!(
+        gap_4_to_5 < Duration::from_millis(450),
+        "successful 200 OK must reset host escalation back to ~100ms (not ~600ms), got {gap_4_to_5:?}"
+    );
 }

@@ -9,7 +9,7 @@ use veldmap_core::io::testing::{CountingByteSource, MemoryByteSource};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{
     BandKey, PixelFormat, PlanetaryScheme, QuadTileId, RASTER_TILE_SIZE, SourceFingerprint,
-    SourceId, StreamKey, TileKey,
+    SourceId, StreamKey, TileKey, TilePriority,
 };
 use veldmap_raster::{
     DISPLAY_STREAM_SPEC, DecodeContext, DecodeJob, DecodeJobKey, DecodePoolConfig, RasterSource,
@@ -174,6 +174,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
         };
         assert!(bulk_handle.submit(DecodeJob {
             key: DecodeJobKey::Pass(pass_key),
+            priority: TilePriority::default(),
             queued_bytes: 1024,
             cancel: pass_cancel.clone(),
             work: Box::new(move || {
@@ -216,6 +217,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
         let tx = tx.clone();
         assert!(fast_handle.submit(DecodeJob {
             key: DecodeJobKey::Tile(fast_tile_key(x)),
+            priority: TilePriority::default(),
             queued_bytes: 256,
             cancel: fast_cancel.clone(),
             work: Box::new(move || {
@@ -481,6 +483,7 @@ fn untiled_stripped_pass_on_bulk_lane_never_blocks_tiled_cog_pointwise_on_fast_l
         let tr = Arc::clone(&tracker);
         assert!(bulk_handle.submit(DecodeJob {
             key: DecodeJobKey::Pass(pass_key),
+            priority: TilePriority::default(),
             queued_bytes: 1024,
             cancel: pass_cancel.clone(),
             work: Box::new(move || {
@@ -520,6 +523,7 @@ fn untiled_stripped_pass_on_bulk_lane_never_blocks_tiled_cog_pointwise_on_fast_l
         let fast_cancel = admitted[0].cancel.clone();
         assert!(fast_handle.submit(DecodeJob {
             key: DecodeJobKey::Tile(cog_tile_key),
+            priority: TilePriority::default(),
             queued_bytes: 256,
             cancel: fast_cancel.clone(),
             work: Box::new(move || {

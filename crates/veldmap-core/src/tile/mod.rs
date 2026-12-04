@@ -27,7 +27,7 @@ pub use identity::{
     BandKey, NodataOverride, NodataOverrideKey, PixelFormat, SourceFingerprint, SourceId,
     StreamKey, TileStreamSpec, fnv1a_64,
 };
-pub use key::{QuadTileId, TileKey, compose_uv_rect};
+pub use key::{PrioritizedTileOrder, QuadTileId, TileKey, TilePriority, compose_uv_rect};
 #[cfg(any(test, feature = "test-support"))]
 pub use overlay::MIN_WARP_SEGMENTS;
 pub use overlay::{

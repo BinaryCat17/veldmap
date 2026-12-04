@@ -212,6 +212,7 @@ impl LocalOverlayIoQueue {
         let serialize = Arc::clone(&self.io_serialize);
         Some(DecodeJob {
             key: DecodeJobKey::Open(job_id),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 0,
             cancel,
             work: Box::new(move || {

@@ -216,6 +216,7 @@ impl LiveRemoteHandle {
         let reject_tx = Arc::clone(&tx_slot);
         let job = DecodeJob {
             key: DecodeJobKey::Open(open_id),
+            priority: veldmap_core::tile::TilePriority::default(),
             queued_bytes: 64 * 1024,
             cancel: cancel.clone(),
             work: Box::new(move || {

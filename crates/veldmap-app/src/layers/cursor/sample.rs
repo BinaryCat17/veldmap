@@ -1197,6 +1197,7 @@ pub(super) fn build_probe_job(
             x: resolved.target.pixel.0,
             y: resolved.target.pixel.1,
         },
+        priority: veldmap_core::tile::TilePriority::default(),
         queued_bytes,
         cancel,
         work: Box::new(move || {
