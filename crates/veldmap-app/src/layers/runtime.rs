@@ -28,7 +28,7 @@ const SUBMIT_BACKOFF_DELAY: Duration = Duration::from_millis(50);
 /// Maximum concurrent asynchronous remote COG pointwise prefetch tasks spawned
 /// onto [`NetContext`] so zooming into remote scenes applies bounded
 /// backpressure instead of spawning unbounded Tokio / SQLite blocking tasks.
-const MAX_REMOTE_PREFETCH_IN_FLIGHT: usize = 32;
+const MAX_REMOTE_PREFETCH_IN_FLIGHT: usize = 96;
 
 /// RAII permit bounding concurrent remote COG pointwise prefetch tasks.
 pub(super) struct RemotePrefetchPermit {
@@ -460,6 +460,19 @@ impl OverlayRuntime {
             .collect();
         let rev = self.flight_rev.load(Ordering::Acquire);
         (stats, rev)
+    }
+
+    /// Return the subset of `streams` that currently have an in-flight
+    /// pointwise tile fetch or active sequential pass.
+    pub(super) fn filter_in_flight_streams(
+        &self,
+        streams: impl IntoIterator<Item = StreamKey>,
+    ) -> HashSet<StreamKey> {
+        let sched = lock_unpoisoned(&self.scheduler);
+        streams
+            .into_iter()
+            .filter(|&sk| sched.in_flight_count_for_stream(sk) > 0 || sched.has_active_pass(sk))
+            .collect()
     }
 
     /// Admit pointwise decode jobs for `rung` and report whether any candidate

@@ -2,6 +2,7 @@
 //! workspace queuing for [`VeldmapApp`].
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use veldmap_core::clock::SceneClock;
 use veldmap_storage::wire::SceneClockWire;
@@ -26,6 +27,101 @@ use crate::ui::inspector::InspectorTab;
 use super::VeldmapApp;
 use super::close_guard::PendingDestructiveAction;
 use super::restore_requests::build_layer_open_spec;
+
+/// Settle window after camera movement stops before automatically persisting
+/// `last_camera` to `session.json` so crashes or force-kills never leave
+/// `last_camera: null`.
+pub(super) const CAMERA_AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// Pure debouncer tracking camera pose stillness and triggering a single
+/// `session.json` `last_camera` persist after `debounce` (2.0 s).
+#[derive(Clone, Debug)]
+pub(super) struct CameraAutosaveDebouncer {
+    debounce: Duration,
+    last_saved: Option<SavedCameraPose>,
+    last_observed: SavedCameraPose,
+    dirty_since: Option<Instant>,
+}
+
+impl CameraAutosaveDebouncer {
+    pub(super) fn new(
+        initial_saved: Option<SavedCameraPose>,
+        initial_camera: SavedCameraPose,
+        debounce: Duration,
+    ) -> Self {
+        Self {
+            debounce,
+            last_saved: initial_saved,
+            last_observed: initial_camera,
+            dirty_since: None,
+        }
+    }
+
+    fn poses_match(a: SavedCameraPose, b: SavedCameraPose) -> bool {
+        let height_tol = a.height_m.abs().max(1.0) * 1e-6 + 1e-3;
+        (a.lat_deg - b.lat_deg).abs() <= 1e-6
+            && (a.lon_deg - b.lon_deg).abs() <= 1e-6
+            && (a.height_m - b.height_m).abs() <= height_tol
+            && (a.heading_deg - b.heading_deg).abs() <= 1e-4
+    }
+
+    /// Record that `pose` was persisted to `session.json` and cancel any
+    /// pending autosave timer.
+    pub(super) fn mark_saved(&mut self, pose: SavedCameraPose) {
+        self.last_saved = Some(pose);
+        self.last_observed = pose;
+        self.dirty_since = None;
+    }
+
+    /// Observe the current camera pose at `now`. Returns `Some(pose)` once the
+    /// camera has settled (not flying and unchanged) for at least `debounce`
+    /// and differs from `last_saved` (or `last_saved` is `None`).
+    pub(super) fn poll(
+        &mut self,
+        pose: SavedCameraPose,
+        is_flying: bool,
+        now: Instant,
+    ) -> Option<SavedCameraPose> {
+        if is_flying {
+            self.last_observed = pose;
+            self.dirty_since = Some(now);
+            return None;
+        }
+        let already_saved = self
+            .last_saved
+            .is_some_and(|saved| Self::poses_match(saved, pose));
+        if already_saved {
+            self.last_observed = pose;
+            self.dirty_since = None;
+            return None;
+        }
+        if !Self::poses_match(self.last_observed, pose) {
+            self.last_observed = pose;
+            self.dirty_since = Some(now);
+            return None;
+        }
+        match self.dirty_since {
+            None => {
+                self.dirty_since = Some(now);
+                None
+            }
+            Some(since) if now.saturating_duration_since(since) >= self.debounce => {
+                self.last_saved = Some(pose);
+                self.dirty_since = None;
+                Some(pose)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Remaining duration before the debounced autosave fires, or `None` when
+    /// no camera save is pending.
+    pub(super) fn remaining_delay(&self, now: Instant) -> Option<Duration> {
+        let since = self.dirty_since?;
+        let elapsed = now.saturating_duration_since(since);
+        Some(self.debounce.saturating_sub(elapsed))
+    }
+}
 
 enum RestoreTrackerMode {
     SessionRestore,
@@ -335,7 +431,7 @@ impl VeldmapApp {
             RestoreTrackerMode::ReplaceProject,
             true,
         );
-        self.commit_workspace_to_session(true, Some(bookmarks), recent_paths);
+        self.commit_workspace_to_session(Some(bookmarks), recent_paths);
     }
 
     fn collect_workspace_state(
@@ -376,16 +472,11 @@ impl VeldmapApp {
 
     fn commit_workspace_to_session(
         &mut self,
-        include_camera: bool,
         replace_bookmarks: Option<Vec<CameraBookmark>>,
         recent_paths: &[PathBuf],
     ) {
         let (open_layers, open_vectors, swipe) = self.collect_workspace_state();
-        let cam_pose = if include_camera {
-            Some(SavedCameraPose::from_camera(&self.camera))
-        } else {
-            self.storage.session().last_camera
-        };
+        let cam_pose = SavedCameraPose::from_camera(&self.camera);
         let scene_clock = Some(SceneClockWire::from(&self.scene.scene_clock()));
         let xyz_overlays = self.scene.basemap().saved_xyz_overlays();
         let _ = self.storage.mutate_session(|s| {
@@ -399,20 +490,34 @@ impl VeldmapApp {
             if let Some(bookmarks) = replace_bookmarks {
                 s.bookmarks = bookmarks;
             }
-            s.last_camera = cam_pose;
+            s.last_camera = Some(cam_pose);
             s.swipe = swipe;
             s.scene_clock = scene_clock;
             for path in recent_paths {
                 s.record_recent_file(path);
             }
         });
+        self.camera_autosave.mark_saved(cam_pose);
     }
 
-    pub(super) fn persist_session_snapshot(
-        &mut self,
-        include_camera: bool,
-        newly_opened: &[PathBuf],
-    ) {
+    /// Poll the debounced camera autosave timer and persist `last_camera` once
+    /// the camera has settled for [`CAMERA_AUTOSAVE_DEBOUNCE`] (2.0 s).
+    pub(super) fn poll_camera_autosave(&mut self) {
+        if self.deferred_startup_session.is_some() {
+            return;
+        }
+        let pose = SavedCameraPose::from_camera(&self.camera);
+        if let Some(settled_pose) =
+            self.camera_autosave
+                .poll(pose, self.camera.is_flying(), Instant::now())
+        {
+            let _ = self.storage.mutate_session(|s| {
+                s.last_camera = Some(settled_pose);
+            });
+        }
+    }
+
+    pub(super) fn persist_session_snapshot(&mut self, newly_opened: &[PathBuf]) {
         // While a startup CLI `.veldmap.json` load is still in flight, do not
         // overwrite `session.json`'s saved layers/vectors/swipe with an empty
         // pre-load workspace.
@@ -426,7 +531,7 @@ impl VeldmapApp {
             }
             return;
         }
-        self.commit_workspace_to_session(include_camera, None, newly_opened);
+        self.commit_workspace_to_session(None, newly_opened);
     }
 
     pub(super) fn place_restored_layer_in_order(&mut self, id: LayerId, saved_slot: Option<usize>) {
@@ -437,5 +542,87 @@ impl VeldmapApp {
                 .insertion_index_for_slot(&live_ids, id, slot);
             let _ = self.scene.move_overlay_to_index(id, target_idx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::geo::Camera;
+    use veldmap_storage::StoragePaths;
+    use veldmap_storage::test_support::TestTempDir;
+
+    use super::{CAMERA_AUTOSAVE_DEBOUNCE, CameraAutosaveDebouncer};
+    use crate::storage::AppStorage;
+    use crate::storage::session::SavedCameraPose;
+
+    #[test]
+    fn camera_autosave_debouncer_persists_non_null_pose_after_2s_settle() {
+        let tmp = TestTempDir::new("camera-autosave");
+        let paths = StoragePaths::with_root(tmp.path());
+        let mut storage = AppStorage::open(Arc::new(|| {}), Some(paths.clone()));
+        assert!(
+            storage.session().last_camera.is_none(),
+            "fresh session starts with last_camera: null"
+        );
+
+        let initial_pose = SavedCameraPose::from_camera(&Camera::at(42.0, -93.6, 50_000.0));
+        let mut debouncer = CameraAutosaveDebouncer::new(
+            storage.session().last_camera,
+            initial_pose,
+            CAMERA_AUTOSAVE_DEBOUNCE,
+        );
+        let t0 = Instant::now();
+
+        // First poll arms the 2.0 s settle timer without writing immediately.
+        assert!(debouncer.poll(initial_pose, false, t0).is_none());
+        assert_eq!(debouncer.remaining_delay(t0), Some(Duration::from_secs(2)));
+        assert!(
+            debouncer
+                .poll(initial_pose, false, t0 + Duration::from_millis(1900))
+                .is_none()
+        );
+
+        // Moving the camera or flying resets the settle timer.
+        let moved_pose = SavedCameraPose::from_camera(&Camera::at(46.5, 8.5, 12_000.0));
+        let t_move = t0 + Duration::from_millis(1950);
+        assert!(debouncer.poll(moved_pose, true, t_move).is_none());
+        assert!(
+            debouncer
+                .poll(moved_pose, false, t_move + Duration::from_millis(500))
+                .is_none()
+        );
+
+        // After 2.0 s of stillness, debouncer fires once and persists to session.json.
+        let settled = debouncer
+            .poll(moved_pose, false, t_move + CAMERA_AUTOSAVE_DEBOUNCE)
+            .expect("must persist non-null camera pose after 2.0 s settle");
+        assert!((settled.lat_deg - 46.5).abs() < 1e-6);
+        assert!((settled.lon_deg - 8.5).abs() < 1e-6);
+        assert!(
+            debouncer
+                .remaining_delay(t_move + CAMERA_AUTOSAVE_DEBOUNCE)
+                .is_none()
+        );
+
+        let _ = storage.mutate_session(|s| {
+            s.last_camera = Some(settled);
+        });
+        storage.begin_shutdown();
+        storage.finish_shutdown();
+
+        // Reload from disk and verify last_camera is durably non-null!
+        let mut reloaded = AppStorage::open(Arc::new(|| {}), Some(paths));
+        let saved = reloaded
+            .session()
+            .last_camera
+            .expect("reloaded session.json must have non-null last_camera");
+        assert!((saved.lat_deg - 46.5).abs() < 1e-6);
+        assert!((saved.lon_deg - 8.5).abs() < 1e-6);
+        assert!((saved.height_m - 12_000.0).abs() < 1.0);
+        reloaded.begin_shutdown();
+        reloaded.finish_shutdown();
     }
 }

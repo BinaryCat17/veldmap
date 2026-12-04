@@ -78,12 +78,7 @@ pub(super) fn raster_card_is_loading(layer: &LayerSummary) -> bool {
     }
     match &layer.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {
-            !cm.too_coarse
-                && (cm.loading_scenes > 0
-                    || cm.discovering_pages > 0
-                    || cm.hydrating_items > 0
-                    || layer.in_flight > 0
-                    || layer.pass_active)
+            !cm.too_coarse && (cm.is_primary_loading() || layer.in_flight > 0 || layer.pass_active)
         }
         LayerSummaryKind::DemMosaic(dm) => {
             !dm.too_coarse && (dm.loading_geocells > 0 || layer.in_flight > 0 || layer.pass_active)

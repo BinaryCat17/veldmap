@@ -541,8 +541,10 @@ fn dem_mosaic_summary_fields(
 fn catalog_mosaic_summary_fields(
     layer: &OverlayLayer,
     cm: &CatalogTemporalMosaic,
+    is_offline: bool,
+    auto_stream_paused: bool,
 ) -> LayerKindSummaryFields {
-    let summary = cm.to_summary();
+    let summary = cm.to_summary_with_network(is_offline, auto_stream_paused);
     let sample_info = if summary.too_coarse {
         format!(
             "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
@@ -748,12 +750,32 @@ impl OverlayLayer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn to_summary(
         &self,
         in_flight: usize,
         pass_active: bool,
         can_move_up: bool,
         can_move_down: bool,
+    ) -> LayerSummary {
+        self.to_summary_with_network(
+            in_flight,
+            pass_active,
+            can_move_up,
+            can_move_down,
+            false,
+            false,
+        )
+    }
+
+    pub(super) fn to_summary_with_network(
+        &self,
+        in_flight: usize,
+        pass_active: bool,
+        can_move_up: bool,
+        can_move_down: bool,
+        is_offline: bool,
+        auto_stream_paused: bool,
     ) -> LayerSummary {
         let kind_fields = match self.kind() {
             LayerKind::SingleRaster {
@@ -775,7 +797,9 @@ impl OverlayLayer {
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),
             LayerKind::DemMosaic(dm) => dem_mosaic_summary_fields(self, dm),
-            LayerKind::CatalogMosaic(cm) => catalog_mosaic_summary_fields(self, cm),
+            LayerKind::CatalogMosaic(cm) => {
+                catalog_mosaic_summary_fields(self, cm, is_offline, auto_stream_paused)
+            }
         };
 
         LayerSummary {

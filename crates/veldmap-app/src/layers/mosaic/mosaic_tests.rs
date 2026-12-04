@@ -403,8 +403,13 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
         CatalogMosaicCompareMode::EpochSwipe,
     ));
 
-    // Seed 3 visible MGRS tiles (all hydrated) for both Epoch A and Epoch B.
-    let tiles = vec!["32TLS".to_owned(), "32TLT".to_owned(), "32TMT".to_owned()];
+    // Seed 4 visible MGRS tiles (all hydrated) for both Epoch A and Epoch B (8 scenes > cap 6).
+    let tiles = vec![
+        "32TLS".to_owned(),
+        "32TLT".to_owned(),
+        "32TMT".to_owned(),
+        "32TMS".to_owned(),
+    ];
     mosaic.set_test_viewport_state(
         tiles.clone(),
         CatalogStreamKind::BandMath("ndvi".to_owned()),
@@ -440,7 +445,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
     let hydrated: Vec<StacItem> = item_ids.iter().map(|id| make_s2_stac_item(id)).collect();
     mosaic.on_hydrate_complete(1, &item_ids, Ok(hydrated));
 
-    // First take_pending_work must enforce `<= MAX_CONCURRENT_BANDSET_OPENS` (2) opens!
+    // First take_pending_work must enforce `<= MAX_CONCURRENT_BANDSET_OPENS` (6) opens!
     let cancel = CancelToken::new();
     let mut seq = 10u64;
     let work = mosaic.take_pending_work(true, true, &cancel, || {
@@ -450,7 +455,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
     assert_eq!(
         work.scene_opens.len(),
         MAX_CONCURRENT_BANDSET_OPENS,
-        "BandSet concurrent opens must be capped at <= 2 (<= 8 COGs)"
+        "BandSet concurrent opens must be capped at MAX_CONCURRENT_BANDSET_OPENS"
     );
     // Closest-to-center tile (`32TLS`) must be scheduled first.
     assert_eq!(
@@ -1194,7 +1199,7 @@ fn take_pending_work_opens_scenes_breadth_first_across_visible_mgrs_tiles() {
         july,
         Ok(Arc::new(CatalogTickPage {
             items: vec![
-                make_tick("S2_TLS_BEST", "2025-07-15T10:00:00Z", Some(2.0), "32TLS"),
+                make_tick("S2_TLS_BEST", "2025-07-15T10:00:00Z", Some(8.0), "32TLS"),
                 make_tick("S2_TLS_MID", "2025-07-12T10:00:00Z", Some(12.0), "32TLS"),
                 make_tick("S2_TLS_BASE", "2025-07-10T10:00:00Z", Some(25.0), "32TLS"),
             ],
@@ -1209,7 +1214,7 @@ fn take_pending_work_opens_scenes_breadth_first_across_visible_mgrs_tiles() {
         july,
         Ok(Arc::new(CatalogTickPage {
             items: vec![
-                make_tick("S2_TLT_BEST", "2025-07-15T10:00:00Z", Some(3.0), "32TLT"),
+                make_tick("S2_TLT_BEST", "2025-07-15T10:00:00Z", Some(9.0), "32TLT"),
                 make_tick("S2_TLT_MID", "2025-07-12T10:00:00Z", Some(14.0), "32TLT"),
                 make_tick("S2_TLT_BASE", "2025-07-10T10:00:00Z", Some(28.0), "32TLT"),
             ],
@@ -1947,4 +1952,403 @@ fn partial_offline_hydrate_race_retries_missing_online_and_failed_hydrate_ids_pr
         w_pan_back.hydrates[0].item_ids,
         vec!["S2_TILE_B".to_owned()]
     );
+}
+
+#[test]
+fn depth1_clear_scene_short_circuit_skips_fallbacks_while_cloudy_and_sliver_passes_stack() {
+    use super::planner::select_scenes_for_mgrs_tile_with_cap;
+
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let vp = Some([8.1, 46.1, 8.9, 46.9]);
+    let full_bbox = Some([8.0, 46.0, 9.0, 47.0]);
+    let mk = |id: &str, dt: &str, cc: f32, nodata: f32| {
+        let mut t = make_tick(id, dt, Some(cc), "32TLS");
+        t.nodata_percentage = Some(nodata);
+        t.bbox = full_bbox;
+        t
+    };
+
+    // 1. Clear full-coverage pass (cc <= 3% && nodata <= 5%) short-circuits to depth 1.
+    let clear_ticks = vec![
+        mk("S2_CLEAR", "2025-07-15T10:00:00Z", 2.5, 4.0),
+        mk("S2_FALLBACK_1", "2025-07-12T10:00:00Z", 10.0, 0.0),
+        mk("S2_FALLBACK_2", "2025-07-10T10:00:00Z", 15.0, 0.0),
+    ];
+    let clear_sel = select_scenes_for_mgrs_tile_with_cap(
+        &clear_ticks,
+        "32TLS",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        80.0,
+        4,
+        vp,
+    );
+    assert_eq!(
+        clear_sel.len(),
+        1,
+        "clear pass must short-circuit to depth 1"
+    );
+    assert_eq!(clear_sel[0].id, "S2_CLEAR");
+
+    // 2. Clear 0% cloud pass with nodata > 5% (e.g. 12% swath edge) MUST NOT short-circuit.
+    let nodata_ticks = vec![
+        mk("S2_EDGE", "2025-07-15T10:00:00Z", 0.0, 12.0),
+        mk("S2_BASE", "2025-07-12T10:00:00Z", 18.0, 0.0),
+    ];
+    let nodata_sel = select_scenes_for_mgrs_tile_with_cap(
+        &nodata_ticks,
+        "32TLS",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        80.0,
+        4,
+        vp,
+    );
+    assert_eq!(
+        nodata_sel.len(),
+        2,
+        "nodata > 5% must retain fallback stack behind swath-edge pass"
+    );
+
+    // 3. Partly cloudy pass (cc > 3%) MUST NOT short-circuit and still selects fallback stack.
+    let cloudy_ticks = vec![
+        mk("S2_CLOUDY_TOP", "2025-07-15T10:00:00Z", 8.0, 0.0),
+        mk("S2_CLOUDY_MID", "2025-07-12T10:00:00Z", 14.0, 0.0),
+        mk("S2_CLOUDY_BASE", "2025-07-10T10:00:00Z", 22.0, 0.0),
+    ];
+    let cloudy_sel = select_scenes_for_mgrs_tile_with_cap(
+        &cloudy_ticks,
+        "32TLS",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        80.0,
+        4,
+        vp,
+    );
+    assert_eq!(
+        cloudy_sel.len(),
+        3,
+        "cloudy top pass must keep multi-scene fallback composite stack"
+    );
+
+    // 4. Unknown / missing `nodata_percentage: None` (and non-finite `NaN`) MUST NOT
+    //    short-circuit to depth 1 even when `cloud_cover == 0%` and bbox covers viewport,
+    //    so sensors omitting `s2:nodata_pixel_percentage` never drop partial-swath fallbacks.
+    for unknown_nodata in [None, Some(f32::NAN)] {
+        let mut top_unknown = make_tick(
+            "S2_UNKNOWN_NODATA",
+            "2025-07-15T10:00:00Z",
+            Some(0.0),
+            "32TLS",
+        );
+        top_unknown.nodata_percentage = unknown_nodata;
+        top_unknown.bbox = full_bbox;
+        let unknown_ticks = vec![
+            top_unknown,
+            mk("S2_FALLBACK_A", "2025-07-12T10:00:00Z", 10.0, 0.0),
+            mk("S2_FALLBACK_B", "2025-07-10T10:00:00Z", 15.0, 0.0),
+        ];
+        let unknown_sel = select_scenes_for_mgrs_tile_with_cap(
+            &unknown_ticks,
+            "32TLS",
+            target,
+            SceneTemporalMode::cloud_free_composite(14),
+            80.0,
+            4,
+            vp,
+        );
+        assert_eq!(
+            unknown_sel.len(),
+            3,
+            "missing/non-finite nodata_percentage ({unknown_nodata:?}) must NOT short-circuit to depth 1"
+        );
+    }
+}
+
+#[test]
+fn priority1_vs_priority2_discovery_loading_and_cached_discovered_ticks() {
+    let target = UtcDate::new(2025, 7, 16).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    let _ = mosaic.set_browse_window(Some((
+        UtcDate::new(2025, 5, 1).expect("start"),
+        UtcDate::new(2025, 9, 30).expect("end"),
+    )));
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned()],
+        CatalogStreamKind::BandMath("true_color".to_owned()),
+    );
+
+    let cancel = CancelToken::new();
+    let t0 = Instant::now();
+    let mut seq = 1u64;
+
+    // 1. Cold start: blocking Priority-1 discovery sets discovering_pages > 0 & is_primary_loading = true.
+    let w1 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(!w1.discovers.is_empty());
+    let s1 = mosaic.to_summary();
+    assert!(s1.discovering_pages > 0);
+    assert_eq!(s1.background_discovering_pages, 0);
+    assert!(s1.is_primary_loading());
+    assert_eq!(mosaic.active_network_ops(), s1.discovering_pages);
+
+    // 2. Complete P1 discovery -> next tick emits Priority-2 browse-window months in background.
+    let july = YearMonth::new(2025, 7).expect("july");
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_JULY_CLEAR",
+                "2025-07-15T10:00:00Z",
+                Some(1.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: 1_752_600_000,
+            is_stale: false,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let w2 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        !w2.discovers.is_empty(),
+        "expected Priority-2 browse-window months to launch in background"
+    );
+    // Complete hydration: while depth-0 planned scene `S2_JULY_CLEAR` is still
+    // `Unloaded` (waiting in open queue/debounce), online `is_primary_loading()`
+    // must remain `true` (preventing a brief `"Ready"` flash), while offline /
+    // paused states do NOT report `Unloaded` scenes as loading.
+    if let Some(hyd) = w2.hydrates.first() {
+        let items: Vec<StacItem> = hyd
+            .item_ids
+            .iter()
+            .map(|id| make_s2_stac_item(id))
+            .collect();
+        let _ = mosaic.on_hydrate_complete(hyd.seq, &hyd.item_ids, Ok(items));
+    }
+    assert!(
+        mosaic.to_summary().is_primary_loading(),
+        "queued Unloaded depth-0 scene must count toward is_primary_loading while online"
+    );
+    assert!(
+        !mosaic
+            .to_summary_with_network(true, false)
+            .is_primary_loading(),
+        "offline mode must not treat Unloaded depth-0 scenes as primary loading"
+    );
+    assert!(
+        !mosaic
+            .to_summary_with_network(false, true)
+            .is_primary_loading(),
+        "Pause/Metered mode must not treat Unloaded depth-0 scenes as primary loading"
+    );
+
+    // Dispatch & complete the depth-0 scene open so ONLY Priority-2 discovery
+    // remains in flight.
+    let w3 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w3.scene_opens.len(), 1);
+    let open = &w3.scene_opens[0];
+    let dummy_content = {
+        use crate::layers::asset::{GeoBinding, LayerOrigin, RasterAsset};
+        use crate::layers::scene_content::SceneContent;
+        use std::path::PathBuf;
+        use veldmap_core::geo::Frame;
+        use veldmap_core::tile::{
+            BandKey, DecodedTile, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec,
+        };
+        use veldmap_raster::{
+            BandInfo, BandSample, DecodeContext, LevelPlan, PyramidMeta, RasterDescription,
+            RasterError, RasterSource, SampleType, ServeMode, TileEmit,
+        };
+
+        struct StubSource {
+            fp: SourceFingerprint,
+            id: SourceId,
+            desc: RasterDescription,
+        }
+        impl RasterSource for StubSource {
+            fn fingerprint(&self) -> SourceFingerprint {
+                self.fp
+            }
+            fn source_id(&self) -> SourceId {
+                self.id
+            }
+            fn description(&self) -> &RasterDescription {
+                &self.desc
+            }
+            fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
+                Ok(PyramidMeta {
+                    source: self.id,
+                    spec,
+                    levels: self.desc.levels.clone(),
+                })
+            }
+            fn pass_peak_bytes(&self, _spec: TileStreamSpec) -> u64 {
+                1024
+            }
+            fn produce_pass(
+                &self,
+                _spec: TileStreamSpec,
+                _ctx: &DecodeContext<'_>,
+                _emit: TileEmit<'_>,
+            ) -> Result<(), RasterError> {
+                Ok(())
+            }
+            fn decode_pointwise_tile(
+                &self,
+                _spec: TileStreamSpec,
+                _level: u8,
+                _tx: u32,
+                _ty: u32,
+                _ctx: &DecodeContext<'_>,
+            ) -> Result<DecodedTile, RasterError> {
+                Err(RasterError::Decode("stub".to_owned()))
+            }
+            fn sample_band(
+                &self,
+                _spec: TileStreamSpec,
+                _px: u32,
+                _py: u32,
+                _ctx: &DecodeContext<'_>,
+            ) -> Result<BandSample, RasterError> {
+                Ok(BandSample::Nodata)
+            }
+        }
+        let id = SourceId::from_stable_key("p2-stub");
+        let source = Arc::new(StubSource {
+            fp: SourceFingerprint::from_digest([7u8; 32]),
+            id,
+            desc: RasterDescription {
+                width: 512,
+                height: 512,
+                bands: vec![BandInfo {
+                    band_key: BandKey::Index(0),
+                    index: 0,
+                    name: Some("stub".to_owned()),
+                    units: None,
+                    pixel_format: PixelFormat::R32Float,
+                    sample_type: SampleType::F32,
+                    scale: 1.0,
+                    offset: 0.0,
+                    has_embedded_scale_offset: false,
+                    nodata: None,
+                    channels: 1,
+                    has_alpha: false,
+                }],
+                ties: Vec::new(),
+                placement: None,
+                geographic_crs: None,
+                vertical_datum: None,
+                vertical_units: None,
+                vertical_units_explicit: false,
+                binding_trouble: None,
+                levels: vec![LevelPlan {
+                    serve: ServeMode::Pointwise,
+                    estimated_peak_bytes: 1024,
+                    fits: true,
+                }],
+            },
+        });
+        let spec = TileStreamSpec {
+            band: BandKey::Index(0),
+            format: PixelFormat::R32Float,
+            gutter: 0,
+            decode_rev: 0,
+        };
+        let meta = source.pyramid_meta(spec).expect("meta");
+        let frame =
+            Frame::quad([(47.0, 8.0), (47.0, 9.0), (46.0, 9.0), (46.0, 8.0)]).expect("frame");
+        let asset = RasterAsset::new(
+            "stub".to_owned(),
+            LayerOrigin::Local {
+                path: PathBuf::from("stub.tif"),
+            },
+            source,
+            GeoBinding::new(frame, 512, 512, 0, None, 1),
+            meta,
+        );
+        SceneContent::BandSet {
+            bands: vec![asset],
+            qa: None,
+        }
+    };
+    let (changed, _) = mosaic.on_scene_open_complete(
+        open.slot_key.clone(),
+        open.open_seq,
+        open.provenance.clone(),
+        Ok(dummy_content),
+    );
+    assert!(changed);
+
+    let s2 = mosaic.to_summary();
+    assert_eq!(
+        s2.discovering_pages, 0,
+        "Priority-2 browse-window fetches must not count as blocking P1 discovery"
+    );
+    assert!(
+        s2.background_discovering_pages > 0,
+        "Priority-2 fetches must be tracked separately in background_discovering_pages"
+    );
+    assert!(
+        !s2.is_primary_loading(),
+        "is_primary_loading must NOT stay stuck on background Priority-2 discovery once depth-0 scenes are ready"
+    );
+    assert!(
+        mosaic.active_network_ops() >= s2.background_discovering_pages,
+        "unified active_network_ops must still report background network transfers"
+    );
+
+    // 3. Cached discovered_ticks() must not rescan discover_cache across repeated calls.
+    let before = mosaic.discovered_ticks_recompute_count();
+    let ticks_first = mosaic.discovered_ticks();
+    assert_eq!(ticks_first.len(), 1);
+    for _ in 0..10 {
+        let _ = mosaic.discovered_ticks();
+        let _ = mosaic.frame_snapshot();
+    }
+    let after_cached = mosaic.discovered_ticks_recompute_count();
+    assert!(
+        after_cached <= before + 1,
+        "cached discovered_ticks() must recompute at most once while clean (before={before}, after={after_cached})"
+    );
+
+    // 4. Inserting a new discovery page invalidates the cache and updates ticks once.
+    let june = YearMonth::new(2025, 6).expect("june");
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_JUNE_CLEAR",
+                "2025-06-20T10:00:00Z",
+                Some(2.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: 1_752_600_000,
+            is_stale: false,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let ticks_updated = mosaic.discovered_ticks();
+    assert_eq!(ticks_updated.len(), 2);
+    assert_eq!(mosaic.discovered_ticks_recompute_count(), after_cached + 1);
 }

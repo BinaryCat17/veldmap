@@ -261,7 +261,7 @@ impl VeldmapApp {
             self.panels.vector_editor.attributes_open = false;
         }
         if deactivated_swipe && persist_swipe_exit {
-            self.persist_session_snapshot(false, &[]);
+            self.persist_session_snapshot(&[]);
         }
     }
 
@@ -323,7 +323,7 @@ impl VeldmapApp {
         changed |= exit_all_temporal_comparisons(&mut self.scene);
         self.suspended_compare_dates = None;
         if changed {
-            self.persist_session_snapshot(false, &[]);
+            self.persist_session_snapshot(&[]);
         }
         changed
     }
@@ -406,7 +406,7 @@ impl VeldmapApp {
                     } else {
                         self.swipe.activate(&entries);
                     }
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
             }
         }

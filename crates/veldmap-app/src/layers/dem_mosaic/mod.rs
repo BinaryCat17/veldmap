@@ -457,6 +457,10 @@ impl DemMosaicLayerData {
         Some((30.0, 30.0))
     }
 
+    pub(in crate::layers) fn loading_geocell_count(&self) -> usize {
+        self.slots.in_flight_count()
+    }
+
     pub(in crate::layers) fn sync_snapshot(&self) -> DemMosaicSyncSnapshot {
         DemMosaicSyncSnapshot {
             open_geocells: self.slots.ready_count(),

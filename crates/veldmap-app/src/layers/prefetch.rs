@@ -59,6 +59,12 @@ impl RemotePrefetcher {
         RANGE_BLOCK_SIZE
     }
 
+    /// Whether this transport is backed by live HTTP Range I/O (as opposed to
+    /// an air-gapped `--offline` cached-head-only source).
+    pub(crate) fn supports_network(&self) -> bool {
+        matches!(self.inner.as_ref(), RemotePrefetcherBackend::HttpRange(_))
+    }
+
     /// Open a zero-network [`RemotePrefetcher`] strictly from `header_cache`
     /// (`cog_headers` in `catalog.sqlite3`) without constructing `NetContext`
     /// or touching Tokio (used in `--offline` air-gapped sessions).

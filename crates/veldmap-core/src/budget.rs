@@ -36,7 +36,7 @@ pub struct MemoryBudget {
     pub fast_lane_pending_bytes: usize,
     /// Bulk/pass/full-image decode lane pending-queue byte cap.
     pub bulk_lane_pending_bytes: usize,
-    /// Baseline GPU tile VRAM cache cap (scaled above 256 MiB on larger hosts).
+    /// Baseline GPU tile VRAM cache cap (scaled up to 2 GiB on larger hosts).
     pub gpu_tile_cache_bytes: usize,
     /// CPU-side queued decoded-tile byte cap awaiting GPU upload.
     pub queued_upload_bytes: usize,
@@ -56,7 +56,7 @@ impl MemoryBudget {
         let decoded_chunk_cache_bytes = (decode_working_bytes / 4).clamp(64 * MIB, 512 * MIB);
         let region_cap_bytes = decoded_chunk_cache_bytes / 2;
         let lane_pending = (ram / 128).clamp(32 * MIB, 128 * MIB) as usize;
-        let gpu_tile_cache_bytes = (ram / 16).clamp(256 * MIB, GIB) as usize;
+        let gpu_tile_cache_bytes = (ram / 8).clamp(512 * MIB, 2 * GIB) as usize;
         let queued_upload_bytes = (ram / 128).clamp(64 * MIB, 128 * MIB) as usize;
         let range_block_pool_bytes = (ram / 64).clamp(32 * MIB, 256 * MIB) as usize;
         let remote_prefetch_bytes = (ram / 128).clamp(16 * MIB, 128 * MIB) as usize;

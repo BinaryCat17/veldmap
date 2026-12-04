@@ -40,11 +40,19 @@ pub(crate) const ANALYTICAL_MAX_MGRS_TILES: usize = 9;
 /// Tier-2 hydration, or remote COG scene opens.
 pub(crate) const MOSAIC_SETTLE_DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// Maximum concurrent multi-band (`BandSet`) scene opens (`<= 3` scenes).
-pub(crate) const MAX_CONCURRENT_BANDSET_OPENS: usize = 3;
+/// Maximum concurrent multi-band (`BandSet`) scene opens (`<= 6` scenes).
+pub(crate) const MAX_CONCURRENT_BANDSET_OPENS: usize = 6;
 
 /// Maximum concurrent single-COG (`visual` `TCI.tif`) scene opens.
-pub(crate) const MAX_CONCURRENT_VISUAL_OPENS: usize = 4;
+pub(crate) const MAX_CONCURRENT_VISUAL_OPENS: usize = 8;
+
+/// Maximum scene cloud cover percentage (`0..=100`) eligible for the depth-1
+/// clear-scene short-circuit in [`SceneTemporalMode::CloudFreeComposite`].
+pub(crate) const CLEAR_SCENE_SHORT_CIRCUIT_MAX_CLOUD_PCT: f32 = 3.0;
+
+/// Maximum `s2:nodata_pixel_percentage` (`0..=100`) eligible for the depth-1
+/// clear-scene short-circuit in [`SceneTemporalMode::CloudFreeComposite`].
+pub(crate) const CLEAR_SCENE_SHORT_CIRCUIT_MAX_NODATA_PCT: f32 = 5.0;
 
 /// Maximum stacked fallback acquisitions per MGRS tile in
 /// [`SceneTemporalMode::CloudFreeComposite`] mode (ordered back-to-front so
@@ -634,11 +642,23 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
         date: UtcDate,
         delta_days: i64,
         cc: f32,
+        nodata_pct: Option<f32>,
         intersects: bool,
         local_cov: f32,
         is_full_vp: bool,
         eff_clear: f32,
         tick: &'a CatalogTickItem,
+    }
+
+    impl Candidate<'_> {
+        fn is_clear_full_short_circuit(&self) -> bool {
+            self.intersects
+                && self.is_full_vp
+                && self.cc <= CLEAR_SCENE_SHORT_CIRCUIT_MAX_CLOUD_PCT
+                && self
+                    .nodata_pct
+                    .is_some_and(|v| v <= CLEAR_SCENE_SHORT_CIRCUIT_MAX_NODATA_PCT)
+        }
     }
 
     let target_norm = normalize_mgrs_code(mgrs_tile);
@@ -672,11 +692,11 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
         if cc > max_cc + 1e-4 {
             continue;
         }
-        let nodata = tick
+        let nodata_pct = tick
             .nodata_percentage
             .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
+            .map(|v| v.clamp(0.0, 100.0));
+        let nodata = nodata_pct.unwrap_or(0.0);
         let delta_days = date.days_since(target_date);
         let (intersects, local_cov, is_full_vp) =
             viewport_overlap_metrics(tick.bbox, valid_vp, nodata);
@@ -685,6 +705,7 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
             date,
             delta_days,
             cc,
+            nodata_pct,
             intersects,
             local_cov,
             is_full_vp,
@@ -734,9 +755,15 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
                 }
             }
 
+            let primary_has_clear_full = candidates
+                .iter()
+                .any(Candidate::is_clear_full_short_circuit);
             let primary_intersecting = candidates.iter().filter(|c| c.intersects).count();
             let primary_has_full = candidates.iter().any(|c| c.is_full_vp);
-            if (primary_intersecting < cap || !primary_has_full) && !fallback.is_empty() {
+            if !primary_has_clear_full
+                && (primary_intersecting < cap || !primary_has_full)
+                && !fallback.is_empty()
+            {
                 candidates.extend(fallback);
             }
 
@@ -766,6 +793,15 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
                     .then_with(|| a.cc.total_cmp(&b.cc))
                     .then_with(|| a.tick.id.cmp(&b.tick.id))
             });
+
+            // Short-circuit to depth 1 when the top-ranked pass already covers
+            // the tile cleanly (`cloud_cover <= 3%` and explicit finite
+            // `nodata <= 5%`), avoiding 3-4x wasted downloads for occluded
+            // fallback passes while never short-circuiting sensors that omit
+            // `nodata_percentage`.
+            if candidates[0].is_clear_full_short_circuit() {
+                return vec![candidates[0].tick.clone()];
+            }
 
             // Guarantee a full viewport-covering base scene (`local_cov >= 0.85`
             // and `nodata <= 25%`, or highest `local_cov`) at the bottom of the

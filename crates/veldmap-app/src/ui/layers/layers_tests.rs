@@ -49,10 +49,15 @@ fn sample_sentinel2_layer(id: LayerId) -> LayerSummary {
             visible_mgrs_count: 2,
             visible_open_scenes: 2,
             loading_scenes: 0,
+            primary_loading_scenes: 0,
             discovering_pages: 0,
+            background_discovering_pages: 0,
             hydrating_items: 0,
+            primary_hydrating_items: 0,
             failed_scenes: 0,
             last_error: None,
+            is_offline: false,
+            auto_stream_paused: false,
             diff_colormap: ColormapId::RdBu,
             diff_invert_colormap: false,
             diff_stretch_min: -0.5,
@@ -358,6 +363,64 @@ fn layers_pinned_footer_never_overflows_with_many_layers_and_shimmer_tracks_real
         !raster_card_is_loading(&s2_coarse),
         "zoomed-out too_coarse mosaic must never show loading shimmer"
     );
+
+    // Background Priority-2 discovery / fallback stack opens must NOT leave
+    // loading shimmer or `"Streaming 10 m Sentinel-2…"` stuck when primary is ready.
+    let mut s2_bg_only = sample_sentinel2_layer(LayerId::from_raw_for_test(13));
+    s2_bg_only.in_flight = 0;
+    s2_bg_only.pass_active = false;
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_bg_only.kind {
+        cm.background_discovering_pages = 3;
+        cm.loading_scenes = 2;
+        cm.primary_loading_scenes = 0;
+        cm.hydrating_items = 2;
+        cm.primary_hydrating_items = 0;
+        let (status_text, tooltip_text, _) =
+            super::catalog_mosaic::catalog_mosaic_calm_status(cm, false);
+        assert_eq!(status_text, "Ready · 10 m Sentinel-2");
+        assert!(tooltip_text.contains("3 timeline bg"));
+    }
+    assert!(
+        !raster_card_is_loading(&s2_bg_only),
+        "background P2 discovery or fallback scene opens must not leave card loading stuck"
+    );
+
+    // Blocking Priority-1 discovery MUST show loading shimmer & Streaming status.
+    let mut s2_p1 = sample_sentinel2_layer(LayerId::from_raw_for_test(14));
+    s2_p1.in_flight = 0;
+    s2_p1.pass_active = false;
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_p1.kind {
+        cm.discovering_pages = 1;
+        let (status_text, _, _) = super::catalog_mosaic::catalog_mosaic_calm_status(cm, false);
+        assert_eq!(status_text, "Streaming 10 m Sentinel-2…");
+    }
+    assert!(raster_card_is_loading(&s2_p1));
+
+    // When visible_open_scenes == 0, surface error, offline, and paused cleanly.
+    let mut s2_empty = sample_sentinel2_layer(LayerId::from_raw_for_test(15));
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_empty.kind {
+        cm.visible_open_scenes = 0;
+        cm.last_error = Some("HTTP 503".to_owned());
+        let (status_err, _, warn_err) =
+            super::catalog_mosaic::catalog_mosaic_calm_status(cm, false);
+        assert_eq!(status_err, "Scene load failed");
+        assert!(warn_err);
+
+        cm.last_error = None;
+        cm.failed_scenes = 0;
+        cm.is_offline = true;
+        let (status_off, _, warn_off) =
+            super::catalog_mosaic::catalog_mosaic_calm_status(cm, false);
+        assert_eq!(status_off, "Offline · no cached scene");
+        assert!(warn_off);
+
+        cm.is_offline = false;
+        cm.auto_stream_paused = true;
+        let (status_paused, _, warn_paused) =
+            super::catalog_mosaic::catalog_mosaic_calm_status(cm, false);
+        assert_eq!(status_paused, "Streaming paused (Metered)");
+        assert!(warn_paused);
+    }
 
     // Tall stack of 8 layers to stress pinned footer reserve on narrow 900x700 viewport
     // (layers render in `.rev()` order, so place Sentinel-2 cards last so they sit above the fold).

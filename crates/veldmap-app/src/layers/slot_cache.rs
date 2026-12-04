@@ -103,7 +103,6 @@ where
         matches!(self.slots.get(key), Some(SlotState::Ready { .. }))
     }
 
-    #[cfg(test)]
     pub(in crate::layers) fn is_loading(&self, key: &K) -> bool {
         matches!(self.slots.get(key), Some(SlotState::Loading { .. }))
     }

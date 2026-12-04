@@ -119,16 +119,18 @@ pub(super) fn catalog_mosaic_calm_status(
             "Zoom in closer to stream 10 m".to_owned()
         };
         (short, telemetry, true)
-    } else if cm.discovering_pages > 0
-        || cm.hydrating_items > 0
-        || cm.loading_scenes > 0
-        || tiles_in_flight
-    {
+    } else if cm.is_primary_loading() || tiles_in_flight {
         ("Streaming 10 m Sentinel-2…".to_owned(), telemetry, false)
     } else if cm.no_clear_imagery {
         ("No clear imagery on this date".to_owned(), telemetry, true)
     } else if cm.visible_open_scenes > 0 {
         ("Ready · 10 m Sentinel-2".to_owned(), telemetry, false)
+    } else if cm.last_error.is_some() || cm.failed_scenes > 0 {
+        ("Scene load failed".to_owned(), telemetry, true)
+    } else if cm.is_offline {
+        ("Offline · no cached scene".to_owned(), telemetry, true)
+    } else if cm.auto_stream_paused {
+        ("Streaming paused (Metered)".to_owned(), telemetry, true)
     } else {
         ("Waiting for scene coverage".to_owned(), telemetry, false)
     }
@@ -154,6 +156,9 @@ pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> 
         }
         if cm.discovering_pages > 0 {
             parts.push(format!("{} catalog", cm.discovering_pages));
+        }
+        if cm.background_discovering_pages > 0 {
+            parts.push(format!("{} timeline bg", cm.background_discovering_pages));
         }
         if cm.hydrating_items > 0 {
             parts.push(format!("{} hydrating", cm.hydrating_items));

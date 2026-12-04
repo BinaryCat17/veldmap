@@ -143,8 +143,11 @@ fn sample_catalog_mosaic(
             max_tiles: 6,
             visible_open_scenes: 1,
             loading_scenes: 0,
+            primary_loading_scenes: 0,
             discovering_pages: 0,
+            background_discovering_pages: 0,
             hydrating_items: 0,
+            primary_hydrating_items: 0,
             failed_scenes: 0,
             max_cloud_cover: 35.0,
             compare,
@@ -161,6 +164,8 @@ fn sample_catalog_mosaic(
             diff_stretch_min: -0.5,
             diff_stretch_max: 0.5,
             last_error: None,
+            is_offline: false,
+            auto_stream_paused: false,
         })),
     }
 }

@@ -60,7 +60,7 @@ impl VeldmapApp {
             }
             WorkspaceCommand::AttachCopDemGlo30 => {
                 if self.attach_cop_dem_glo30() {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 true
             }
@@ -230,7 +230,7 @@ impl VeldmapApp {
                             crate::basemap::XyzOverlayOpenSpec::from_profile(profile),
                             &xyz_settings,
                         );
-                        self.persist_session_snapshot(false, &[]);
+                        self.persist_session_snapshot(&[]);
                         self.open_layers_panel();
                     }
                 }

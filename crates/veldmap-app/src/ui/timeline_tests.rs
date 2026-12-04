@@ -55,8 +55,11 @@ fn sample_catalog_layer(
                 max_tiles: 9,
                 visible_open_scenes: usize::from(!too_coarse),
                 loading_scenes: 0,
+                primary_loading_scenes: 0,
                 discovering_pages: 0,
+                background_discovering_pages: 0,
                 hydrating_items: 0,
+                primary_hydrating_items: 0,
                 failed_scenes: 0,
                 max_cloud_cover: 35.0,
                 compare,
@@ -94,6 +97,8 @@ fn sample_catalog_layer(
                 diff_stretch_min: -0.5,
                 diff_stretch_max: 0.8,
                 last_error: None,
+                is_offline: false,
+                auto_stream_paused: false,
             })),
         )
     }

@@ -309,7 +309,7 @@ impl VeldmapApp {
                 self.restore_tracker.clear_pending_swipe();
                 self.swipe.set_split_t(split_t);
                 if finished {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 true
             }
@@ -346,7 +346,7 @@ impl VeldmapApp {
             changed |= self.scene.edit_overlay(lid, OverlayEdit::SetVisible(true));
         }
         if changed {
-            self.persist_session_snapshot(false, &[]);
+            self.persist_session_snapshot(&[]);
         }
         changed
     }
@@ -366,21 +366,21 @@ impl VeldmapApp {
                 if !entries.is_empty() {
                     self.restore_tracker.clear_pending_swipe();
                     self.swipe.activate(&entries);
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 true
             }
             SwipeHudAction::SwitchToIntraLayerEpochs(layer_id) => {
                 let changed = self.activate_temporal_epoch_swipe(layer_id);
                 if changed {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 changed
             }
             SwipeHudAction::SetDatesMode { layer_id, choice } => {
                 let changed = self.set_dates_compare_mode(layer_id, choice);
                 if changed {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 changed
             }
@@ -397,7 +397,7 @@ impl VeldmapApp {
                 };
                 let changed = self.scene.edit_overlay(layer_id, edit);
                 if commit {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 changed || commit
             }
@@ -417,14 +417,14 @@ impl VeldmapApp {
                 };
                 let changed = self.scene.edit_overlay(layer_id, edit);
                 if changed {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 changed
             }
             SwipeHudAction::Swap => {
                 self.restore_tracker.clear_pending_swipe();
                 self.swipe.swap_sides();
-                self.persist_session_snapshot(false, &[]);
+                self.persist_session_snapshot(&[]);
                 true
             }
             SwipeHudAction::Close => {
@@ -633,7 +633,7 @@ impl VeldmapApp {
                 let is_persisted = self.scene.vectors().is_persisted(id);
                 let changed = self.scene.edit_vector(id, VectorEdit::Remove);
                 if changed && is_persisted {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
             }
         }
@@ -662,7 +662,7 @@ impl VeldmapApp {
             .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
         match res {
             Ok(path) => {
-                self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                self.persist_session_snapshot(std::slice::from_ref(&path));
                 self.set_status_notice(format!(
                     "Saved {}",
                     crate::format::display_name_from_path(&path)

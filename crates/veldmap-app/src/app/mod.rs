@@ -56,7 +56,7 @@ use crate::ui::dialogs::settings::SettingsWindowState;
 use crate::ui::inspector::{InspectorState, InspectorTab};
 use crate::ui::layers::LayersPanelState;
 use crate::ui::shell::{MeasureUiState, PanelAutoCollapseState};
-use crate::ui::status_bar::{self, StatusBarInputs};
+use crate::ui::status_bar::{self, NetworkActivityBreakdown, StatusBarInputs};
 use crate::ui::theme;
 use crate::ui::timeline::TimelineState;
 use crate::ui::tools::band_math_builder::BandMathBuilderState;
@@ -72,6 +72,7 @@ use dev_remote::{DevRemoteController, RemoteRepaintNeed};
 use dialogs::DialogHost;
 use png_export::PngExportController;
 use restore_tracker::SessionRestoreTracker;
+use session_sync::{CAMERA_AUTOSAVE_DEBOUNCE, CameraAutosaveDebouncer};
 use swipe::SwipeState;
 use viewport_bridge::{GpuFaultState, clamped_ppp, install_wgpu_resources, viewport_pixels};
 use viewport_input::ViewportInteraction;
@@ -201,6 +202,7 @@ pub struct VeldmapApp {
     status_notice: StatusNotice,
     omnibar_anchor: Option<(f64, f64)>,
     had_any_layers: bool,
+    camera_autosave: CameraAutosaveDebouncer,
     close_guard: CloseGuard,
     fallback_font_bytes: Option<Arc<[u8]>>,
     loaded_fallback_font_path: Option<PathBuf>,
@@ -212,7 +214,7 @@ impl Drop for VeldmapApp {
     fn drop(&mut self) {
         // Persist final camera pose & open layer/vector list before closing the
         // serialized disk worker so `session.json` drains durably before exit.
-        self.persist_session_snapshot(true, &[]);
+        self.persist_session_snapshot(&[]);
 
         // Deterministic 3-phase shutdown (canonical sequence in `docs/README.md`):
         // Phase 1: cancel/close channels (`dialogs`, `scene` incl. `veldmap-geotiff-export`, `storage`).
@@ -578,6 +580,11 @@ impl VeldmapApp {
         let camera = restored_session
             .last_camera
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
+        let camera_autosave = CameraAutosaveDebouncer::new(
+            restored_session.last_camera,
+            SavedCameraPose::from_camera(&camera),
+            CAMERA_AUTOSAVE_DEBOUNCE,
+        );
 
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         let dev_remote = match dev_remote_startup {
@@ -618,6 +625,7 @@ impl VeldmapApp {
             status_notice: StatusNotice::default(),
             omnibar_anchor: None,
             had_any_layers: false,
+            camera_autosave,
             close_guard: CloseGuard::default(),
             fallback_font_bytes,
             loaded_fallback_font_path,
@@ -1008,6 +1016,11 @@ impl VeldmapApp {
         if let Some(remaining) = self.status_notice.remaining_duration() {
             min_delay = Some(min_delay.map_or(remaining, |d| d.min(remaining)));
         }
+        if self.deferred_startup_session.is_none()
+            && let Some(cam_delay) = self.camera_autosave.remaining_delay(Instant::now())
+        {
+            min_delay = Some(min_delay.map_or(cam_delay, |d| d.min(cam_delay)));
+        }
         if let Some(delay) = min_delay {
             ctx.request_repaint_after(delay);
         }
@@ -1094,6 +1107,13 @@ impl eframe::App for VeldmapApp {
         let status_notice = self.status_notice.active().map(str::to_owned);
         let basemap_status = self.scene.basemap().status_snapshot();
         let basemap_attribution = self.scene.basemap().attribution();
+        let scene_net_activity = self.scene.network_activity();
+        let network_activity = NetworkActivityBreakdown {
+            basemap: scene_net_activity.basemap,
+            catalog_mosaic: scene_net_activity.catalog_mosaic,
+            dem_mosaic: scene_net_activity.dem_mosaic,
+            other_remote: scene_net_activity.other_remote,
+        };
 
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         let dev_remote_endpoint = self
@@ -1116,6 +1136,7 @@ impl eframe::App for VeldmapApp {
                 offline_locked: self.scene.is_offline_locked(),
                 auto_stream_paused: self.scene.scene_clock().auto_stream_paused(),
                 received_bytes: self.scene.received_bytes(),
+                network_activity,
                 active_basemap_live: self.effective_basemap().is_live(),
                 basemap_status: &basemap_status,
                 basemap_attribution: basemap_attribution.as_deref(),
@@ -1168,6 +1189,7 @@ impl eframe::App for VeldmapApp {
             needs_repaint |= self.with_dev_remote(|r, app| r.on_ui_post_layout(app, &ctx));
         }
 
+        self.poll_camera_autosave();
         self.schedule_next_repaint(&ctx, camera_before, rect_before, needs_repaint, scene_hint);
     }
 }

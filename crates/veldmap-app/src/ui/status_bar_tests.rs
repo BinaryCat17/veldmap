@@ -79,6 +79,7 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
                 offline_locked,
                 auto_stream_paused,
                 received_bytes: 2 * 1024 * 1024,
+                network_activity: NetworkActivityBreakdown::default(),
                 active_basemap_live: true,
                 basemap_status: &basemap_status,
                 basemap_attribution: Some("Imagery © NASA GIBS · EOX CC BY-NC-SA 4.0"),
@@ -148,6 +149,28 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
         let remote_rect =
             find_text_rect(&locked_settled.output.shapes, "[REMOTE]").expect("[REMOTE] badge rect");
         assert_finite_panel_rect(remote_rect, viewport);
+
+        // 4. Unified Online (N) ▴ aggregates basemap + Sentinel-2 + DEM + STAC/COG and shows breakdown.
+        let mut active_inputs = make_inputs(false, false, false, None);
+        active_inputs.network_activity = NetworkActivityBreakdown {
+            basemap: 2,
+            catalog_mosaic: 5,
+            dem_mosaic: 1,
+            other_remote: 1,
+        };
+        assert_eq!(active_inputs.network_activity.total(), 9);
+        let active_settled = harness.run_two_frames(|ui| show_status_bar(ui, active_inputs));
+        assert!(
+            output_contains_text(&active_settled.output.shapes, "Online (9) ▴"),
+            "status bar must display unified Online (9) ▴ across all remote sources"
+        );
+        let _ = harness.click_text("Online (9) ▴", |ui| show_status_bar(ui, active_inputs));
+        let pop_frame = harness.run_frame(Vec::new(), |ui| show_status_bar(ui, active_inputs));
+        assert!(output_contains_text(
+            &pop_frame.output.shapes,
+            "Sentinel-2: 5"
+        ));
+        assert!(output_contains_text(&pop_frame.output.shapes, "DEM: 1"));
     }
 }
 
@@ -172,6 +195,7 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 offline_locked: false,
                 auto_stream_paused: false,
                 received_bytes: 0,
+                network_activity: NetworkActivityBreakdown::default(),
                 active_basemap_live: true,
                 basemap_status: &basemap_status,
                 basemap_attribution: None,
@@ -201,6 +225,7 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 offline_locked: false,
                 auto_stream_paused: false,
                 received_bytes: 0,
+                network_activity: NetworkActivityBreakdown::default(),
                 active_basemap_live: true,
                 basemap_status: &basemap_status,
                 basemap_attribution: None,
@@ -234,6 +259,7 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 offline_locked: false,
                 auto_stream_paused: false,
                 received_bytes: 0,
+                network_activity: NetworkActivityBreakdown::default(),
                 active_basemap_live: true,
                 basemap_status: &basemap_status,
                 basemap_attribution: None,
@@ -262,6 +288,7 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
         offline_locked: false,
         auto_stream_paused: false,
         received_bytes: 1024,
+        network_activity: NetworkActivityBreakdown::default(),
         active_basemap_live: true,
         basemap_status: &basemap_status,
         basemap_attribution: None,

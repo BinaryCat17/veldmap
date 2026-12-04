@@ -175,7 +175,8 @@ impl OverlayManager {
     pub(crate) fn clear_all(&mut self) -> OverlayMutation {
         self.workspace_cancel.cancel();
         self.workspace_cancel = self.runtime.shutdown.child_token();
-        self.runtime.bump_workspace_epoch();
+        let new_epoch = self.runtime.bump_workspace_epoch();
+        self.remote_opener.clear_band_pool(new_epoch);
         self.click_inspect.clear();
         let ids: Vec<LayerId> = self.layer_ids();
         let mut combined = OverlayMutation::default();

@@ -2624,3 +2624,204 @@ fn live_remote_403_refresh_rejects_mismatched_etag_without_swapping_transport() 
     drop(h);
     drop(srv);
 }
+
+#[test]
+fn shared_remote_band_pool_reuses_b04_and_scl_across_true_color_to_ndvi_with_zero_reopens() {
+    use std::sync::atomic::AtomicUsize;
+
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::tile::BandKey;
+
+    use crate::layers::{
+        BandMathAssetOpenSpec, RemoteBandMathRequest, RemoteLayerKind, StacCogAuthMode,
+    };
+
+    let tmp = TestTempDir::new("band-pool-reuse");
+    let make_cog_bytes = |name: &str, rgb: [u8; 3]| -> Arc<[u8]> {
+        let p = tmp.path().join(name);
+        write_tiled_geotiff_cog(&p, 512, 512, rgb).expect("write cog");
+        Arc::from(std::fs::read(&p).expect("read cog"))
+    };
+    let b04_bytes = make_cog_bytes("B04.tif", [180, 180, 180]);
+    let b03_bytes = make_cog_bytes("B03.tif", [120, 120, 120]);
+    let b02_bytes = make_cog_bytes("B02.tif", [90, 90, 90]);
+    let b08_bytes = make_cog_bytes("B08.tif", [220, 220, 220]);
+    let scl_bytes = make_cog_bytes("SCL.tif", [4, 4, 4]);
+
+    let hits_b04 = Arc::new(AtomicUsize::new(0));
+    let hits_b03 = Arc::new(AtomicUsize::new(0));
+    let hits_b02 = Arc::new(AtomicUsize::new(0));
+    let hits_b08 = Arc::new(AtomicUsize::new(0));
+    let hits_scl = Arc::new(AtomicUsize::new(0));
+
+    let c04 = Arc::clone(&hits_b04);
+    let c03 = Arc::clone(&hits_b03);
+    let c02 = Arc::clone(&hits_b02);
+    let c08 = Arc::clone(&hits_b08);
+    let cscl = Arc::clone(&hits_scl);
+
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        let (bytes, counter, etag) = match req.path() {
+            "/B04.tif" => (&b04_bytes, &c04, "\"b04-v1\""),
+            "/B03.tif" => (&b03_bytes, &c03, "\"b03-v1\""),
+            "/B02.tif" => (&b02_bytes, &c02, "\"b02-v1\""),
+            "/B08.tif" => (&b08_bytes, &c08, "\"b08-v1\""),
+            "/SCL.tif" => (&scl_bytes, &cscl, "\"scl-v1\""),
+            _ => return Some(MockHttpResponse::not_found()),
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(serve_byte_range(bytes, req.header("range"), Some(etag)))
+    });
+    let addr = srv.addr();
+    let band_spec = |label: &str, file: &str, key: &str| BandMathAssetOpenSpec::Remote {
+        label: label.to_owned(),
+        remote: RemoteCogSourceSpec {
+            url: format!("http://{addr}/{file}"),
+            auth_mode: StacCogAuthMode::None,
+            extra_headers: Vec::new(),
+            external_bands: Vec::new(),
+            stac_item_href: None,
+            asset_key: Some(key.to_owned()),
+            refresh_policy: None,
+        },
+        band: BandKey::Index(0),
+    };
+
+    let mut h = OverlayTestHarness::with_net("band-pool-harness");
+
+    // 1. Open True Color (B04, B03, B02, SCL).
+    h.overlays
+        .begin_open_remote_band_math(RemoteBandMathRequest {
+            title: "S2 True Color".to_owned(),
+            recipe_id: Some("true_color".to_owned()),
+            qa_schema: Some(QaMaskSchema::sentinel2_scl()),
+            bands: vec![
+                band_spec("Red", "B04.tif", "red"),
+                band_spec("Green", "B03.tif", "green"),
+                band_spec("Blue", "B02.tif", "blue"),
+            ],
+            qa: Some(band_spec("SCL", "SCL.tif", "scl")),
+            visible: true,
+            opacity: 1.0,
+            style: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue true color");
+    let tc_id = match wait_for_io_event(&mut h.overlays) {
+        OverlayIoEvent::RemoteOpened {
+            id,
+            kind: RemoteLayerKind::BandMath,
+            ..
+        } => id,
+        other => panic!("expected True Color RemoteOpened, got {other:?}"),
+    };
+
+    assert_eq!(h.overlays.remote_opener.band_pool_len(), 4);
+    let b04_after_tc = hits_b04.load(Ordering::SeqCst);
+    let b03_after_tc = hits_b03.load(Ordering::SeqCst);
+    let b02_after_tc = hits_b02.load(Ordering::SeqCst);
+    let scl_after_tc = hits_scl.load(Ordering::SeqCst);
+    assert!(b04_after_tc > 0 && b03_after_tc > 0 && b02_after_tc > 0 && scl_after_tc > 0);
+    assert_eq!(hits_b08.load(Ordering::SeqCst), 0);
+
+    let (tc_b04_src, tc_scl_src) = match h.overlays.stack.get(tc_id).expect("tc layer").kind() {
+        crate::layers::layer::LayerKind::BandMath(bm) => (
+            bm.bands[0].as_asset().expect("b04 asset").source_id(),
+            bm.qa.as_ref().expect("scl asset").source_id(),
+        ),
+        _ => panic!("expected BandMath"),
+    };
+
+    // 2. Switch to NDVI (B08, B04, SCL): B04 & SCL MUST hit the shared pool with ZERO HTTP requests!
+    h.overlays
+        .begin_open_remote_band_math(RemoteBandMathRequest {
+            title: "S2 NDVI".to_owned(),
+            recipe_id: Some("ndvi".to_owned()),
+            qa_schema: Some(QaMaskSchema::sentinel2_scl()),
+            bands: vec![
+                band_spec("NIR", "B08.tif", "nir"),
+                band_spec("Red", "B04.tif", "red"),
+            ],
+            qa: Some(band_spec("SCL", "SCL.tif", "scl")),
+            visible: true,
+            opacity: 1.0,
+            style: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue ndvi");
+    let ndvi_id = match wait_for_io_event(&mut h.overlays) {
+        OverlayIoEvent::RemoteOpened {
+            id,
+            kind: RemoteLayerKind::BandMath,
+            ..
+        } => id,
+        other => panic!("expected NDVI RemoteOpened, got {other:?}"),
+    };
+
+    assert_eq!(
+        hits_b04.load(Ordering::SeqCst),
+        b04_after_tc,
+        "B04 must be served from shared per-band pool with ZERO HTTP re-opens"
+    );
+    assert_eq!(
+        hits_scl.load(Ordering::SeqCst),
+        scl_after_tc,
+        "SCL must be served from shared per-band pool with ZERO HTTP re-opens"
+    );
+    assert!(
+        hits_b08.load(Ordering::SeqCst) > 0,
+        "only missing B08 band should perform HTTP open"
+    );
+    assert_eq!(h.overlays.remote_opener.band_pool_len(), 5);
+
+    let (ndvi_b04_src, ndvi_scl_src) =
+        match h.overlays.stack.get(ndvi_id).expect("ndvi layer").kind() {
+            crate::layers::layer::LayerKind::BandMath(bm) => (
+                bm.bands[1].as_asset().expect("b04 asset").source_id(),
+                bm.qa.as_ref().expect("scl asset").source_id(),
+            ),
+            _ => panic!("expected BandMath"),
+        };
+    assert_eq!(
+        ndvi_b04_src, tc_b04_src,
+        "reused B04 must preserve exact SourceId so warm GpuTileCache tiles remain valid"
+    );
+    assert_eq!(
+        ndvi_scl_src, tc_scl_src,
+        "reused SCL must preserve exact SourceId so warm GpuTileCache tiles remain valid"
+    );
+
+    // 3. Switching back to True Color incurs ZERO HTTP requests across all 4 bands!
+    h.overlays
+        .begin_open_remote_band_math(RemoteBandMathRequest {
+            title: "S2 True Color 2".to_owned(),
+            recipe_id: Some("true_color".to_owned()),
+            qa_schema: Some(QaMaskSchema::sentinel2_scl()),
+            bands: vec![
+                band_spec("Red", "B04.tif", "red"),
+                band_spec("Green", "B03.tif", "green"),
+                band_spec("Blue", "B02.tif", "blue"),
+            ],
+            qa: Some(band_spec("SCL", "SCL.tif", "scl")),
+            visible: true,
+            opacity: 1.0,
+            style: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue second true color");
+    let _ = wait_for_io_event(&mut h.overlays);
+    assert_eq!(hits_b04.load(Ordering::SeqCst), b04_after_tc);
+    assert_eq!(hits_b03.load(Ordering::SeqCst), b03_after_tc);
+    assert_eq!(hits_b02.load(Ordering::SeqCst), b02_after_tc);
+    assert_eq!(hits_scl.load(Ordering::SeqCst), scl_after_tc);
+
+    // 4. Clearing the workspace drops all cached remote band handles.
+    let _ = h.overlays.clear_all();
+    assert_eq!(h.overlays.remote_opener.band_pool_len(), 0);
+
+    drop(h);
+    drop(srv);
+}

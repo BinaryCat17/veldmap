@@ -370,7 +370,7 @@ impl VeldmapApp {
             }
         }
         if session_dirty {
-            self.persist_session_snapshot(false, &[]);
+            self.persist_session_snapshot(&[]);
         }
         needs_repaint
     }

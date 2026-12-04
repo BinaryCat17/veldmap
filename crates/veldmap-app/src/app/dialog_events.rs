@@ -197,7 +197,7 @@ impl VeldmapApp {
                             Ok(_) => {
                                 self.panels.layers.clear_error();
                                 self.open_layers_panel();
-                                self.persist_session_snapshot(false, &[]);
+                                self.persist_session_snapshot(&[]);
                             }
                             Err(err) => {
                                 self.report_layer_error(err);
@@ -333,7 +333,7 @@ impl VeldmapApp {
                                 vecs,
                             );
                         });
-                        self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                        self.persist_session_snapshot(std::slice::from_ref(&path));
                         if still_matches_current {
                             self.set_status_notice(format!(
                                 "Saved {}",

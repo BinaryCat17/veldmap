@@ -184,9 +184,9 @@ impl OverlayManager {
         let remote_pool = DecodePool::spawn_named(
             "veldmap-remote-io",
             DecodePoolConfig {
-                worker_count: 2,
-                max_pending_jobs: 64,
-                max_pending_bytes: 32 * 1024 * 1024,
+                worker_count: 6,
+                max_pending_jobs: 128,
+                max_pending_bytes: 64 * 1024 * 1024,
             },
             shutdown.clone(),
         );
@@ -204,7 +204,10 @@ impl OverlayManager {
             shutdown,
         }));
         let workspace_cancel = runtime.shutdown.child_token();
-        let remote_opener = RemoteOpenTracker::new(runtime.item_flight_cache().clone());
+        let remote_opener = RemoteOpenTracker::new(
+            runtime.item_flight_cache().clone(),
+            runtime.workspace_epoch(),
+        );
         let io_worker = LocalOverlayIoQueue::new(Arc::clone(&runtime));
         Self {
             stack: LayerStack::default(),
@@ -291,6 +294,7 @@ impl OverlayManager {
     /// resumes deferred background streaming unless `Pause / Metered` is still
     /// engaged).
     pub(crate) fn on_offline_mode_changed(&mut self, offline: bool) {
+        self.bump_overlay_rev();
         if !offline && !self.runtime.is_auto_streaming_halted() {
             self.resume_auto_streaming();
         }
@@ -304,35 +308,28 @@ impl OverlayManager {
         if !self.runtime.set_auto_stream_paused(paused) {
             return;
         }
+        self.bump_overlay_rev();
         if paused {
-            let mut any_cancelled = false;
             for layer in self.stack.layers_mut() {
                 match layer.kind_mut() {
                     LayerKind::DemMosaic(dm) => {
                         dm.cancel_all_loading();
-                        any_cancelled = true;
                     }
                     LayerKind::CatalogMosaic(cm) => {
                         cm.cancel_all_loading();
-                        any_cancelled = true;
                     }
                     LayerKind::BandMath(bm) => {
                         for band in &mut bm.bands {
                             if let Some(dm) = band.as_dem_mosaic_mut() {
                                 dm.cancel_all_loading();
-                                any_cancelled = true;
                             }
                         }
                     }
                     LayerKind::Timeline(tl) if tl.is_remote() => {
                         tl.cancel_remote_loading();
-                        any_cancelled = true;
                     }
                     _ => {}
                 }
-            }
-            if any_cancelled {
-                self.bump_overlay_rev();
             }
         } else if !self.runtime.is_auto_streaming_halted() {
             self.resume_auto_streaming();
@@ -547,6 +544,8 @@ impl OverlayManager {
         let (flat_stats, snapshot_flight_rev) =
             self.runtime.layer_flight_stats_with_rev(all_stream_keys);
         let mut stats_iter = flat_stats.into_iter();
+        let is_offline = self.runtime.is_offline();
+        let auto_stream_paused = self.runtime.is_auto_stream_paused();
         let summaries: Arc<Vec<LayerSummary>> = Arc::new(
             layers
                 .iter()
@@ -572,7 +571,14 @@ impl OverlayManager {
                             .iter()
                             .any(|above| !above.is_terrain_drape())
                     };
-                    layer.to_summary(in_flight, pass_active, can_move_up, idx > 0)
+                    layer.to_summary_with_network(
+                        in_flight,
+                        pass_active,
+                        can_move_up,
+                        idx > 0,
+                        is_offline,
+                        auto_stream_paused,
+                    )
                 })
                 .collect(),
         );
@@ -597,6 +603,94 @@ impl OverlayManager {
     #[cfg(test)]
     pub(crate) fn layer_summaries(&self) -> Vec<LayerSummary> {
         (*self.layer_summaries_arc()).clone()
+    }
+
+    /// Aggregate active remote/HTTP operations across overlay layers as
+    /// `(catalog_mosaic, dem_mosaic, other_remote)` for the unified status-bar
+    /// `Online (N) ▴` counter and `dev_remote` state snapshot.
+    pub(crate) fn remote_network_activity(&self) -> (usize, usize, usize) {
+        let summaries = self.layer_summaries_arc();
+        let mut catalog_mosaic = 0usize;
+        let mut dem_mosaic = 0usize;
+        let mut other_remote = self.remote_opener.in_flight_standalone_opens();
+        for (layer, summary) in self.stack.layers().iter().zip(summaries.iter()) {
+            match layer.kind() {
+                LayerKind::CatalogMosaic(cm) => {
+                    catalog_mosaic = catalog_mosaic
+                        .saturating_add(cm.active_network_ops())
+                        .saturating_add(summary.in_flight);
+                }
+                LayerKind::DemMosaic(_) => {
+                    let loading_geocells = match &summary.kind {
+                        super::LayerSummaryKind::DemMosaic(dm) => dm.loading_geocells,
+                        _ => 0,
+                    };
+                    dem_mosaic = dem_mosaic
+                        .saturating_add(loading_geocells)
+                        .saturating_add(summary.in_flight);
+                }
+                LayerKind::Timeline(_) => {
+                    if layer.is_remote() {
+                        let loading_epochs = match &summary.kind {
+                            super::LayerSummaryKind::Timeline(tl) => tl
+                                .epochs
+                                .iter()
+                                .filter(|e| {
+                                    matches!(e.load_state, super::TimelineEpochLoadState::Loading)
+                                })
+                                .count(),
+                            _ => 0,
+                        };
+                        other_remote = other_remote
+                            .saturating_add(loading_epochs)
+                            .saturating_add(summary.in_flight);
+                    }
+                }
+                LayerKind::SingleRaster { .. } => {
+                    if layer.is_remote() {
+                        other_remote = other_remote.saturating_add(summary.in_flight);
+                    }
+                }
+                LayerKind::BandMath(bm) => {
+                    let mut dem_streams = Vec::new();
+                    let mut other_remote_streams = Vec::new();
+                    for band in &bm.bands {
+                        match &band.operand {
+                            super::band_math::BandMathOperand::DemMosaic(dm) => {
+                                dem_mosaic = dem_mosaic.saturating_add(dm.loading_geocell_count());
+                                dem_streams.extend(
+                                    dm.active_streams().into_iter().map(|s| s.stream_key()),
+                                );
+                            }
+                            super::band_math::BandMathOperand::Asset(asset) => {
+                                if asset.is_remote() {
+                                    other_remote_streams.push(asset.meta().stream_key());
+                                }
+                            }
+                        }
+                    }
+                    if bm.style.qa_mask_enabled()
+                        && let Some(qa) = &bm.qa
+                        && qa.is_remote()
+                    {
+                        other_remote_streams.push(qa.meta().stream_key());
+                    }
+                    if !dem_streams.is_empty() || !other_remote_streams.is_empty() {
+                        let dem_count = dem_streams.len();
+                        let combined = dem_streams.into_iter().chain(other_remote_streams);
+                        let (stats, _) = self.runtime.layer_flight_stats_with_rev(combined);
+                        for (idx, (in_flight, _)) in stats.into_iter().enumerate() {
+                            if idx < dem_count {
+                                dem_mosaic = dem_mosaic.saturating_add(in_flight);
+                            } else {
+                                other_remote = other_remote.saturating_add(in_flight);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (catalog_mosaic, dem_mosaic, other_remote)
     }
 
     /// Lightweight identity and visibility entries for all loaded raster layers
@@ -720,6 +814,8 @@ impl OverlayManager {
             gpu_cache: ctx.gpu_cache,
             total_appetite_weight: ctx.total_appetite_weight,
         };
+        let is_offline = self.runtime.is_offline();
+        let auto_stream_paused = self.runtime.is_auto_stream_paused();
         let mut stats_needed_ids = Vec::new();
         let mut dem_mosaic_sync_ids = Vec::new();
         let mut catalog_mosaic_sync_ids = Vec::new();
@@ -752,7 +848,9 @@ impl OverlayManager {
                 LayerKind::SingleRaster { .. } | LayerKind::CatalogMosaic(_) => None,
             };
             let prev_catalog_state = match layer.kind() {
-                LayerKind::CatalogMosaic(cm) => Some(cm.frame_snapshot()),
+                LayerKind::CatalogMosaic(cm) => {
+                    Some(cm.frame_snapshot_with_network(is_offline, auto_stream_paused))
+                }
                 _ => None,
             };
             let plan = prepare_layer_wanted(layer, &prep_ctx);
@@ -768,7 +866,7 @@ impl OverlayManager {
                 mosaic_summary_changed = true;
             }
             if let (Some(prev), LayerKind::CatalogMosaic(cm)) = (prev_catalog_state, layer.kind())
-                && prev != cm.frame_snapshot()
+                && prev != cm.frame_snapshot_with_network(is_offline, auto_stream_paused)
             {
                 mosaic_summary_changed = true;
             }
@@ -784,6 +882,18 @@ impl OverlayManager {
         // Phase 3: build draw patches from cached carriers and schedule missing
         // tiles frame-wide via two-sweep round-robin (Sweep 1 coarse roots across
         // all active scenes/bands + QA, then Sweep 2 finer rungs).
+        let auto_streaming_halted = is_offline || auto_stream_paused;
+        let in_flight_streams = if auto_streaming_halted {
+            self.runtime.filter_in_flight_streams(
+                self.stack
+                    .layers()
+                    .iter()
+                    .filter(|l| l.is_active())
+                    .flat_map(|l| l.streams().map(|s| s.stream_key())),
+            )
+        } else {
+            HashSet::new()
+        };
         let mut scheduled_work: Vec<ScheduledAssetWork<'_>> = Vec::new();
         let mut optical_draw_layers = Vec::new();
         let mut terrain_drape_draw_layers = Vec::new();
@@ -792,6 +902,8 @@ impl OverlayManager {
                 gpu_cache: ctx.gpu_cache,
                 carrier_keys: ctx.carrier_keys,
                 scheduled_work: &mut scheduled_work,
+                auto_streaming_halted,
+                in_flight_streams: &in_flight_streams,
             };
             for (layer, plan) in self.stack.layers().iter().zip(prepared) {
                 if let Some(plan) = plan

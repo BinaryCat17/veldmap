@@ -55,6 +55,24 @@ pub(crate) use self::frame::SceneRepaintHint;
 use self::frame::{CachedFrameSnapshot, FrameState};
 use self::vram::VramBudgetState;
 
+/// Unified breakdown of all active remote/HTTP transfers across the live scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SceneNetworkActivity {
+    pub(crate) basemap: usize,
+    pub(crate) catalog_mosaic: usize,
+    pub(crate) dem_mosaic: usize,
+    pub(crate) other_remote: usize,
+}
+
+impl SceneNetworkActivity {
+    pub(crate) const fn total(self) -> usize {
+        self.basemap
+            .saturating_add(self.catalog_mosaic)
+            .saturating_add(self.dem_mosaic)
+            .saturating_add(self.other_remote)
+    }
+}
+
 /// Unified layer-open specification dispatching every raster layer kind through
 /// [`SceneState::open_layer`].
 #[derive(Clone, Debug)]
@@ -338,6 +356,27 @@ impl SceneState {
     /// session across all live tile, COG range, and STAC/catalog requests.
     pub(crate) fn received_bytes(&self) -> u64 {
         self.net.as_ref().map_or(0, |net| net.received_bytes())
+    }
+
+    /// Unified breakdown of all active remote/HTTP transfers across basemap,
+    /// Pass-2 XYZ overlays, catalog mosaics, DEM mosaics, STAC search, and
+    /// standalone remote rasters/timelines.
+    pub(crate) fn network_activity(&self) -> SceneNetworkActivity {
+        if self.offline_mode {
+            return SceneNetworkActivity::default();
+        }
+        let basemap = self.basemap.active_network_transfers();
+        let (catalog_mosaic, dem_mosaic, mut other_remote) =
+            self.overlays.remote_network_activity();
+        if self.stac.is_searching() {
+            other_remote = other_remote.saturating_add(1);
+        }
+        SceneNetworkActivity {
+            basemap,
+            catalog_mosaic,
+            dem_mosaic,
+            other_remote,
+        }
     }
 
     /// Apply Pass-1, Pass-2, and polar-rim GPU/upload cache evictions reported

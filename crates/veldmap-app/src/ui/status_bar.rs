@@ -28,6 +28,25 @@ pub(crate) enum StatusBarAction {
     RetryLive,
 }
 
+/// Unified breakdown of all active remote/HTTP operations across VeldMap for
+/// the bottom-right `Online (N) ▴` status-bar pill and its popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NetworkActivityBreakdown {
+    pub(crate) basemap: usize,
+    pub(crate) catalog_mosaic: usize,
+    pub(crate) dem_mosaic: usize,
+    pub(crate) other_remote: usize,
+}
+
+impl NetworkActivityBreakdown {
+    pub(crate) const fn total(self) -> usize {
+        self.basemap
+            .saturating_add(self.catalog_mosaic)
+            .saturating_add(self.dem_mosaic)
+            .saturating_add(self.other_remote)
+    }
+}
+
 /// Read-only inputs rendered by the bottom GIS status bar.
 #[derive(Clone, Copy)]
 pub(crate) struct StatusBarInputs<'a> {
@@ -41,6 +60,7 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) offline_locked: bool,
     pub(crate) auto_stream_paused: bool,
     pub(crate) received_bytes: u64,
+    pub(crate) network_activity: NetworkActivityBreakdown,
     pub(crate) active_basemap_live: bool,
     pub(crate) basemap_status: &'a BasemapStatusSnapshot,
     pub(crate) basemap_attribution: Option<&'a str>,
@@ -585,7 +605,8 @@ fn show_unified_network_pill(
 ) -> Option<StatusBarAction> {
     let mut emitted = None;
     let net = &inputs.basemap_status.stream;
-    let active_transfers = net.in_flight + net.queued;
+    let activity = inputs.network_activity;
+    let active_transfers = activity.total();
     let effective_offline = inputs.offline_mode || inputs.basemap_status.offline_mode;
     let effective_paused = inputs.auto_stream_paused || inputs.basemap_status.streaming_paused;
     let live_has_error = inputs.active_basemap_live
@@ -656,13 +677,31 @@ fn show_unified_network_pill(
             });
             ui.separator();
 
-            // Telemetry line: session traffic + active transfers.
+            // Telemetry line: session traffic + unified active transfers.
             let rx_text = format!(
                 "Session: {} · Active: {}",
                 format_bytes(inputs.received_bytes),
                 active_transfers
             );
             ui.label(status_mono(rx_text, theme::TEXT_MUTED));
+            if active_transfers > 0 {
+                let mut breakdown = Vec::with_capacity(4);
+                if activity.basemap > 0 {
+                    breakdown.push(format!("Basemap: {}", activity.basemap));
+                }
+                if activity.catalog_mosaic > 0 {
+                    breakdown.push(format!("Sentinel-2: {}", activity.catalog_mosaic));
+                }
+                if activity.dem_mosaic > 0 {
+                    breakdown.push(format!("DEM: {}", activity.dem_mosaic));
+                }
+                if activity.other_remote > 0 {
+                    breakdown.push(format!("STAC/COG: {}", activity.other_remote));
+                }
+                if !breakdown.is_empty() {
+                    ui.label(status_mono(breakdown.join(" · "), theme::TEXT_MUTED));
+                }
+            }
 
             // Live error / fallback notices + Retry button.
             if let Some(err) = inputs

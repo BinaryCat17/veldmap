@@ -23,7 +23,7 @@ use super::persist::{BandKeyWire, SavedBandAssetSource, SavedRemoteAssetRef};
 use super::prefetch::RemotePrefetcher;
 
 /// Authentication policy for opening a remote Cloud-Optimized GeoTIFF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StacCogAuthMode {
     /// Zero-auth public scene (built-in sample scenes).

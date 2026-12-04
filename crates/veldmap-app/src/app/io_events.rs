@@ -271,7 +271,7 @@ impl VeldmapApp {
         }
         self.resolve_pending_swipe_if_ready();
         if session_changed || !newly_opened_paths.is_empty() {
-            self.persist_session_snapshot(false, &newly_opened_paths);
+            self.persist_session_snapshot(&newly_opened_paths);
         }
         true
     }

@@ -6,6 +6,7 @@
 //! `veldmap-remote-io` (`remote_pool`), while local band-math / timeline opens
 //! execute on `fast_pool` so slow remote HTTP never stalls local SSD work.
 
+mod band_pool;
 mod band_set;
 mod catalog_mosaic;
 mod dem_mosaic;
@@ -13,7 +14,7 @@ mod single;
 mod timeline;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +36,9 @@ use super::{
     RemoteCogRequest, RemoteCogSourceSpec,
 };
 
+use self::band_pool::{
+    MAX_SHARED_REMOTE_BAND_POOL_ENTRIES, RemoteBandPoolKey, SharedRemoteBandPool,
+};
 use self::band_set::{
     BandSetCollector, BandSetOpenSpec, BandSetOutcome, ValidatedBandAsset, ValidatedBandSet,
     validate_band_set_inputs,
@@ -172,6 +176,25 @@ pub(super) enum RemoteOpenResult {
     CatalogSceneOpen(CatalogSceneOpenPayload),
 }
 
+/// RAII guard tracking one active standalone remote open (single COG or
+/// remote Band Math layer) for unified network telemetry.
+struct StandaloneOpenGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl StandaloneOpenGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for StandaloneOpenGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Manages non-blocking remote COG, multi-asset Band Math, and `Timeline` epoch
 /// open requests, routing remote HTTP Range probes onto `NetContext` +
 /// `remote_pool` and local band/timeline opens onto `fast_pool`.
@@ -180,17 +203,37 @@ pub(super) struct RemoteOpenTracker {
     tx: Sender<RemoteOpenResult>,
     rx: Receiver<RemoteOpenResult>,
     item_flight_cache: StacItemFlightCache,
+    band_pool: SharedRemoteBandPool,
+    in_flight_standalone_opens: Arc<AtomicUsize>,
 }
 
 impl RemoteOpenTracker {
-    pub(super) fn new(item_flight_cache: StacItemFlightCache) -> Self {
+    pub(super) fn new(item_flight_cache: StacItemFlightCache, initial_epoch: u64) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             next_open_id: AtomicU64::new(1),
             tx,
             rx,
             item_flight_cache,
+            band_pool: SharedRemoteBandPool::new(
+                MAX_SHARED_REMOTE_BAND_POOL_ENTRIES,
+                initial_epoch,
+            ),
+            in_flight_standalone_opens: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(super) fn clear_band_pool(&self, new_epoch: u64) {
+        self.band_pool.clear(new_epoch);
+    }
+
+    pub(super) fn in_flight_standalone_opens(&self) -> usize {
+        self.in_flight_standalone_opens.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn band_pool_len(&self) -> usize {
+        self.band_pool.len()
     }
 
     fn alloc_open_id(&self) -> u64 {
@@ -264,8 +307,26 @@ impl RemoteOpenTracker {
             },
             None,
         )?;
+        let pool_key = RemoteBandPoolKey::try_new(
+            &trimmed_url,
+            &meta.canonical_url,
+            meta.asset_key.as_deref(),
+            meta.auth_mode,
+            &extra_headers,
+            &external_bands,
+        );
+        if let Some(key) = pool_key.as_ref()
+            && let Some(cached) = self.band_pool.get(key, epoch, allow_network)
+        {
+            if !cancel.is_cancelled() {
+                on_done(meta, Ok(cached));
+            }
+            return Ok(());
+        }
+
         let refresh = RemoteRefreshContext::from_meta(epoch, &meta, &self.item_flight_cache);
         let open_id = self.alloc_open_id();
+        let band_pool = self.band_pool.clone();
 
         spawn_remote_asset_open(
             RemoteAssetOpenSpec {
@@ -279,7 +340,18 @@ impl RemoteOpenTracker {
                 allow_network,
                 cancel,
             },
-            move |outcome| on_done(meta, outcome),
+            move |outcome| {
+                if let Ok((ref prefetcher, ref source, ref frame)) = outcome
+                    && let Some(key) = pool_key
+                {
+                    band_pool.insert(
+                        key,
+                        epoch,
+                        (prefetcher.clone(), Arc::clone(source), frame.clone()),
+                    );
+                }
+                on_done(meta, outcome);
+            },
         );
         Ok(())
     }
@@ -314,8 +386,10 @@ impl RemoteOpenTracker {
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
         let cancel = workspace_cancel.child_token();
+        let guard = StandaloneOpenGuard::new(Arc::clone(&self.in_flight_standalone_opens));
 
         self.spawn_remote_single(runtime, epoch, remote, cancel, move |meta, outcome| {
+            let _guard = guard;
             let title = if title.trim().is_empty() {
                 meta.canonical_url.clone()
             } else {
@@ -385,12 +459,39 @@ impl RemoteOpenTracker {
                 allow_network,
                 band,
             } => {
+                let pool_key = RemoteBandPoolKey::try_new(
+                    &url,
+                    &meta.canonical_url,
+                    meta.asset_key.as_deref(),
+                    meta.auth_mode,
+                    &extra_headers,
+                    &external_bands,
+                );
+                if let Some(key) = pool_key.as_ref()
+                    && let Some((prefetcher, source, frame)) =
+                        self.band_pool.get(key, workspace_epoch, allow_network)
+                {
+                    if !cancel.is_cancelled() {
+                        on_done(Ok(OpenedBandAsset {
+                            label,
+                            origin: OpenedBandAssetOrigin::Remote {
+                                meta: *meta,
+                                prefetcher,
+                            },
+                            source,
+                            frame,
+                            band,
+                        }));
+                    }
+                    return;
+                }
                 let refresh = RemoteRefreshContext::from_meta(
                     workspace_epoch,
                     &meta,
                     &self.item_flight_cache,
                 );
                 let meta = *meta;
+                let band_pool = self.band_pool.clone();
                 spawn_remote_asset_open(
                     RemoteAssetOpenSpec {
                         net,
@@ -405,12 +506,21 @@ impl RemoteOpenTracker {
                     },
                     move |res| {
                         let mapped = res
-                            .map(|(prefetcher, source, frame)| OpenedBandAsset {
-                                label: label.clone(),
-                                origin: OpenedBandAssetOrigin::Remote { meta, prefetcher },
-                                source,
-                                frame,
-                                band,
+                            .map(|(prefetcher, source, frame)| {
+                                if let Some(key) = pool_key {
+                                    band_pool.insert(
+                                        key,
+                                        workspace_epoch,
+                                        (prefetcher.clone(), Arc::clone(&source), frame.clone()),
+                                    );
+                                }
+                                OpenedBandAsset {
+                                    label: label.clone(),
+                                    origin: OpenedBandAssetOrigin::Remote { meta, prefetcher },
+                                    source,
+                                    frame,
+                                    band,
+                                }
                             })
                             .map_err(|err| err.with_prefix(&label));
                         on_done(mapped);
@@ -540,6 +650,13 @@ impl RemoteOpenTracker {
         let wakeup = Arc::clone(&runtime.wakeup);
         let opacity = clamp_opacity(opacity);
         let context_label = title.clone();
+        let has_remote = validated
+            .bands
+            .iter()
+            .chain(validated.qa.iter())
+            .any(|asset| matches!(asset, ValidatedBandAsset::Remote { .. }));
+        let guard = has_remote
+            .then(|| StandaloneOpenGuard::new(Arc::clone(&self.in_flight_standalone_opens)));
 
         self.spawn_band_set_open(
             runtime,
@@ -550,6 +667,7 @@ impl RemoteOpenTracker {
                 cancel,
             },
             move |outcome| {
+                let _guard = guard;
                 let _ = tx.send(RemoteOpenResult::BandMath(Box::new(
                     RemoteBandMathOpenPayload {
                         epoch,

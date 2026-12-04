@@ -182,9 +182,9 @@ impl OverlayManager {
     pub(super) fn sync_catalog_mosaic(&mut self, id: LayerId, settled: bool) {
         let workspace_epoch = self.runtime.workspace_epoch();
         let workspace_cancel = self.workspace_cancel.clone();
-        let halted = self.runtime.is_auto_streaming_halted();
-        let has_net = self.runtime.net().is_some();
-        let allow_network = has_net && !halted;
+        let is_offline = self.runtime.is_offline();
+        let auto_stream_paused = self.runtime.is_auto_stream_paused();
+        let allow_network = !is_offline && !auto_stream_paused;
 
         let mut pending = CatalogMosaicPendingWork::default();
         let mut deactivated_streams = Vec::new();
@@ -197,7 +197,7 @@ impl OverlayManager {
                 return;
             }
             if let LayerKind::CatalogMosaic(cm) = layer.kind_mut() {
-                let prev_snapshot = cm.frame_snapshot();
+                let prev_snapshot = cm.frame_snapshot_with_network(is_offline, auto_stream_paused);
                 deactivated_streams = cm.take_deactivated_streams();
                 // Even under `--offline` (`net = None`), runtime Offline Mode,
                 // or `Pause / Metered`, run with `allow_network = false` so
@@ -206,7 +206,8 @@ impl OverlayManager {
                 pending = cm.take_pending_work(settled, allow_network, &workspace_cancel, || {
                     alloc_seq(&mut self.next_async_open_seq)
                 });
-                state_changed = prev_snapshot != cm.frame_snapshot();
+                state_changed =
+                    prev_snapshot != cm.frame_snapshot_with_network(is_offline, auto_stream_paused);
             }
         }
 

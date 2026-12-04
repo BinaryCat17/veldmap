@@ -171,6 +171,11 @@ fn protocol_roundtrips_every_command_and_redacts_token_in_debug() {
         status_notice: Some("Loaded".to_owned()),
         gpu_fault: None,
         persistence_fault: None,
+        network_active_requests: 3,
+        session_received_bytes: 1_048_576,
+        active_date: Some("2026-07-15".to_owned()),
+        mosaic_state: Some("ready".to_owned()),
+        winning_date: Some("2026-07-14".to_owned()),
     })));
     let resp_wire = serde_json::to_string(&state_resp).expect("serialize state response");
     let resp_back: RemoteResponse =
@@ -581,5 +586,127 @@ fn loopback_server_enforces_auth_limits_http_rejection_and_clean_shutdown() {
     assert!(
         !discovery_path.exists(),
         "discovery file should be removed on shutdown"
+    );
+}
+
+#[test]
+fn classify_catalog_mosaic_state_reports_error_offline_and_paused_before_loading_fallback() {
+    use veldmap_core::clock::SceneTemporalMode;
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::expr::DiffSign;
+
+    use crate::colormap::ColormapId;
+    use crate::layers::{
+        BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
+    };
+
+    let mut cm = CatalogMosaicSummary {
+        sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+        lens: CatalogMosaicLens::TrueColor,
+        active_stream_kind: None,
+        too_coarse: false,
+        viewport_mpp: 20.0,
+        required_mpp: 150.0,
+        visible_mgrs_count: 1,
+        max_tiles: 6,
+        visible_open_scenes: 0,
+        loading_scenes: 0,
+        primary_loading_scenes: 0,
+        discovering_pages: 0,
+        background_discovering_pages: 0,
+        hydrating_items: 0,
+        primary_hydrating_items: 0,
+        failed_scenes: 0,
+        max_cloud_cover: 35.0,
+        compare: CatalogMosaicCompareMode::Single,
+        has_clock_comparison: false,
+        epoch_a_date: None,
+        epoch_b_date: "2026-07-15".to_owned(),
+        temporal_mode: SceneTemporalMode::SinglePass,
+        discovered_ticks: Vec::new(),
+        winning_center_date: None,
+        no_clear_imagery: false,
+        band_math: BandMathSummary {
+            width: 0,
+            height: 0,
+            is_scalar: false,
+            formula_display: String::new(),
+            diff_sign: DiffSign::PostMinusPre,
+            recipe_label: "True Color".to_owned(),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: 0.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [0.3; 3],
+            rgb_gamma: 1.0,
+            has_qa: false,
+            qa_schema: QaMaskSchema::sentinel2_scl(),
+            qa_mask_enabled: false,
+            qa_mask_bits: 0,
+            inputs: Vec::new(),
+            qa_label: None,
+            unit_warning: None,
+        },
+        diff_colormap: ColormapId::RdBu,
+        diff_invert_colormap: false,
+        diff_stretch_min: -0.5,
+        diff_stretch_max: 0.5,
+        last_error: None,
+        is_offline: false,
+        auto_stream_paused: false,
+    };
+
+    // Online fallback when no scene is open or failed yet.
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, false),
+        "loading"
+    );
+    // Error takes precedence over offline/paused/loading fallback when visible_open_scenes == 0.
+    cm.last_error = Some("STAC HTTP 503".to_owned());
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, false),
+        "error"
+    );
+    cm.last_error = None;
+    cm.failed_scenes = 1;
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, true),
+        "error"
+    );
+    cm.failed_scenes = 0;
+
+    // Offline and Pause / Metered states.
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, true, false),
+        "offline"
+    );
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, true),
+        "paused"
+    );
+
+    // Open scene reports ready even while paused/offline.
+    cm.visible_open_scenes = 1;
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, true, true),
+        "ready"
+    );
+    // Primary loading / tiles in flight reports loading.
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, true, false, false),
+        "loading"
+    );
+    // No clear imagery / too_coarse.
+    cm.visible_open_scenes = 0;
+    cm.no_clear_imagery = true;
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, false),
+        "no_clear"
+    );
+    cm.too_coarse = true;
+    assert_eq!(
+        super::executor::classify_catalog_mosaic_state(&cm, false, false, false),
+        "too_coarse"
     );
 }

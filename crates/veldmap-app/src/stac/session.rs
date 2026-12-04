@@ -158,6 +158,11 @@ impl StacSession {
         self.rev
     }
 
+    /// Return `true` while a STAC search or pagination HTTP request is in flight.
+    pub(crate) const fn is_searching(&self) -> bool {
+        self.flight.searching
+    }
+
     /// Borrow a read-only snapshot for the Cloud / STAC UI tab.
     pub(crate) fn view_snapshot(&self, stac_settings: &StacSettings) -> StacViewSnapshot<'_> {
         let (

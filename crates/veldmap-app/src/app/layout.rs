@@ -1212,7 +1212,7 @@ impl VeldmapApp {
                     self.suspended_compare_dates = None;
                 }
                 if changed {
-                    self.persist_session_snapshot(false, &[]);
+                    self.persist_session_snapshot(&[]);
                 }
                 entries
             } else {

@@ -500,6 +500,30 @@ impl TileStreamManager {
         }
     }
 
+    /// Total active (`in_flight + queued`) remote tile transfers across the
+    /// active Pass-1 live basemap and any visible Pass-2 XYZ overlays.
+    pub(crate) fn active_network_transfers(&self) -> usize {
+        if self.offline_mode {
+            return 0;
+        }
+        let Some(pipeline) = self.live_pipeline.as_ref() else {
+            return 0;
+        };
+        let mut total = self.active_live_spec.as_ref().map_or(0, |spec| {
+            let s = pipeline.status_for_source(spec.source_id());
+            s.in_flight.saturating_add(s.queued)
+        });
+        for ov in &self.xyz_overlays {
+            if ov.visible
+                && let Some(spec) = ov.active_spec.as_ref()
+            {
+                let s = pipeline.status_for_source(spec.source_id());
+                total = total.saturating_add(s.in_flight.saturating_add(s.queued));
+            }
+        }
+        total
+    }
+
     /// Borrow both active prioritized wanted maps (live + bundled/polar
     /// fallback) without duplicating them into a merged collection.
     pub(crate) fn wanted_tile_sets(&self) -> [WantedTileSet<'_>; 2] {

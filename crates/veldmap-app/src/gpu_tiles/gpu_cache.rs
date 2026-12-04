@@ -130,7 +130,7 @@ impl GpuTileCache {
         self.cache.remove_where(predicate).len()
     }
 
-    /// Proportional byte appetite cap for one weighted pyramid (`< 50%`
+    /// Proportional byte appetite cap for one weighted pyramid (`< 75%`
     /// combined ceiling across heterogeneous multi-band stacks).
     pub(crate) fn proportional_pyramid_byte_cap(
         &self,

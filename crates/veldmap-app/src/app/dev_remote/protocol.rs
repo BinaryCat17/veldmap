@@ -387,6 +387,24 @@ pub struct AppStateSnapshot {
     pub status_notice: Option<String>,
     pub gpu_fault: Option<String>,
     pub persistence_fault: Option<String>,
+    /// Unified count of all active remote/HTTP operations across basemap,
+    /// Sentinel-2/catalog mosaics, DEM mosaics, STAC search, and remote COGs.
+    #[serde(default)]
+    pub network_active_requests: usize,
+    /// Cumulative HTTP response payload bytes received during this session.
+    #[serde(default)]
+    pub session_received_bytes: u64,
+    /// Active UTC date from `SceneClock` (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_date: Option<String>,
+    /// Topmost visible live catalog mosaic state (`"ready"`, `"loading"`,
+    /// `"too_coarse"`, `"no_clear"`, `"error"`, `"offline"`, `"paused"`), or
+    /// `None` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosaic_state: Option<String>,
+    /// Topmost visible live catalog mosaic winning acquisition date (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_date: Option<String>,
 }
 
 /// Constant-time byte-slice comparison guarded with [`std::hint::black_box`]

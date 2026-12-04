@@ -377,19 +377,18 @@ impl<K: Clone + Eq + Hash, V> TileCache<K, V> {
 impl<V> TileCache<TileKey, V> {
     /// Maximum byte appetite allowed for one active pyramid weighted
     /// proportionally by its per-tile byte cost (`pyramid_weight / total_weight`)
-    /// within the strict `< 50%` combined appetite ceiling.
+    /// within the strict `< 75%` combined appetite ceiling.
     ///
     /// Useful for heterogeneous multi-band stacks (e.g. basemap `Rgba8` +
     /// multiple `R32Float` optical/DEM bands + `R8Uint` `SCL`).
     pub fn proportional_pyramid_byte_cap(&self, pyramid_weight: u64, total_weight: u64) -> usize {
-        let half_strict = (self.max_bytes / 2).saturating_sub(1);
-        if pyramid_weight == 0 || half_strict == 0 {
+        let ceiling_strict = ((u128::from(self.max_bytes as u64) * 3) / 4).saturating_sub(1);
+        if pyramid_weight == 0 || ceiling_strict == 0 {
             return 0;
         }
         let denom = total_weight.max(pyramid_weight);
-        let scaled =
-            (u128::from(half_strict as u64) * u128::from(pyramid_weight)) / u128::from(denom);
-        usize::try_from(scaled).unwrap_or(half_strict)
+        let scaled = (ceiling_strict * u128::from(pyramid_weight)) / u128::from(denom);
+        usize::try_from(scaled).unwrap_or(self.max_bytes)
     }
 
     fn find_carrier_slot(&self, key: &TileKey) -> Option<(TileKey, usize)> {

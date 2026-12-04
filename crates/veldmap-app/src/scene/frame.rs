@@ -223,7 +223,7 @@ impl SceneState {
         let overlay_weight = self
             .overlays
             .visible_appetite_weight_bytes(&camera, width_px, height_px);
-        // Reserve at least 25% of the combined `< 50%` VRAM appetite ceiling for
+        // Reserve at least 25% of the combined `< 75%` VRAM appetite ceiling for
         // planetary basemap + Pass-2 XYZ tile streams whenever overlays are on
         // screen (including when Pass-1 is `EllipsoidOnly` with active Pass-2
         // XYZ overlays) so multi-band overlay stacks never starve them.

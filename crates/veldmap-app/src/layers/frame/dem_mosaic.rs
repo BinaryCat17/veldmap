@@ -34,12 +34,13 @@ pub(super) fn prepare_dem_mosaic_layer(
         return Vec::new();
     }
 
-    // Divide strictly 1 logical pyramid's tile budget across all visible open
-    // geocells so N geocells never starve the basemap or sibling overlays.
+    // Spatially adjacent geocells partition the screen (overlap depth = 1),
+    // so divide strictly by 1 logical pyramid's tile weight without starving
+    // multi-geocell views.
     let per_geocell_cap = per_slot_tile_cap(
         dm.logical_appetite_weight_bytes(),
         dm.observed_tile_bytes(),
-        visible_open_count,
+        1,
         ctx,
     );
 

@@ -1489,13 +1489,36 @@ fn encode_and_write_screenshot(
     })
 }
 
+pub(super) fn classify_catalog_mosaic_state(
+    cm: &crate::layers::CatalogMosaicSummary,
+    tiles_in_flight: bool,
+    is_offline: bool,
+    auto_stream_paused: bool,
+) -> &'static str {
+    if cm.too_coarse {
+        "too_coarse"
+    } else if cm.is_primary_loading() || tiles_in_flight {
+        "loading"
+    } else if cm.no_clear_imagery {
+        "no_clear"
+    } else if cm.visible_open_scenes > 0 {
+        "ready"
+    } else if cm.last_error.is_some() || cm.failed_scenes > 0 {
+        "error"
+    } else if is_offline {
+        "offline"
+    } else if auto_stream_paused {
+        "paused"
+    } else {
+        "loading"
+    }
+}
+
 fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnapshot {
     let screen = ctx.content_rect();
     let (lat, lon) = app.camera.center();
-    let raster_layers = app
-        .scene
-        .overlays()
-        .layer_summaries_arc()
+    let summaries = app.scene.overlays().layer_summaries_arc();
+    let raster_layers = summaries
         .iter()
         .map(|layer| LayerStateEntry {
             name: layer.name.clone(),
@@ -1510,6 +1533,31 @@ fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnaps
             .to_owned(),
         })
         .collect();
+
+    let is_offline = app.scene.is_offline();
+    let auto_stream_paused = app.scene.scene_clock().auto_stream_paused();
+    let (mosaic_state, winning_date) = summaries
+        .iter()
+        .rev()
+        .find_map(|layer| {
+            if !layer.visible {
+                return None;
+            }
+            let LayerSummaryKind::CatalogMosaic(cm) = &layer.kind else {
+                return None;
+            };
+            let state = classify_catalog_mosaic_state(
+                cm,
+                layer.in_flight > 0 || layer.pass_active,
+                is_offline,
+                auto_stream_paused,
+            );
+            let winning = cm
+                .winning_center_date
+                .map(veldmap_core::clock::UtcDate::format_iso);
+            Some((Some(state.to_owned()), winning))
+        })
+        .unwrap_or((None, None));
 
     let vector_layers = app
         .scene
@@ -1565,5 +1613,10 @@ fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnaps
         status_notice: app.status_notice.active().map(str::to_owned),
         gpu_fault: app.gpu_faults.summary().map(|(msg, _)| msg),
         persistence_fault: app.storage.persistence_fault_summary(),
+        network_active_requests: app.scene.network_activity().total(),
+        session_received_bytes: app.scene.received_bytes(),
+        active_date: Some(app.scene.scene_clock().active_date().format_iso()),
+        mosaic_state,
+        winning_date,
     }
 }

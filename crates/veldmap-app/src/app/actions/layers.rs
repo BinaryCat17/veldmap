@@ -346,7 +346,7 @@ impl VeldmapApp {
             }
         }
         if session_dirty {
-            self.persist_session_snapshot(false, &[]);
+            self.persist_session_snapshot(&[]);
         }
         needs_repaint
     }
@@ -510,7 +510,7 @@ impl VeldmapApp {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
                             self.open_layers_panel();
-                            self.persist_session_snapshot(false, &[]);
+                            self.persist_session_snapshot(&[]);
                         }
                         Err(err) => {
                             self.scene.mutate_stac(|s| s.set_error(err));
@@ -532,7 +532,7 @@ impl VeldmapApp {
                         if let Some(b) = bounds {
                             self.focus_footprint(b);
                         }
-                        self.persist_session_snapshot(false, &[]);
+                        self.persist_session_snapshot(&[]);
                     }
                     Err(err) => {
                         self.panels.layers.push_error(err);

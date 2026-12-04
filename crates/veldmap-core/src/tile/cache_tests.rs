@@ -134,7 +134,7 @@ fn ancestor_touch_protects_root_for_both_xyz_and_raster_pyramid() {
 }
 
 #[test]
-fn proportional_budget_stays_strictly_below_half() {
+fn proportional_budget_stays_strictly_below_three_quarters() {
     let cache: TileCache<TileKey, u8> = TileCache::new(256 * 1024 * 1024);
 
     // Heterogeneous multi-band weights: basemap (349 KiB) + 3x R32Float (1 MiB each) + SCL (256 KiB).
@@ -146,7 +146,12 @@ fn proportional_budget_stays_strictly_below_half() {
     let c_f32 = cache.proportional_pyramid_byte_cap(w_f32, total_w);
     let c_scl = cache.proportional_pyramid_byte_cap(w_scl, total_w);
     assert!(c_f32 > c_base && c_base > c_scl);
-    assert!((c_base + 3 * c_f32 + c_scl) * 2 < cache.max_bytes());
+    let combined = c_base + 3 * c_f32 + c_scl;
+    assert!(combined * 4 < cache.max_bytes() * 3);
+    assert!(
+        combined * 2 > cache.max_bytes(),
+        "relaxed 75% ceiling should allocate more than 50% VRAM to active stacks"
+    );
     assert!(
         c_f32 >= w_f32 as usize,
         "R32Float band must receive proportional byte cap"
@@ -155,7 +160,7 @@ fn proportional_budget_stays_strictly_below_half() {
 
     let small: TileCache<TileKey, u8> = TileCache::new(1000);
     let per_pyr_bytes = small.proportional_pyramid_byte_cap(1, 4);
-    assert!(per_pyr_bytes * 4 * 2 < small.max_bytes());
+    assert!(per_pyr_bytes * 4 * 4 < small.max_bytes() * 3);
 
     // Shrinking `max_bytes` via `set_max_bytes` evicts LRU entries cleanly.
     let mut shrinkable = TileCache::new(300);

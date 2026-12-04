@@ -4,14 +4,14 @@
 //! back-edges).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate, current_unix_secs};
 use veldmap_core::domain::{SensorProfile, find_sensor_profile};
 use veldmap_core::geo::{Camera, CullFrustum};
-use veldmap_core::sync::CancelToken;
+use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey};
 use veldmap_net::{CatalogTickItem, CatalogTickPage, StacItem, YearMonth};
 
@@ -31,15 +31,16 @@ use super::super::timeline::TimelineDiffStyle;
 use super::discover_cache::DiscoverCache;
 use super::planner::{
     CatalogCascadeDecision, CatalogMosaicLens, CatalogSceneOpenSpec, CatalogStreamKind,
-    DEFAULT_MOSAIC_MAX_CLOUD_COVER, MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE,
-    SceneProvenance, SettleDebouncer, composite_stack_cap_for_visible_tiles,
-    months_for_cached_scene_selection, months_for_temporal_query, normalize_mgrs_code,
-    plan_catalog_cascade, resolve_stac_item_open_plan, select_scenes_for_mgrs_tile_with_cap,
+    DEFAULT_MOSAIC_MAX_CLOUD_COVER, MAX_CONCURRENT_BANDSET_OPENS, MAX_CONCURRENT_VISUAL_OPENS,
+    MOSAIC_SETTLE_DEBOUNCE, SceneProvenance, SettleDebouncer,
+    composite_stack_cap_for_visible_tiles, months_for_cached_scene_selection,
+    months_for_temporal_query, normalize_mgrs_code, plan_catalog_cascade,
+    resolve_stac_item_open_plan, select_scenes_for_mgrs_tile_with_cap,
     viewport_geo_bbox_for_camera, visible_mgrs_tiles_for_camera,
 };
 
 /// Maximum concurrently open catalog scenes retained in [`AsyncSlotCache`].
-pub(crate) const MAX_OPEN_CATALOG_SCENES: usize = 24;
+pub(crate) const MAX_OPEN_CATALOG_SCENES: usize = 64;
 
 /// Maximum cached Tier-1 `(mgrs_tile, month)` discovery pages retained in memory.
 const MAX_DISCOVER_CACHE_ENTRIES: usize = 512;
@@ -144,8 +145,11 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) visible_mgrs_count: usize,
     pub(in crate::layers) visible_open_scenes: usize,
     pub(in crate::layers) loading_scenes: usize,
+    pub(in crate::layers) primary_loading_scenes: usize,
     pub(in crate::layers) discovering_pages: usize,
+    pub(in crate::layers) background_discovering_pages: usize,
     pub(in crate::layers) hydrating_items: usize,
+    pub(in crate::layers) primary_hydrating_items: usize,
     pub(in crate::layers) failed_scenes: usize,
     pub(in crate::layers) active_stream_count: usize,
     pub(in crate::layers) has_qa: bool,
@@ -154,6 +158,8 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) discovered_ticks_digest: u64,
     pub(in crate::layers) winning_center_date: Option<UtcDate>,
     pub(in crate::layers) no_clear_imagery: bool,
+    pub(in crate::layers) is_offline: bool,
+    pub(in crate::layers) auto_stream_paused: bool,
 }
 
 /// Presentation-only summary DTO for a live [`CatalogTemporalMosaic`] layer.
@@ -169,8 +175,19 @@ pub(crate) struct CatalogMosaicSummary {
     pub(crate) max_tiles: usize,
     pub(crate) visible_open_scenes: usize,
     pub(crate) loading_scenes: usize,
+    /// Depth-0 (topmost visible MGRS) scene opens currently in flight or queued
+    /// (`Unloaded`) while online & unpaused.
+    pub(crate) primary_loading_scenes: usize,
+    /// Blocking Priority-1 discovery pages (active date/viewport with no cached
+    /// page yet). Never includes Priority-2 browse-window prefetch or background
+    /// stale-while-revalidate refreshes.
     pub(crate) discovering_pages: usize,
+    /// Non-blocking background discovery pages (Priority-2 timeline months and
+    /// stale-while-revalidate refreshes).
+    pub(crate) background_discovering_pages: usize,
     pub(crate) hydrating_items: usize,
+    /// Depth-0 (topmost visible MGRS) item hydrations currently in flight.
+    pub(crate) primary_hydrating_items: usize,
     pub(crate) failed_scenes: usize,
     pub(crate) max_cloud_cover: f32,
     pub(crate) compare: CatalogMosaicCompareMode,
@@ -195,6 +212,21 @@ pub(crate) struct CatalogMosaicSummary {
     pub(crate) diff_stretch_min: f64,
     pub(crate) diff_stretch_max: f64,
     pub(crate) last_error: Option<String>,
+    pub(crate) is_offline: bool,
+    pub(crate) auto_stream_paused: bool,
+}
+
+impl CatalogMosaicSummary {
+    /// Return `true` when foreground/primary mosaic work (blocking Priority-1
+    /// discovery, primary depth-0 hydration, or primary depth-0 scene opens
+    /// including queued `Unloaded` scenes while online & unpaused) is pending
+    /// — ignoring background Priority-2 timeline prefetch, SWR revalidations,
+    /// and occluded fallback stack opens.
+    pub(crate) const fn is_primary_loading(&self) -> bool {
+        self.discovering_pages > 0
+            || self.primary_hydrating_items > 0
+            || self.primary_loading_scenes > 0
+    }
 }
 
 /// Pending Tier-1 discovery job emitted by [`CatalogTemporalMosaic::take_pending_work`].
@@ -281,8 +313,31 @@ pub(in crate::layers) enum HydrateMissDisposition {
 }
 
 struct InFlightDiscover {
+    priority1: bool,
     revalidate: bool,
     cancel: CancelToken,
+}
+
+struct DiscoveredTicksCache {
+    dirty: bool,
+    used_fallback: bool,
+    ticks: Vec<(UtcDate, Option<f32>)>,
+    digest: u64,
+    #[cfg(test)]
+    recompute_count: u64,
+}
+
+impl Default for DiscoveredTicksCache {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            used_fallback: false,
+            ticks: Vec::new(),
+            digest: 0xcbf2_9ce4_8422_2325,
+            #[cfg(test)]
+            recompute_count: 0,
+        }
+    }
 }
 
 /// Live multi-MGRS Sentinel-2 L2A mosaic backed by `CatalogProvider` +
@@ -323,6 +378,7 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     offline_missed_scene_keys: HashSet<CatalogSceneSlotKey>,
     last_error: Option<String>,
     observed_tile_bytes: usize,
+    ticks_cache: Mutex<DiscoveredTicksCache>,
 }
 
 impl CatalogTemporalMosaic {
@@ -373,7 +429,10 @@ impl CatalogTemporalMosaic {
             active_stream_kind: None,
             planned_epoch_b: Vec::new(),
             planned_epoch_a: Vec::new(),
-            slots: AsyncSlotCache::new(MAX_OPEN_CATALOG_SCENES, MAX_CONCURRENT_VISUAL_OPENS),
+            slots: AsyncSlotCache::new(
+                MAX_OPEN_CATALOG_SCENES,
+                MAX_CONCURRENT_VISUAL_OPENS.max(MAX_CONCURRENT_BANDSET_OPENS),
+            ),
             was_visible: HashSet::new(),
             deactivated_streams: Vec::new(),
             discover_cache: DiscoverCache::new(MAX_DISCOVER_CACHE_ENTRIES),
@@ -389,6 +448,7 @@ impl CatalogTemporalMosaic {
             offline_missed_scene_keys: HashSet::new(),
             last_error: None,
             observed_tile_bytes: DEFAULT_CATALOG_MOSAIC_TILE_BYTES,
+            ticks_cache: Mutex::new(DiscoveredTicksCache::default()),
         };
         if req.compare != CatalogMosaicCompareMode::Single {
             let _ = mosaic.apply_edit(CatalogMosaicEdit::SetCompareMode(req.compare));
@@ -454,7 +514,19 @@ impl CatalogTemporalMosaic {
         self.debouncer.take_elapsed_settle(now)
     }
 
+    fn invalidate_discovered_ticks_cache(&mut self) {
+        lock_unpoisoned(&self.ticks_cache).dirty = true;
+    }
+
+    fn invalidate_discovered_ticks_if_fallback(&mut self) {
+        let mut cache = lock_unpoisoned(&self.ticks_cache);
+        if cache.used_fallback || cache.ticks.is_empty() {
+            cache.dirty = true;
+        }
+    }
+
     fn refresh_cascade_for_last_viewport(&mut self) {
+        let was_too_coarse = self.is_too_coarse();
         let decision = plan_catalog_cascade(
             &self.lens,
             self.band_math_style.qa_mask_enabled(),
@@ -462,12 +534,16 @@ impl CatalogTemporalMosaic {
             self.visible_mgrs.clone(),
         );
         self.last_decision = decision.clone();
+        if was_too_coarse != self.is_too_coarse() {
+            self.invalidate_discovered_ticks_cache();
+        }
         match decision {
             CatalogCascadeDecision::TooCoarse { .. } => {
                 self.active_stream_kind = None;
                 self.planned_epoch_a.clear();
                 self.planned_epoch_b.clear();
                 self.debouncer.clear_pending_settle();
+                self.invalidate_discovered_ticks_if_fallback();
             }
             CatalogCascadeDecision::Stream { kind, .. } => {
                 self.active_stream_kind = Some(kind);
@@ -687,6 +763,7 @@ impl CatalogTemporalMosaic {
         height_px: u32,
         now: Instant,
     ) -> bool {
+        let was_too_coarse = self.is_too_coarse();
         let visible_mgrs =
             visible_mgrs_tiles_for_camera(camera, frustum, viewport_mpp, width_px, height_px);
         let decision = plan_catalog_cascade(
@@ -701,18 +778,26 @@ impl CatalogTemporalMosaic {
         let (clat, clon) = camera.center();
         let settled = match &decision {
             CatalogCascadeDecision::TooCoarse { .. } => {
+                let mgrs_changed = !self.visible_mgrs.is_empty();
                 self.visible_mgrs.clear();
                 self.viewport_bbox = None;
                 self.active_stream_kind = None;
                 self.planned_epoch_a.clear();
                 self.planned_epoch_b.clear();
                 self.debouncer.clear_pending_settle();
+                if !was_too_coarse || mgrs_changed {
+                    self.invalidate_discovered_ticks_cache();
+                }
                 false
             }
             CatalogCascadeDecision::Stream { kind, visible_mgrs } => {
+                let mgrs_changed = self.visible_mgrs != *visible_mgrs;
                 self.visible_mgrs = visible_mgrs.clone();
                 self.viewport_bbox = viewport_geo_bbox_for_camera(camera, width_px, height_px);
                 self.active_stream_kind = Some(kind.clone());
+                if was_too_coarse || mgrs_changed {
+                    self.invalidate_discovered_ticks_cache();
+                }
                 self.recompute_planned_scenes();
                 self.debouncer.observe_and_check_settled(
                     clat,
@@ -938,6 +1023,7 @@ impl CatalogTemporalMosaic {
         let next_a = date_a.map(build_for_date).unwrap_or_default();
         self.planned_epoch_b = next_b;
         self.planned_epoch_a = next_a;
+        self.invalidate_discovered_ticks_if_fallback();
     }
 
     /// Cancel stale in-flight discovery/hydration/scene-open work and emit the
@@ -976,12 +1062,14 @@ impl CatalogTemporalMosaic {
             priority1: p1_pages,
             priority2: p2_pages,
         } = self.needed_discover_keys_tiered();
-        let mut needed_page_set: HashSet<(String, YearMonth)> = p1_pages.iter().cloned().collect();
+        let p1_page_set: HashSet<(String, YearMonth)> = p1_pages.iter().cloned().collect();
+        let mut needed_page_set = p1_page_set.clone();
         if allow_network {
             needed_page_set.extend(p2_pages.iter().cloned());
         }
         self.in_flight_discover.retain(|key, entry| {
             if needed_page_set.contains(key) {
+                entry.priority1 = p1_page_set.contains(key);
                 true
             } else {
                 entry.cancel.cancel();
@@ -1049,6 +1137,7 @@ impl CatalogTemporalMosaic {
             self.in_flight_discover.insert(
                 key,
                 InFlightDiscover {
+                    priority1: true,
                     revalidate,
                     cancel: cancel.clone(),
                 },
@@ -1081,6 +1170,7 @@ impl CatalogTemporalMosaic {
                 self.in_flight_discover.insert(
                     key,
                     InFlightDiscover {
+                        priority1: false,
                         revalidate,
                         cancel: cancel.clone(),
                     },
@@ -1332,6 +1422,7 @@ impl CatalogTemporalMosaic {
                 self.offline_missed_discover_pages.remove(&key);
                 self.last_error = None;
                 self.discover_cache.insert(key, page, now, now_unix_secs);
+                self.invalidate_discovered_ticks_cache();
                 self.recompute_planned_scenes();
                 true
             }
@@ -1534,6 +1625,7 @@ impl CatalogTemporalMosaic {
             kind: stream_kind,
             visible_mgrs,
         };
+        self.invalidate_discovered_ticks_cache();
         self.recompute_planned_scenes();
     }
 
@@ -1564,6 +1656,7 @@ impl CatalogTemporalMosaic {
         } else {
             self.planned_epoch_b.push(planned);
         }
+        self.invalidate_discovered_ticks_cache();
         let pinned = self.active_planned_key_set();
         let cancel = CancelToken::new();
         let _ = self.slots.begin_load(key.clone(), 1, &cancel);
@@ -1623,6 +1716,15 @@ impl CatalogTemporalMosaic {
         self.observed_tile_bytes.max(1)
     }
 
+    /// Effective logical band multiplier for the currently active stream kind
+    /// (including QA when enabled).
+    pub(in crate::layers) fn active_band_weight(&self) -> usize {
+        self.active_stream_kind.as_ref().map_or(1, |k| {
+            k.logical_band_weight(self.band_math_style.qa_mask_enabled())
+                .max(1)
+        })
+    }
+
     /// Band-scaled single logical pyramid VRAM appetite weight so multi-MGRS
     /// mosaics scale fairly with active band count without starving the
     /// planetary basemap.
@@ -1630,10 +1732,8 @@ impl CatalogTemporalMosaic {
         if self.is_too_coarse() {
             return 0;
         }
-        let bands = self.active_stream_kind.as_ref().map_or(1, |k| {
-            k.logical_band_weight(self.band_math_style.qa_mask_enabled())
-        });
-        ((self.observed_tile_bytes as u64).saturating_mul(bands.max(1) as u64)).max(1024)
+        let bands = self.active_band_weight();
+        ((self.observed_tile_bytes as u64).saturating_mul(bands as u64)).max(1024)
     }
 
     pub(in crate::layers) fn source_pixel_size_m(&self) -> Option<(f64, f64)> {
@@ -1652,6 +1752,7 @@ impl CatalogTemporalMosaic {
         self.planned_epoch_b.clear();
         self.deactivated_streams.clear();
         self.was_visible.clear();
+        self.invalidate_discovered_ticks_cache();
         for (_, slot) in self.slots.ready_iter_mut() {
             slot.content.clear_wanted();
         }
@@ -1738,14 +1839,94 @@ impl CatalogTemporalMosaic {
         self.in_flight_hydrate_ids.clear();
     }
 
-    /// Aggregate sorted unique `(UtcDate, Option<f32> cloud_cover)` acquisition
-    /// ticks discovered for the visible MGRS tiles (returning empty when
-    /// `too_coarse` so stale ticks from a previously visited region never leak
-    /// onto the Timeline). On dates with multiple acquisitions, retains the
-    /// clearest (minimum finite) cloud cover percentage.
-    pub(in crate::layers) fn discovered_ticks(&self) -> Vec<(UtcDate, Option<f32>)> {
+    /// Count blocking Priority-1 discovery pages (active date/viewport with no
+    /// cached page yet). Excludes Priority-2 timeline prefetch and background
+    /// stale-while-revalidate refreshes so the loading badge never gets stuck.
+    fn discovering_p1_blocking_count(&self) -> usize {
+        self.in_flight_discover
+            .values()
+            .filter(|entry| entry.priority1 && !entry.revalidate)
+            .count()
+    }
+
+    /// Count non-blocking background discovery pages (Priority-2 timeline
+    /// enrichment and stale-while-revalidate refreshes).
+    fn discovering_background_count(&self) -> usize {
+        self.in_flight_discover
+            .values()
+            .filter(|entry| !entry.priority1 || entry.revalidate)
+            .count()
+    }
+
+    /// Count depth-0 (topmost visible MGRS tile) primary hydrations and scene
+    /// opens currently in flight (plus queued `Unloaded` depth-0 scenes while
+    /// `allow_network` is `true` and not `OfflineMiss`/`Failed` so newly
+    /// visible tiles never briefly flash `"Ready"` during debounce/open-queue
+    /// wait) across the active epoch(s).
+    fn primary_hydrating_and_loading_counts(&self, allow_network: bool) -> (usize, usize) {
+        let mut primary_hydrate_ids: HashSet<&str> = HashSet::new();
+        let mut primary_loading_keys: HashSet<&CatalogSceneSlotKey> = HashSet::new();
+        let epochs: [&[PlannedCatalogScene]; 2] = if self.has_active_comparison() {
+            [&self.planned_epoch_b, &self.planned_epoch_a]
+        } else {
+            [&self.planned_epoch_b, &[]]
+        };
+        for planned in epochs {
+            let mut seen_tiles: HashSet<&str> = HashSet::new();
+            for scene in planned.iter().rev() {
+                let is_primary = match scene.provenance.mgrs_tile.as_deref() {
+                    Some(tile) => seen_tiles.insert(tile),
+                    None => true,
+                };
+                if !is_primary {
+                    continue;
+                }
+                if self.in_flight_hydrate_ids.contains(&scene.key.item_id) {
+                    primary_hydrate_ids.insert(scene.key.item_id.as_str());
+                }
+                if self.slots.is_loading(&scene.key)
+                    || (allow_network
+                        && self.slots.is_unloaded(&scene.key)
+                        && !self.offline_missed_scene_keys.contains(&scene.key)
+                        && !self.offline_missed_hydrate_ids.contains(&scene.key.item_id)
+                        && !self.failed_hydrate_ids.contains(&scene.key.item_id))
+                {
+                    primary_loading_keys.insert(&scene.key);
+                }
+            }
+        }
+        (primary_hydrate_ids.len(), primary_loading_keys.len())
+    }
+
+    /// Total in-flight catalog async operations (P1 + P2/SWR discovery pages +
+    /// hydration batches + scene opens) for unified network telemetry.
+    pub(in crate::layers) fn active_network_ops(&self) -> usize {
+        self.in_flight_discover.len() + self.in_flight_hydrate.len() + self.slots.in_flight_count()
+    }
+
+    /// Maximum stacked ready scene depth on any single MGRS tile across the
+    /// active epoch(s), used to size `per_slot_tile_cap` fairly without
+    /// penalizing spatially non-overlapping MGRS tiles.
+    pub(in crate::layers) fn max_ready_overlap_depth(&self) -> usize {
+        let mut counts: HashMap<Option<&str>, usize> = HashMap::new();
+        for (_, slot) in self.ready_epoch_b_iter() {
+            *counts
+                .entry(slot.provenance.mgrs_tile.as_deref())
+                .or_insert(0) += 1;
+        }
+        if self.has_active_comparison() {
+            for (_, slot) in self.ready_epoch_a_iter() {
+                *counts
+                    .entry(slot.provenance.mgrs_tile.as_deref())
+                    .or_insert(0) += 1;
+            }
+        }
+        counts.values().copied().max().unwrap_or(1).max(1)
+    }
+
+    fn compute_discovered_ticks_uncached(&self) -> (Vec<(UtcDate, Option<f32>)>, bool) {
         if self.is_too_coarse() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         fn record(by_date: &mut BTreeMap<UtcDate, Option<f32>>, date: UtcDate, cloud: Option<f32>) {
             let finite_cloud = cloud.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 100.0));
@@ -1775,7 +1956,8 @@ impl CatalogTemporalMosaic {
         }
         // If visible MGRS tiles have no cached pages yet (e.g., mid-pan),
         // fall back to planned scene provenance so ticks stay informative.
-        if !matched_visible || by_date.is_empty() {
+        let used_fallback = !matched_visible || by_date.is_empty();
+        if used_fallback {
             for planned in self
                 .planned_epoch_b
                 .iter()
@@ -1792,7 +1974,65 @@ impl CatalogTemporalMosaic {
                 }
             }
         }
-        by_date.into_iter().collect()
+        (by_date.into_iter().collect(), used_fallback)
+    }
+
+    fn compute_ticks_digest(ticks: &[(UtcDate, Option<f32>)]) -> u64 {
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix_bytes(&mut digest, &(ticks.len() as u64).to_le_bytes());
+        for &(date, cloud) in ticks {
+            mix_bytes(&mut digest, &date.days_since_epoch().to_le_bytes());
+            let cloud_tag: u64 = match cloud {
+                Some(c) => (1u64 << 32) | u64::from(if c == 0.0 { 0.0_f32 } else { c }.to_bits()),
+                None => 0,
+            };
+            mix_bytes(&mut digest, &cloud_tag.to_le_bytes());
+        }
+        digest
+    }
+
+    fn refresh_discovered_ticks_cache(&self, cache: &mut DiscoveredTicksCache) {
+        if !cache.dirty {
+            return;
+        }
+        let (ticks, used_fallback) = self.compute_discovered_ticks_uncached();
+        let digest = Self::compute_ticks_digest(&ticks);
+        cache.ticks = ticks;
+        cache.digest = digest;
+        cache.used_fallback = used_fallback;
+        cache.dirty = false;
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+    }
+
+    /// Aggregate sorted unique `(UtcDate, Option<f32> cloud_cover)` acquisition
+    /// ticks discovered for the visible MGRS tiles (returning empty when
+    /// `too_coarse` so stale ticks from a previously visited region never leak
+    /// onto the Timeline). Cached with a dirty flag so repeated calls across a
+    /// frame do not rescan `discover_cache`.
+    pub(in crate::layers) fn discovered_ticks(&self) -> Vec<(UtcDate, Option<f32>)> {
+        let mut cache = lock_unpoisoned(&self.ticks_cache);
+        self.refresh_discovered_ticks_cache(&mut cache);
+        cache.ticks.clone()
+    }
+
+    fn discovered_ticks_digest(&self) -> u64 {
+        let mut cache = lock_unpoisoned(&self.ticks_cache);
+        self.refresh_discovered_ticks_cache(&mut cache);
+        cache.digest
+    }
+
+    #[cfg(test)]
+    pub(super) fn discovered_ticks_recompute_count(&self) -> u64 {
+        lock_unpoisoned(&self.ticks_cache).recompute_count
     }
 
     /// Acquisition date of the winning (clearest, highest-priority) scene in
@@ -1827,7 +2067,7 @@ impl CatalogTemporalMosaic {
     /// active SCL cloud masking).
     fn has_no_clear_imagery(&self) -> bool {
         if self.is_too_coarse()
-            || !self.in_flight_discover.is_empty()
+            || self.discovering_p1_blocking_count() > 0
             || !self.in_flight_hydrate_ids.is_empty()
             || self.slots.in_flight_count() > 0
             || self.slots.failed_count() > 0
@@ -1870,7 +2110,16 @@ impl CatalogTemporalMosaic {
         Some((first, last))
     }
 
+    #[cfg(test)]
     pub(in crate::layers) fn frame_snapshot(&self) -> CatalogMosaicFrameSnapshot {
+        self.frame_snapshot_with_network(false, self.clock_snapshot.auto_stream_paused())
+    }
+
+    pub(in crate::layers) fn frame_snapshot_with_network(
+        &self,
+        is_offline: bool,
+        auto_stream_paused: bool,
+    ) -> CatalogMosaicFrameSnapshot {
         let (too_coarse, visible_mgrs_count) = match &self.last_decision {
             CatalogCascadeDecision::TooCoarse {
                 visible_mgrs_count, ..
@@ -1880,37 +2129,21 @@ impl CatalogTemporalMosaic {
         let has_qa = self
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
-        let discovered_ticks = self.discovered_ticks();
-        let mut discovered_ticks_digest: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        mix_bytes(
-            &mut discovered_ticks_digest,
-            &(discovered_ticks.len() as u64).to_le_bytes(),
-        );
-        for &(date, cloud) in &discovered_ticks {
-            mix_bytes(
-                &mut discovered_ticks_digest,
-                &date.days_since_epoch().to_le_bytes(),
-            );
-            let cloud_tag: u64 = match cloud {
-                Some(c) => (1u64 << 32) | u64::from(if c == 0.0 { 0.0_f32 } else { c }.to_bits()),
-                None => 0,
-            };
-            mix_bytes(&mut discovered_ticks_digest, &cloud_tag.to_le_bytes());
-        }
+        let discovered_ticks_digest = self.discovered_ticks_digest();
+        let allow_network = !is_offline && !auto_stream_paused;
+        let (primary_hydrating_items, primary_loading_scenes) =
+            self.primary_hydrating_and_loading_counts(allow_network);
         CatalogMosaicFrameSnapshot {
             too_coarse,
             active_stream_kind: self.active_stream_kind.clone(),
             visible_mgrs_count,
             visible_open_scenes: self.visible_open_scenes(),
             loading_scenes: self.slots.in_flight_count(),
-            discovering_pages: self.in_flight_discover.len(),
+            primary_loading_scenes,
+            discovering_pages: self.discovering_p1_blocking_count(),
+            background_discovering_pages: self.discovering_background_count(),
             hydrating_items: self.in_flight_hydrate_ids.len(),
+            primary_hydrating_items,
             failed_scenes: self.slots.failed_count(),
             active_stream_count: self.active_stream_count(),
             has_qa,
@@ -1921,10 +2154,21 @@ impl CatalogTemporalMosaic {
             discovered_ticks_digest,
             winning_center_date: self.winning_center_date(),
             no_clear_imagery: self.has_no_clear_imagery(),
+            is_offline,
+            auto_stream_paused,
         }
     }
 
+    #[cfg(test)]
     pub(in crate::layers) fn to_summary(&self) -> CatalogMosaicSummary {
+        self.to_summary_with_network(false, self.clock_snapshot.auto_stream_paused())
+    }
+
+    pub(in crate::layers) fn to_summary_with_network(
+        &self,
+        is_offline: bool,
+        auto_stream_paused: bool,
+    ) -> CatalogMosaicSummary {
         let (too_coarse, required_mpp, visible_mgrs_count, max_tiles) = match &self.last_decision {
             CatalogCascadeDecision::TooCoarse {
                 visible_mgrs_count,
@@ -1957,6 +2201,9 @@ impl CatalogTemporalMosaic {
         let discovered_ticks = self.discovered_ticks();
         let winning_center_date = self.winning_center_date();
         let no_clear_imagery = self.has_no_clear_imagery();
+        let allow_network = !is_offline && !auto_stream_paused;
+        let (primary_hydrating_items, primary_loading_scenes) =
+            self.primary_hydrating_and_loading_counts(allow_network);
         CatalogMosaicSummary {
             sensor_profile_id: self.sensor_profile_id.clone(),
             lens: self.lens.clone(),
@@ -1968,8 +2215,11 @@ impl CatalogTemporalMosaic {
             max_tiles,
             visible_open_scenes,
             loading_scenes,
-            discovering_pages: self.in_flight_discover.len(),
+            primary_loading_scenes,
+            discovering_pages: self.discovering_p1_blocking_count(),
+            background_discovering_pages: self.discovering_background_count(),
             hydrating_items: self.in_flight_hydrate_ids.len(),
+            primary_hydrating_items,
             failed_scenes,
             max_cloud_cover: self.max_cloud_cover,
             compare: self.compare,
@@ -1986,6 +2236,8 @@ impl CatalogTemporalMosaic {
             diff_stretch_min: self.diff_style.stretch_min,
             diff_stretch_max: self.diff_style.stretch_max,
             last_error: self.last_error.clone(),
+            is_offline,
+            auto_stream_paused,
         }
     }
 }
