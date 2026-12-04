@@ -205,6 +205,12 @@ impl SavedLayerEntry {
         })
     }
 
+    /// Return `true` for time-series / temporal raster entries (`Timeline` or
+    /// live `CatalogMosaic`) synced to `SceneClock`.
+    pub(crate) const fn is_temporal(&self) -> bool {
+        matches!(self, Self::Timeline(_) | Self::CatalogMosaic(_))
+    }
+
     /// Return the stable persisted layer ID, if assigned.
     pub(crate) fn id(&self) -> Option<&str> {
         match self {

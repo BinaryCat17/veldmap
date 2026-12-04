@@ -122,7 +122,15 @@ pub(super) fn catalog_mosaic_calm_status(
     } else if cm.is_primary_loading() || tiles_in_flight {
         ("Streaming 10 m Sentinel-2…".to_owned(), telemetry, false)
     } else if cm.no_clear_imagery {
-        ("No clear imagery on this date".to_owned(), telemetry, true)
+        let msg = if cm.temporal_mode.is_single_pass()
+            && cm.visible_open_scenes == 0
+            && cm.winning_center_date.is_none()
+        {
+            "No pass on this date"
+        } else {
+            "No clear imagery on this date"
+        };
+        (msg.to_owned(), telemetry, true)
     } else if cm.visible_open_scenes > 0 {
         ("Ready · 10 m Sentinel-2".to_owned(), telemetry, false)
     } else if cm.last_error.is_some() || cm.failed_scenes > 0 {

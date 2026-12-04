@@ -12,8 +12,9 @@ use crate::url::{split_url_query_fragment, strip_http_scheme};
 /// Element84 AWS Earth Search v1 public zero-auth STAC API endpoint.
 const AWS_EARTH_SEARCH_V1_ENDPOINT: &str = "https://earth-search.aws.element84.com/v1";
 
-/// Sentinel-2 L2A Cloud-Optimized GeoTIFF collection ID on AWS Earth Search.
-const COLLECTION_SENTINEL2_L2A: &str = "sentinel-2-l2a";
+/// Harmonized Sentinel-2 Collection-1 L2A Cloud-Optimized GeoTIFF collection ID
+/// on AWS Earth Search.
+const COLLECTION_SENTINEL2_L2A: &str = "sentinel-2-c1-l2a";
 
 /// Copernicus DEM GLO-30 Cloud-Optimized GeoTIFF collection ID on AWS Earth Search.
 const COLLECTION_COP_DEM_GLO30: &str = "cop-dem-glo-30";
@@ -417,6 +418,12 @@ pub struct StacItem {
     pub cloud_cover: Option<f32>,
     /// Optional Sentinel-2 `properties["s2:nodata_pixel_percentage"]` (`0..=100`).
     pub nodata_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:snow_ice_percentage"]` (`0..=100`).
+    pub snow_ice_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:thin_cirrus_percentage"]` (`0..=100`).
+    pub thin_cirrus_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:cloud_shadow_percentage"]` (`0..=100`).
+    pub cloud_shadow_percentage: Option<f32>,
     pub platform: Option<String>,
     pub mgrs_tile: Option<String>,
     pub processing_level: Option<String>,

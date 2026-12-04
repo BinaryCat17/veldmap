@@ -25,6 +25,7 @@ const OP_MIN: u32 = 12u;
 const OP_MAX: u32 = 13u;
 const OP_CLAMP: u32 = 14u;
 const OP_POW: u32 = 15u;
+const OP_NDIFF: u32 = 16u;
 
 const EXPR_DIV_EPS: f32 = 1e-6;
 const INV_LOG2_10: f32 = 0.3010299956639812;
@@ -231,6 +232,14 @@ fn eval_band_expr(
                 } else {
                     r = pow(a, b);
                 }
+            } else if opcode == OP_NDIFF {
+                let a_pos = max(a, 0.0);
+                let b_pos = max(b, 0.0);
+                let denom = a_pos + b_pos;
+                if denom < EXPR_DIV_EPS {
+                    return ScalarEval(0.0, false);
+                }
+                r = (a_pos - b_pos) / denom;
             } else {
                 return ScalarEval(0.0, false);
             }

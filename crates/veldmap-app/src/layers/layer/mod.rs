@@ -22,7 +22,7 @@ use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAsse
 use super::band_math::{BandMathBand, BandMathLayerData, BandMathOperand, BandMathStyle};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
 use super::local_lens::{LocalLensSpec, LocalLensState};
-use super::mosaic::{CatalogMosaicOpenRequest, CatalogTemporalMosaic, VISUAL_MAX_MPP};
+use super::mosaic::{CatalogMosaicOpenRequest, CatalogTemporalMosaic, VISUAL_EXIT_MPP};
 use super::prefetch::RemotePrefetcher;
 #[cfg(test)]
 use super::scene_content::SceneContent;
@@ -844,8 +844,8 @@ impl OverlayLayer {
                     && viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP
                     && dm.visible_open_count() > 0
             }
-            LayerKind::CatalogMosaic(_) => {
-                viewport_mpp.is_finite() && viewport_mpp <= VISUAL_MAX_MPP
+            LayerKind::CatalogMosaic(cm) => {
+                !cm.is_too_coarse() && viewport_mpp.is_finite() && viewport_mpp <= VISUAL_EXIT_MPP
             }
         }
     }

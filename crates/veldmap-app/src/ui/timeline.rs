@@ -13,7 +13,9 @@ use veldmap_core::clock::{
     days_in_month,
 };
 
-use crate::layers::{LayerId, LayerSummary, LayerSummaryKind, find_primary_temporal_layer};
+use crate::layers::{
+    DiscoveredTick, LayerId, LayerSummary, LayerSummaryKind, find_primary_temporal_layer,
+};
 use crate::storage::settings::BasemapSelection;
 
 use super::layers::catalog_mosaic::format_catalog_mosaic_status;
@@ -318,7 +320,7 @@ impl Default for TimelineState {
             last_composite_window_days: DEFAULT_COMPOSITE_WINDOW_DAYS,
             date_input: String::new(),
             date_input_error: None,
-            picker_year: 2024,
+            picker_year: UtcDate::today_utc().year(),
             custom_start_input: String::new(),
             custom_end_input: String::new(),
             custom_range_error: None,
@@ -344,9 +346,9 @@ impl TimelineState {
 pub(crate) struct TimelineContext {
     /// Active source kind driving adaptive Timeline UI and archive bounds.
     pub(crate) source_kind: TimelineSourceKind,
-    /// Sorted unique `(date, min_cloud_cover)` acquisition ticks across active
-    /// `CatalogMosaic` / `Timeline` layers.
-    pub(crate) ticks: Vec<(UtcDate, Option<f32>)>,
+    /// Sorted unique acquisition ticks across active `CatalogMosaic` /
+    /// `Timeline` layers (with cloud cover, snow/ice %, and eligibility).
+    pub(crate) ticks: Vec<DiscoveredTick>,
     /// Primary temporal layer `(layer_id, is_catalog)` controlled by the
     /// timeline (preferring the topmost visible `CatalogMosaic`/`Timeline`
     /// before hidden fallbacks).
@@ -367,17 +369,35 @@ pub(crate) struct TimelineContext {
 
 /// Project a [`TimelineContext`] from the read-only layer summaries slice.
 pub(crate) fn project_timeline_context(layers: &[LayerSummary]) -> TimelineContext {
-    let mut by_date: BTreeMap<UtcDate, Option<f32>> = BTreeMap::new();
-    let mut record = |date: UtcDate, cloud: Option<f32>| {
-        let finite = cloud.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 100.0));
+    let mut by_date: BTreeMap<UtcDate, DiscoveredTick> = BTreeMap::new();
+    let mut record = |tick: DiscoveredTick| {
+        let finite_cloud = tick
+            .cloud_cover
+            .filter(|c| c.is_finite())
+            .map(|c| c.clamp(0.0, 100.0));
+        let finite_snow = tick
+            .snow_ice_percentage
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(0.0, 100.0));
+        let normalized = DiscoveredTick {
+            date: tick.date,
+            cloud_cover: finite_cloud,
+            snow_ice_percentage: finite_snow,
+            eligible: tick.eligible,
+        };
         by_date
-            .entry(date)
-            .and_modify(|existing| match (*existing, finite) {
-                (Some(cur), Some(next)) if next < cur => *existing = Some(next),
-                (None, Some(next)) => *existing = Some(next),
-                _ => {}
+            .entry(tick.date)
+            .and_modify(|existing| match (existing.cloud_cover, finite_cloud) {
+                (Some(cur), Some(next)) if next < cur => *existing = normalized,
+                (None, Some(_)) => *existing = normalized,
+                _ => {
+                    existing.eligible |= normalized.eligible;
+                    if existing.snow_ice_percentage.is_none() {
+                        existing.snow_ice_percentage = finite_snow;
+                    }
+                }
             })
-            .or_insert(finite);
+            .or_insert(normalized);
     };
 
     let mut local_min: Option<UtcDate> = None;
@@ -385,17 +405,22 @@ pub(crate) fn project_timeline_context(layers: &[LayerSummary]) -> TimelineConte
     for layer in layers {
         match &layer.kind {
             LayerSummaryKind::CatalogMosaic(cm) => {
-                // Never project stale ticks from a previously visited region while too_coarse.
-                if !cm.too_coarse {
-                    for &(date, cc) in &cm.discovered_ticks {
-                        record(date, cc);
-                    }
+                // `CatalogTemporalMosaic::discovered_ticks()` already retains center-tile
+                // ticks through regional zoom-out (`<= 1,000 m/px`) and returns empty at
+                // orbital zoom so stale cross-region ticks never leak onto the Timeline.
+                for &tick in &cm.discovered_ticks {
+                    record(tick);
                 }
             }
             LayerSummaryKind::Timeline(tl) => {
+                let max_cc = tl.max_cloud_cover.unwrap_or(100.0).clamp(0.0, 100.0);
                 for ep in &tl.epochs {
                     if let Some(date) = UtcDate::parse_iso(&ep.date_label) {
-                        record(date, ep.cloud_cover);
+                        let eligible = ep
+                            .cloud_cover
+                            .filter(|c| c.is_finite())
+                            .is_none_or(|c| c.clamp(0.0, 100.0) <= max_cc + 1e-4);
+                        record(DiscoveredTick::new(date, ep.cloud_cover, None, eligible));
                         local_min = Some(local_min.map_or(date, |cur| cur.min(date)));
                         local_max = Some(local_max.map_or(date, |cur| cur.max(date)));
                     }
@@ -414,7 +439,7 @@ pub(crate) fn project_timeline_context(layers: &[LayerSummary]) -> TimelineConte
 
     let mut ctx = TimelineContext {
         source_kind,
-        ticks: by_date.into_iter().collect(),
+        ticks: by_date.into_values().collect(),
         active_temporal_layer: primary_temporal
             .map(|l| (l.id, matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))),
         local_date_bounds: local_min.zip(local_max),
@@ -483,10 +508,8 @@ pub(crate) fn collect_unique_acquisition_dates(layers: &[LayerSummary]) -> Vec<U
     for layer in layers {
         match &layer.kind {
             LayerSummaryKind::CatalogMosaic(cm) => {
-                if !cm.too_coarse {
-                    for &(date, _) in &cm.discovered_ticks {
-                        dates.insert(date);
-                    }
+                for tick in &cm.discovered_ticks {
+                    dates.insert(tick.date);
                 }
             }
             LayerSummaryKind::Timeline(tl) => {
@@ -608,17 +631,17 @@ fn pick_date_in_month(
     month: u8,
     archive_min: UtcDate,
     archive_max: UtcDate,
-    ticks: &[(UtcDate, Option<f32>)],
+    ticks: &[DiscoveredTick],
 ) -> UtcDate {
     let best_tick = ticks
         .iter()
-        .filter(|&&(d, _)| d.year() == year && d.month() == month)
-        .min_by(|&&(da, ca), &&(db, cb)| {
-            let ca_v = ca.unwrap_or(50.0);
-            let cb_v = cb.unwrap_or(50.0);
-            ca_v.total_cmp(&cb_v).then_with(|| db.cmp(&da))
+        .filter(|t| t.date.year() == year && t.date.month() == month)
+        .min_by(|a, b| {
+            let ca_v = a.cloud_cover.unwrap_or(50.0);
+            let cb_v = b.cloud_cover.unwrap_or(50.0);
+            ca_v.total_cmp(&cb_v).then_with(|| b.date.cmp(&a.date))
         })
-        .map(|&(d, _)| d);
+        .map(|t| t.date);
     if let Some(d) = best_tick {
         return d.clamp(archive_min, archive_max);
     }
@@ -646,7 +669,7 @@ fn show_date_period_popover(
     archive_max: UtcDate,
     range_min: UtcDate,
     range_max: UtcDate,
-    ticks: &[(UtcDate, Option<f32>)],
+    ticks: &[DiscoveredTick],
     state: &mut TimelineState,
     actions: &mut Vec<TimelineAction>,
 ) {
@@ -964,7 +987,7 @@ fn show_tick_track(
     archive_max: UtcDate,
     range_min: UtcDate,
     range_max: UtcDate,
-    ticks: &[(UtcDate, Option<f32>)],
+    ticks: &[DiscoveredTick],
     date_picker_popup_id: egui::Id,
     state: &mut TimelineState,
     actions: &mut Vec<TimelineAction>,
@@ -1045,15 +1068,15 @@ fn show_tick_track(
             );
         }
 
-        let mut hovered_tick: Option<(UtcDate, Option<f32>)> = None;
+        let mut hovered_tick: Option<DiscoveredTick> = None;
         let hover_pos = resp.hover_pos();
         let mut best_hover_dist = 7.0_f32;
-        for &(date, cloud_cover) in ticks {
-            if date < range_min || date > range_max {
+        for &tick in ticks {
+            if tick.date < range_min || tick.date > range_max {
                 continue;
             }
-            let x = date_to_track_x(date, range_min, span_days, track_rect);
-            let color = tick_cloud_color(cloud_cover);
+            let x = date_to_track_x(tick.date, range_min, span_days, track_rect);
+            let color = tick_cloud_color(tick.cloud_cover);
             let tick_rect =
                 egui::Rect::from_center_size(egui::pos2(x, rail_y), egui::vec2(3.0, 11.0));
             painter.rect_filled(tick_rect, 1.0, color);
@@ -1061,7 +1084,7 @@ fn show_tick_track(
                 let d = (hp.x - x).abs();
                 if d < best_hover_dist {
                     best_hover_dist = d;
-                    hovered_tick = Some((date, cloud_cover));
+                    hovered_tick = Some(tick);
                 }
             }
         }
@@ -1151,11 +1174,17 @@ fn show_tick_track(
         } else {
             "click to jump"
         };
-        let tip = if let Some((d, cc)) = hovered_tick {
-            match cc {
-                Some(pct) => format!("{} · {pct:.0}% cloud ({click_hint})", d.format_iso()),
-                None => format!("{} ({click_hint})", d.format_iso()),
+        let tip = if let Some(tick) = hovered_tick {
+            let mut parts = vec![tick.date.format_iso()];
+            if let Some(pct) = tick.cloud_cover {
+                parts.push(format!("{pct:.0}% cloud"));
             }
+            if let Some(snow) = tick.snow_ice_percentage
+                && snow >= 5.0
+            {
+                parts.push(format!("{snow:.0}% snow"));
+            }
+            format!("{} ({click_hint})", parts.join(" · "))
         } else {
             format!(
                 "Scrub {} UTC date ({} .. {})",
@@ -1177,11 +1206,11 @@ fn show_tick_track(
         {
             let snapped = ticks
                 .iter()
-                .filter(|&&(d, _)| d >= range_min && d <= range_max)
-                .map(|&(d, _)| {
+                .filter(|t| t.date >= range_min && t.date <= range_max)
+                .map(|t| {
                     (
-                        d,
-                        (date_to_track_x(d, range_min, span_days, track_rect) - pos.x).abs(),
+                        t.date,
+                        (date_to_track_x(t.date, range_min, span_days, track_rect) - pos.x).abs(),
                     )
                 })
                 .filter(|&(_, dist)| dist <= 7.0)
@@ -1343,9 +1372,9 @@ pub(crate) fn show_timeline(
                             let cf_btn_resp = ui
                                 .add(egui::Button::new(cf_text).selected(!is_single).small())
                                 .on_hover_text(if is_single {
-                                    "Activate centered Cloud-Free Composite (click again to change 7d / 14d / 30d window)"
+                                    "Activate trailing Cloud-Free Composite (click again to change 7d / 14d / 30d window)"
                                 } else {
-                                    "Centered Cloud-Free Composite active (click to pick 7d / 14d / 30d window)"
+                                    "Trailing Cloud-Free Composite active (click to pick 7d / 14d / 30d window)"
                                 });
                             if cf_btn_resp.clicked() {
                                 if is_single {
@@ -1647,10 +1676,11 @@ pub(crate) fn show_timeline(
                         });
                     }
 
-                    // Track Row: clear hint + [Zoom in] CTA when CatalogMosaic is `too_coarse`
-                    // (never showing stale ticks from a previously visited region).
+                    // Track Row: clear hint + [Zoom in] CTA only when orbital-coarse
+                    // (zero center-tile ticks); regional zoom-out keeps Timeline ticks alive.
                     if is_catalog
                         && inputs.context.too_coarse
+                        && inputs.context.ticks.is_empty()
                         && let Some((layer_id, true)) = inputs.context.active_temporal_layer
                     {
                         ui.horizontal(|ui| {

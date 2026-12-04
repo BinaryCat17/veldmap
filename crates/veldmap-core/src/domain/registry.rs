@@ -235,7 +235,7 @@ pub fn builtin_sensor_profiles() -> Vec<SensorProfile> {
             id: s("sentinel-2-l2a"),
             name: s("Sentinel-2 L2A (Earth Search)"),
             short_name: s("S2 L2A"),
-            collection_id: Some(s("sentinel-2-l2a")),
+            collection_id: Some(s("sentinel-2-c1-l2a")),
             endpoint_url: Some(s("https://earth-search.aws.element84.com/v1")),
             default_gsd_m: Some(10.0),
             crs_hint: Some(s("MGRS UTM (Live STAC)")),
@@ -670,7 +670,9 @@ pub fn find_sensor_profile(id: &str) -> Option<SensorProfile> {
         .cloned()
 }
 
-/// Look up a built-in [`SensorProfile`] by STAC collection ID (case-insensitive).
+/// Look up a built-in [`SensorProfile`] by STAC collection ID or canonical
+/// profile ID (case-insensitive, so both `"sentinel-2-c1-l2a"` and legacy
+/// `"sentinel-2-l2a"` resolve to the Sentinel-2 L2A profile).
 #[must_use]
 pub fn find_sensor_profile_by_collection(collection: &str) -> Option<SensorProfile> {
     builtin_sensor_profiles_ref()
@@ -679,6 +681,7 @@ pub fn find_sensor_profile_by_collection(collection: &str) -> Option<SensorProfi
             p.collection_id
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(collection))
+                || p.id.eq_ignore_ascii_case(collection)
         })
         .cloned()
 }

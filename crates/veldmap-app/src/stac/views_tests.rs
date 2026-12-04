@@ -29,6 +29,9 @@ fn build_item_view_generates_seven_stac_recipes_badges_and_scl_detection() {
         datetime: Some("2024-08-01T10:15:00Z".to_owned()),
         cloud_cover: Some(2.5),
         nodata_percentage: None,
+        snow_ice_percentage: None,
+        thin_cirrus_percentage: None,
+        cloud_shadow_percentage: None,
         platform: Some("sentinel-2b".to_owned()),
         processing_level: Some("L2A".to_owned()),
         bbox: Some([7.5, 45.8, 9.2, 47.1]),
@@ -101,6 +104,9 @@ fn build_item_view_resolves_landsat_c2_recipes_with_qa_pixel_bitfield_schema() {
         datetime: Some("2024-08-01T10:15:00Z".to_owned()),
         cloud_cover: Some(4.0),
         nodata_percentage: None,
+        snow_ice_percentage: None,
+        thin_cirrus_percentage: None,
+        cloud_shadow_percentage: None,
         platform: Some("landsat-9".to_owned()),
         processing_level: Some("L2SP".to_owned()),
         bbox: Some([7.5, 45.8, 9.2, 47.1]),
@@ -146,6 +152,9 @@ fn build_item_view_resolves_landsat_c2_recipes_with_qa_pixel_bitfield_schema() {
         datetime: Some("2025-07-15T05:00:00Z".to_owned()),
         cloud_cover: None,
         nodata_percentage: None,
+        snow_ice_percentage: None,
+        thin_cirrus_percentage: None,
+        cloud_shadow_percentage: None,
         platform: Some("sentinel-1a".to_owned()),
         processing_level: None,
         self_href: None,
@@ -184,7 +193,7 @@ fn stac_catalog_presets_derive_from_zero_auth_sensor_profiles() {
 
     let s2 = presets[0];
     let dem = presets[1];
-    assert_eq!(s2.default_collection(), "sentinel-2-l2a");
+    assert_eq!(s2.default_collection(), "sentinel-2-c1-l2a");
     assert!(s2.supports_temporal_and_cloud_filters());
     assert_eq!(dem.default_collection(), "cop-dem-glo-30");
     assert!(!dem.supports_temporal_and_cloud_filters());
@@ -193,7 +202,7 @@ fn stac_catalog_presets_derive_from_zero_auth_sensor_profiles() {
         .to_catalog_config("", &StacSettings::default())
         .expect("s2 catalog config");
     assert_eq!(cfg.endpoint, "https://earth-search.aws.element84.com/v1");
-    assert_eq!(cfg.collection, "sentinel-2-l2a");
+    assert_eq!(cfg.collection, "sentinel-2-c1-l2a");
 
     let dem_cfg = dem
         .to_catalog_config("", &StacSettings::default())

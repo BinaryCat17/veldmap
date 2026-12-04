@@ -128,17 +128,73 @@ enum RestoreTrackerMode {
     ReplaceProject,
 }
 
+/// Resolve the startup/restored `(SceneClock, scene_clock_user_set)` for a
+/// loaded [`WorkspaceSnapshot`].
+///
+/// Only restores a persisted `SceneClockWire` when the workspace actually has
+/// temporal context (at least one `CatalogMosaic`/`Timeline` layer or
+/// `BasemapSelection::NasaGibsViirs`). Empty or static-only workspaces ALWAYS
+/// boot fresh on [`SceneClock::recent_live`] so stale historical dates never
+/// linger in `session.json`.
+pub(super) fn resolve_restored_scene_clock(
+    wire: Option<&SceneClockWire>,
+    open_layers: &[SavedLayerEntry],
+    effective_basemap: BasemapSelection,
+) -> (SceneClock, bool) {
+    let has_temporal_context = effective_basemap == BasemapSelection::NasaGibsViirs
+        || open_layers.iter().any(SavedLayerEntry::is_temporal);
+    match (wire, has_temporal_context) {
+        (Some(w), true) => (SceneClock::from(w), true),
+        _ => (SceneClock::recent_live(), false),
+    }
+}
+
+/// Decide whether to serialize `scene_clock` into `session.json` /
+/// `.veldmap.json`: omitted (`None`) when zero temporal layers exist, the
+/// active basemap is not `NasaGibsViirs`, and the user has not explicitly
+/// changed the date.
+pub(super) fn resolve_persisted_scene_clock(
+    clock: &SceneClock,
+    open_layers: &[SavedLayerEntry],
+    effective_basemap: BasemapSelection,
+    scene_clock_user_set: bool,
+) -> Option<SceneClockWire> {
+    let has_temporal_context = effective_basemap == BasemapSelection::NasaGibsViirs
+        || open_layers.iter().any(SavedLayerEntry::is_temporal);
+    (scene_clock_user_set || has_temporal_context).then(|| SceneClockWire::from(clock))
+}
+
 impl VeldmapApp {
+    /// Return `true` when the active workspace currently has a temporal raster
+    /// layer (`CatalogMosaic` or `Timeline`) or `BasemapSelection::NasaGibsViirs`.
+    pub(super) fn has_temporal_context(&self) -> bool {
+        self.effective_basemap() == BasemapSelection::NasaGibsViirs
+            || self.scene.overlays().layer_summaries_arc().iter().any(|l| {
+                matches!(
+                    l.kind,
+                    crate::layers::LayerSummaryKind::CatalogMosaic(_)
+                        | crate::layers::LayerSummaryKind::Timeline(_)
+                )
+            })
+    }
+
     /// Clear any ephemeral workspace basemap override, update persisted
     /// `active_basemap`, sync `SceneState`, and mirror the resolved selection
     /// back into the Settings modal draft.
     pub(super) fn apply_active_basemap(&mut self, selection: BasemapSelection) -> bool {
+        let had_temporal = self.has_temporal_context();
         let mut changed = super::apply_explicit_basemap_selection(
             &mut self.storage,
             &mut self.workspace_basemap_override,
             &mut self.panels.settings,
             selection,
         );
+        if selection == BasemapSelection::NasaGibsViirs
+            && !self.scene_clock_user_set
+            && !had_temporal
+        {
+            self.scene.restore_scene_clock(SceneClock::recent_live());
+        }
         changed |= self.sync_scene_settings();
         changed
     }
@@ -246,11 +302,14 @@ impl VeldmapApp {
         // `.veldmap.json` project never mutates persisted `settings.json`, and
         // loading a project with `None` cleanly reverts to `settings.active_basemap`.
         self.workspace_basemap_override = workspace.basemap;
+        let (restored_clock, user_set) = resolve_restored_scene_clock(
+            workspace.scene_clock.as_ref(),
+            &workspace.open_layers,
+            self.effective_basemap(),
+        );
+        self.scene.restore_scene_clock(restored_clock);
+        self.scene_clock_user_set = user_set;
         let _ = self.sync_scene_settings();
-        if let Some(clock_wire) = workspace.scene_clock {
-            self.scene
-                .restore_scene_clock(SceneClock::from(&clock_wire));
-        }
         for saved_xyz in workspace.xyz_overlays {
             self.scene
                 .add_xyz_overlay(XyzOverlayOpenSpec::from_saved(&saved_xyz), &xyz_settings);
@@ -361,15 +420,22 @@ impl VeldmapApp {
         } else {
             self.storage.session().last_camera
         };
+        let effective_basemap = self.effective_basemap();
+        let scene_clock = resolve_persisted_scene_clock(
+            &self.scene.scene_clock(),
+            &open_layers,
+            effective_basemap,
+            self.scene_clock_user_set,
+        );
         WorkspaceSnapshot {
-            basemap: Some(self.effective_basemap()),
+            basemap: Some(effective_basemap),
             open_layers,
             open_vectors,
             xyz_overlays: self.scene.basemap().saved_xyz_overlays(),
             bookmarks: self.storage.session().bookmarks.clone(),
             last_camera,
             swipe,
-            scene_clock: Some(SceneClockWire::from(&self.scene.scene_clock())),
+            scene_clock,
         }
     }
 
@@ -477,7 +543,12 @@ impl VeldmapApp {
     ) {
         let (open_layers, open_vectors, swipe) = self.collect_workspace_state();
         let cam_pose = SavedCameraPose::from_camera(&self.camera);
-        let scene_clock = Some(SceneClockWire::from(&self.scene.scene_clock()));
+        let scene_clock = resolve_persisted_scene_clock(
+            &self.scene.scene_clock(),
+            &open_layers,
+            self.effective_basemap(),
+            self.scene_clock_user_set,
+        );
         let xyz_overlays = self.scene.basemap().saved_xyz_overlays();
         let _ = self.storage.mutate_session(|s| {
             // Defensively keep `session.json` basemap unset so `settings.json`
@@ -624,5 +695,86 @@ mod tests {
         assert!((saved.height_m - 12_000.0).abs() < 1.0);
         reloaded.begin_shutdown();
         reloaded.finish_shutdown();
+    }
+
+    #[test]
+    fn session_clock_persistence_omits_static_sessions_and_rescues_stale_2024_default() {
+        use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
+        use veldmap_storage::wire::SceneClockWire;
+
+        use super::{resolve_persisted_scene_clock, resolve_restored_scene_clock};
+        use crate::storage::session::SavedLayerEntry;
+        use crate::storage::settings::BasemapSelection;
+
+        let stale_2024 = SceneClock::from_utc_date(UtcDate::new(2024, 7, 1).expect("2024-07-01"));
+        let stale_2024_wire = SceneClockWire::from(&stale_2024);
+        let recent = SceneClock::recent_live();
+
+        // 1. Static session (zero temporal layers, non-GIBS basemap, user did not touch clock):
+        //    persisting MUST omit `scene_clock` (`None`) so stale dates never pollute session.json.
+        assert_eq!(
+            resolve_persisted_scene_clock(
+                &stale_2024,
+                &[],
+                BasemapSelection::EoxSentinel2Cloudless,
+                false,
+            ),
+            None,
+            "static session with zero temporal layers must omit scene_clock on save"
+        );
+
+        // 2. Restoring a static session even if it had a legacy `2024-07-01` saved clock
+        //    MUST boot on `SceneClock::recent_live()` and keep `user_set = false`.
+        let (restored_static, user_set_static) = resolve_restored_scene_clock(
+            Some(&stale_2024_wire),
+            &[],
+            BasemapSelection::BundledBlueMarble,
+        );
+        assert_eq!(restored_static, recent);
+        assert!(!user_set_static);
+
+        // 3. Restoring an empty (`None`) session with NASA GIBS VIIRS boots on `recent_live()`.
+        let (restored_gibs_empty, user_set_gibs_empty) =
+            resolve_restored_scene_clock(None, &[], BasemapSelection::NasaGibsViirs);
+        assert_eq!(restored_gibs_empty, recent);
+        assert!(!user_set_gibs_empty);
+
+        // 4. When NASA GIBS VIIRS is active or a CatalogMosaic temporal layer is open,
+        //    both persistence and restoration preserve the chosen SceneClock faithfully.
+        let mut custom_clock =
+            SceneClock::from_utc_date(UtcDate::new(2025, 8, 12).expect("2025-08-12"));
+        custom_clock.set_mode(SceneTemporalMode::SinglePass);
+        let custom_clock_wire = SceneClockWire::from(&custom_clock);
+
+        assert_eq!(
+            resolve_persisted_scene_clock(
+                &custom_clock,
+                &[],
+                BasemapSelection::NasaGibsViirs,
+                false,
+            ),
+            Some(custom_clock_wire.clone()),
+            "GIBS VIIRS basemap is temporal and must persist scene_clock"
+        );
+
+        let s2_layer = SavedLayerEntry::CatalogMosaic(Box::default());
+        assert!(s2_layer.is_temporal());
+        assert_eq!(
+            resolve_persisted_scene_clock(
+                &custom_clock,
+                std::slice::from_ref(&s2_layer),
+                BasemapSelection::EoxSentinel2Cloudless,
+                false,
+            ),
+            Some(custom_clock_wire.clone()),
+            "temporal layer must persist scene_clock"
+        );
+        let (restored_temporal, user_set_temporal) = resolve_restored_scene_clock(
+            Some(&custom_clock_wire),
+            &[s2_layer],
+            BasemapSelection::EoxSentinel2Cloudless,
+        );
+        assert_eq!(restored_temporal, custom_clock);
+        assert!(user_set_temporal);
     }
 }

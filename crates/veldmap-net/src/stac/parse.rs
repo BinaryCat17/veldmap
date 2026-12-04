@@ -316,11 +316,17 @@ fn parse_stac_item(val: &Value) -> Option<StacItem> {
         .and_then(|p| p.get("eo:cloud_cover"))
         .and_then(Value::as_f64)
         .map(|v| v as f32);
-    let nodata_percentage = props
-        .and_then(|p| p.get("s2:nodata_pixel_percentage"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map(|v| (v as f32).clamp(0.0, 100.0));
+    let parse_pct = |key: &str| {
+        props
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(0.0, 100.0))
+    };
+    let nodata_percentage = parse_pct("s2:nodata_pixel_percentage");
+    let snow_ice_percentage = parse_pct("s2:snow_ice_percentage");
+    let thin_cirrus_percentage = parse_pct("s2:thin_cirrus_percentage");
+    let cloud_shadow_percentage = parse_pct("s2:cloud_shadow_percentage");
     let boa_offset_applied = props
         .and_then(|p| p.get("earthsearch:boa_offset_applied"))
         .and_then(Value::as_bool)
@@ -354,6 +360,9 @@ fn parse_stac_item(val: &Value) -> Option<StacItem> {
         datetime,
         cloud_cover,
         nodata_percentage,
+        snow_ice_percentage,
+        thin_cirrus_percentage,
+        cloud_shadow_percentage,
         platform,
         mgrs_tile,
         processing_level,

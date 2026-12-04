@@ -108,3 +108,64 @@ fn parse_and_format_roundtrip_and_functions() {
         .unwrap();
     assert!((p.eval_f64(&[3.0, 4.0]) - 13.0).abs() < 1e-12);
 }
+
+#[test]
+fn normalized_diff_guards_negative_boa_reflectance_and_preserves_clean_display() {
+    let builtin = BandExpr::normalized_diff(0, 1);
+    assert_eq!(builtin.format_expr(), "(b0 - b1) / (b0 + b1)");
+
+    let forms = [
+        builtin.compile().unwrap(),
+        BandExpr::parse("(b0 - b1) / (b0 + b1)")
+            .unwrap()
+            .compile()
+            .unwrap(),
+        BandExpr::parse("(b0 - b1) / (b1 + b0)")
+            .unwrap()
+            .compile()
+            .unwrap(),
+        BandExpr::parse("nd(b0, b1)").unwrap().compile().unwrap(),
+    ];
+
+    for compiled in forms {
+        assert_eq!(
+            compiled.ops(),
+            &[
+                op::encode(op::PUSH_BAND, 0),
+                op::encode(op::PUSH_BAND, 1),
+                op::encode(op::NDIFF, 0),
+            ],
+            "normalized difference forms must compile to compact op::NDIFF bytecode"
+        );
+
+        // Negative Sentinel-2 Collection 1 L2A BOA residuals stay bounded in [-1, 1] or yield NaN.
+        assert!((compiled.eval_f64(&[-0.01, 0.009]) - (-1.0)).abs() < 1e-12);
+        assert!((compiled.eval_f64(&[0.009, -0.01]) - 1.0).abs() < 1e-12);
+        assert!(compiled.eval_f64(&[-0.02, -0.005]).is_nan());
+        assert!(compiled.eval_f64(&[-0.01, 0.0]).is_nan());
+        assert!(compiled.eval_f64(&[0.0, -0.01]).is_nan());
+        assert!(compiled.eval_f64(&[0.0, 0.0]).is_nan());
+        assert!(compiled.eval_f64(&[1e-7, 1e-7]).is_nan());
+
+        // Non-finite inputs always yield NaN even if the other operand is positive.
+        assert!(compiled.eval_f64(&[f64::NAN, 0.5]).is_nan());
+        assert!(compiled.eval_f64(&[f64::NEG_INFINITY, 0.5]).is_nan());
+        assert!(compiled.eval_f64(&[0.5, f64::INFINITY]).is_nan());
+
+        // Exact positive reflectance parity.
+        for (a, b) in [
+            (0.6, 0.2),
+            (0.2, 0.6),
+            (0.35, 0.35),
+            (0.5, 0.0),
+            (0.0, 0.5),
+            (0.82, 0.04),
+        ] {
+            let expected = (a - b) / (a + b);
+            assert!(
+                (compiled.eval_f64(&[a, b]) - expected).abs() < 1e-12,
+                "positive parity mismatch for ({a}, {b})"
+            );
+        }
+    }
+}

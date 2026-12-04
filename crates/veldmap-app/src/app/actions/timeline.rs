@@ -28,11 +28,12 @@ fn resolve_toggle_compare_epoch_a(
             .discovered_ticks
             .iter()
             .rev()
-            .find(|(d, _)| {
-                let gap = date_b.days_since(*d);
+            .find(|t| {
+                let gap = date_b.days_since(t.date);
                 (5..=120).contains(&gap)
             })
-            .map(|(d, _)| *d),
+            .or_else(|| cm.discovered_ticks.iter().rev().find(|t| t.date < date_b))
+            .map(|t| t.date),
         LayerSummaryKind::Timeline(tl) => tl
             .active_idx
             .checked_sub(1)
@@ -116,6 +117,7 @@ impl VeldmapApp {
                     )),
                 );
                 self.activate_intra_layer_swipe(layer_id);
+                self.scene_clock_user_set = true;
                 true
             }
             LayerSummaryKind::Timeline(tl) => {
@@ -137,6 +139,7 @@ impl VeldmapApp {
                     )),
                 );
                 self.activate_intra_layer_swipe(layer_id);
+                self.scene_clock_user_set = true;
                 true
             }
             _ => false,
@@ -169,7 +172,7 @@ impl VeldmapApp {
                     }
                     CompareDatesChoice::ScalarDiff => CatalogMosaicCompareMode::ScalarDiff,
                 };
-                let changed = self.scene.edit_overlay(
+                let _ = self.scene.edit_overlay(
                     layer_id,
                     OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(mode)),
                 );
@@ -177,7 +180,8 @@ impl VeldmapApp {
                     .scene
                     .edit_overlay(layer_id, OverlayEdit::SetVisible(true));
                 self.deactivate_swipe_curtain_preserving_dates();
-                changed || true
+                self.scene_clock_user_set = true;
+                true
             }
             LayerSummaryKind::Timeline(tl) => {
                 let ref_idx = self
@@ -201,7 +205,7 @@ impl VeldmapApp {
                         TimelineCompareMode::ScalarDiff { ref_idx: r }
                     }
                 };
-                let changed = self.scene.edit_overlay(
+                let _ = self.scene.edit_overlay(
                     layer_id,
                     OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
                 );
@@ -209,7 +213,8 @@ impl VeldmapApp {
                     .scene
                     .edit_overlay(layer_id, OverlayEdit::SetVisible(true));
                 self.deactivate_swipe_curtain_preserving_dates();
-                changed || true
+                self.scene_clock_user_set = true;
+                true
             }
             _ => false,
         }
@@ -227,6 +232,9 @@ impl VeldmapApp {
                 .scene
                 .pin_scene_clock_comparison(cmp.epoch_a_date(), target);
         }
+        if changed {
+            self.scene_clock_user_set = true;
+        }
         changed
     }
 
@@ -240,6 +248,7 @@ impl VeldmapApp {
         {
             return false;
         }
+        self.scene_clock_user_set = true;
         let summaries = self.scene.overlays().layer_summaries_arc();
         if let Some(primary) = find_primary_temporal_layer(&summaries)
             && let LayerSummaryKind::Timeline(tl) = &primary.kind
@@ -276,7 +285,10 @@ impl VeldmapApp {
         for action in actions {
             match action {
                 TimelineAction::SetDate(date) => {
-                    needs_repaint |= self.apply_ribbon_active_date(date);
+                    if self.apply_ribbon_active_date(date) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
                 }
                 TimelineAction::SetEpochA(date) => {
                     if self.apply_ribbon_epoch_a(date) {
@@ -286,17 +298,24 @@ impl VeldmapApp {
                 }
                 TimelineAction::StepDays(delta) => {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
-                    needs_repaint |= self.apply_ribbon_active_date(next);
+                    if self.apply_ribbon_active_date(next) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
                 }
                 TimelineAction::StepAcquisition(direction) => {
                     let summaries = self.scene.overlays().layer_summaries_arc();
                     let ticks = collect_unique_acquisition_dates(&summaries);
                     let current = self.scene.scene_clock().active_date();
                     let next = step_acquisition_date(current, &ticks, direction);
-                    needs_repaint |= self.apply_ribbon_active_date(next);
+                    if self.apply_ribbon_active_date(next) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
                 }
                 TimelineAction::SetMode(mode) => {
                     if self.scene.set_scene_clock_mode(mode) {
+                        self.scene_clock_user_set = true;
                         session_dirty = true;
                         needs_repaint = true;
                     }
@@ -512,6 +531,88 @@ mod timeline_action_tests {
         assert_eq!(restored.epoch_b_date(), d_b);
         assert_eq!(scene.scene_clock().active_date(), d_b);
         assert!(suspended.is_none());
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    #[test]
+    fn toggle_compare_epoch_a_prefers_any_discovered_prior_tick_before_30d_fallback() {
+        use crate::layers::{DiscoveredTick, LayerSummaryKind};
+
+        use super::resolve_toggle_compare_epoch_a;
+
+        let dir = TestTempDir::new("timeline-toggle-compare-prior-tick");
+        let paths = StoragePaths::with_root(dir.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+
+        let _ = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open catalog mosaic");
+
+        let base_summary = scene.overlays().layer_summaries_arc()[0].clone();
+        let with_ticks = |dates: &[UtcDate]| {
+            let mut s = base_summary.clone();
+            if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s.kind {
+                cm.discovered_ticks = dates
+                    .iter()
+                    .map(|&d| DiscoveredTick::new(d, Some(5.0), None, true))
+                    .collect();
+            }
+            vec![s]
+        };
+
+        let date_b = UtcDate::new(2025, 7, 15).expect("date_b");
+        let tick_old = UtcDate::new(2025, 1, 10).expect("tick_old");
+        let tick_mid = UtcDate::new(2025, 6, 25).expect("tick_mid");
+        let tick_near = UtcDate::new(2025, 7, 13).expect("tick_near");
+        let tick_future = UtcDate::new(2025, 7, 20).expect("tick_future");
+
+        // 1. Prefer a prior tick in the 5..=120 day baseline window when present.
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &with_ticks(&[tick_old, tick_mid, tick_near, date_b]),
+                date_b
+            ),
+            Some(tick_mid)
+        );
+        // 2. If the only prior tick is < 5 days prior (e.g. adjacent swath), prefer it over -30d.
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(&with_ticks(&[tick_near, date_b]), date_b),
+            Some(tick_near)
+        );
+        // 3. If the only prior tick is > 120 days prior (seasonal archive), prefer it over -30d.
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(&with_ticks(&[tick_old, date_b]), date_b),
+            Some(tick_old)
+        );
+        // 4. Only fall back to date_b.add_days(-30) when zero prior ticks exist.
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(&with_ticks(&[date_b, tick_future]), date_b),
+            Some(date_b.add_days(-30))
+        );
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(&with_ticks(&[]), date_b),
+            Some(date_b.add_days(-30))
+        );
 
         scene.begin_shutdown();
         storage.begin_shutdown();

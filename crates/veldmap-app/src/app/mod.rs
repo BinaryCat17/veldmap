@@ -202,6 +202,7 @@ pub struct VeldmapApp {
     status_notice: StatusNotice,
     omnibar_anchor: Option<(f64, f64)>,
     had_any_layers: bool,
+    scene_clock_user_set: bool,
     camera_autosave: CameraAutosaveDebouncer,
     close_guard: CloseGuard,
     fallback_font_bytes: Option<Arc<[u8]>>,
@@ -558,7 +559,7 @@ impl VeldmapApp {
         theme::apply_veldmap_theme(&cc.egui_ctx);
 
         let offline_policy = OfflinePolicy::from_flags(offline_locked, settings.offline_mode);
-        let mut scene = SceneState::new(
+        let scene = SceneState::new(
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),
             storage.disk_cache(),
@@ -574,9 +575,6 @@ impl VeldmapApp {
             .map(veldmap_storage::StoragePaths::gazetteer_override_path);
 
         let restored_session = storage.session().clone();
-        if restored_session.workspace.scene_clock.is_none() {
-            scene.restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
-        }
         let camera = restored_session
             .last_camera
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
@@ -625,6 +623,7 @@ impl VeldmapApp {
             status_notice: StatusNotice::default(),
             omnibar_anchor: None,
             had_any_layers: false,
+            scene_clock_user_set: false,
             camera_autosave,
             close_guard: CloseGuard::default(),
             fallback_font_bytes,

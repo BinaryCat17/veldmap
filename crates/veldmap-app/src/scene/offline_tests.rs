@@ -483,6 +483,17 @@ fn scene_clock_syncs_nasa_gibs_local_dated_timeline_and_pause_metered_gate() {
     )
     .expect("scene init");
 
+    // Runtime SceneState::new() must boot on SceneClock::recent_live() (never 2024-07-01!).
+    assert_eq!(
+        scene.scene_clock(),
+        veldmap_core::clock::SceneClock::recent_live()
+    );
+    assert_ne!(scene.scene_clock().active_date_iso(), "2024-07-01");
+    assert_eq!(
+        scene.scene_clock().mode(),
+        SceneTemporalMode::cloud_free_composite(14)
+    );
+
     let june1 = UtcDate::new(2024, 6, 1).expect("june 1");
     assert!(scene.set_scene_clock_date(june1));
     assert_eq!(scene.scene_clock().active_date_iso(), "2024-06-01");
@@ -551,7 +562,9 @@ fn scene_clock_syncs_nasa_gibs_local_dated_timeline_and_pause_metered_gate() {
         "local dated Timeline must snap to nearest epoch (2024-06-10)"
     );
 
-    // Explicit provenance mode toggle works cleanly.
+    // Explicit provenance mode toggle works cleanly (boots in CloudFreeComposite(14)).
+    assert!(scene.set_scene_clock_mode(SceneTemporalMode::SinglePass));
+    assert_eq!(scene.scene_clock().mode(), SceneTemporalMode::SinglePass);
     assert!(scene.set_scene_clock_mode(SceneTemporalMode::cloud_free_composite(14)));
     assert_eq!(scene.scene_clock().mode().window_days(), Some(14));
 

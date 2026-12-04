@@ -58,6 +58,10 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::AddLiveSentinel2 => {
+                    if !self.scene_clock_user_set && !self.has_temporal_context() {
+                        self.scene
+                            .restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
+                    }
                     match self
                         .scene
                         .open_catalog_mosaic(CatalogMosaicOpenRequest::default())
@@ -196,8 +200,8 @@ impl VeldmapApp {
                             }
                         }
                     }
-                    if changed && is_timeline_scrub {
-                        let _ = self.scene.sync_clock_from_timeline(id);
+                    if changed && is_timeline_scrub && self.scene.sync_clock_from_timeline(id) {
+                        self.scene_clock_user_set = true;
                     }
                     needs_repaint |= changed;
                     if exists {

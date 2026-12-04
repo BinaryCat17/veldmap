@@ -101,6 +101,48 @@ where
     }
 }
 
+/// Forward-compatible optional deserializer for internally-tagged JSON object
+/// enum fields (e.g. `SceneClockWire::mode`): `null`/missing returns `Ok(None)`,
+/// unknown future object tag variants warn and return `Ok(None)`, while
+/// non-object JSON (primitives, bare strings, arrays) or malformed fields inside
+/// recognized variants error as corrupt JSON.
+pub fn deserialize_lossy_tagged_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: for<'a> Deserialize<'a>,
+{
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(serde::de::Error::custom(format!(
+            "expected JSON object for tagged enum, found {value}"
+        )));
+    };
+    let tag_hint = obj
+        .get("kind")
+        .or_else(|| obj.get("mode"))
+        .or_else(|| obj.get("source"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(err) => {
+            let msg = err.to_string();
+            if tag_hint.is_some() && msg.starts_with("unknown variant ") {
+                tracing::warn!(
+                    variant = tag_hint.as_deref().unwrap_or(""),
+                    error = %msg,
+                    "Unknown optional tagged enum variant in persisted JSON; falling back to None"
+                );
+                Ok(None)
+            } else {
+                Err(serde::de::Error::custom(msg))
+            }
+        }
+    }
+}
+
 /// Forward-compatible deserializer for arrays of internally-tagged JSON objects
 /// (such as `WorkspaceSnapshot::open_layers`), returning positional `Option<T>`
 /// slots (`None` for unrecognized future tagged object variants, with a
@@ -229,8 +271,12 @@ pub struct SceneClockWire {
     /// Human-readable ISO date `YYYY-MM-DD` fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_date: Option<String>,
-    #[serde(deserialize_with = "deserialize_lossy_tagged_default")]
-    pub mode: SceneTemporalModeWire,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lossy_tagged_opt"
+    )]
+    pub mode: Option<SceneTemporalModeWire>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_lossy_opt"
@@ -243,7 +289,7 @@ impl From<&SceneClock> for SceneClockWire {
         Self {
             active_unix_secs: Some(clock.active_unix_secs()),
             active_date: Some(clock.active_date_iso()),
-            mode: SceneTemporalModeWire::from(clock.mode()),
+            mode: Some(SceneTemporalModeWire::from(clock.mode())),
             comparison: clock.comparison().map(SceneEpochComparisonWire::from),
         }
     }
@@ -251,13 +297,15 @@ impl From<&SceneClock> for SceneClockWire {
 
 impl From<&SceneClockWire> for SceneClock {
     fn from(wire: &SceneClockWire) -> Self {
-        let mut clock = SceneClock::default();
+        let mut clock = SceneClock::recent_live();
         if let Some(ts) = wire.active_unix_secs {
             clock.set_active_unix_secs(ts);
         } else if let Some(date) = wire.active_date.as_deref().and_then(UtcDate::parse_iso) {
             clock.set_active_date(date);
         }
-        clock.set_mode(SceneTemporalMode::from(wire.mode));
+        if let Some(mode) = wire.mode {
+            clock.set_mode(SceneTemporalMode::from(mode));
+        }
         if let Some(comp) = wire.comparison {
             clock.pin_comparison(SceneEpochComparison::from(comp));
         }

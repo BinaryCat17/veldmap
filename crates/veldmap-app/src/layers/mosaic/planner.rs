@@ -19,22 +19,41 @@ use veldmap_raster::ExternalBandMeta;
 use super::super::asset::StacCogAuthMode;
 use super::super::{BandKey, BandMathAssetOpenSpec, RemoteCogSourceSpec};
 
-/// Maximum viewport ground resolution (`m/px`) for streaming 1-COG Sentinel-2
-/// L2A `visual` (`TCI.tif`) scenes before deferring to the planetary basemap.
-pub(crate) const VISUAL_MAX_MPP: f64 = 200.0;
+/// Maximum viewport ground resolution (`m/px`) for entering the regional
+/// overview (`1-COG Visual / TCI.tif`, depth-1 clearest pass) tier before
+/// deferring to the planetary basemap.
+pub(crate) const VISUAL_MAX_MPP: f64 = 300.0;
 
-/// Maximum simultaneously visible MGRS 100 km tiles for streaming `visual`
-/// (`TCI.tif`) scenes (dual GSD + tile-count cutoff preventing orbital STAC
-/// traffic).
-pub(crate) const VISUAL_MAX_MGRS_TILES: usize = 9;
+/// Hysteresis exit ground resolution (`m/px`) for leaving the regional
+/// overview / visual tier (prevents zoom-boundary jitter).
+pub(crate) const VISUAL_EXIT_MPP: f64 = 330.0;
 
-/// Maximum viewport ground resolution (`m/px`) for streaming physical
+/// Maximum simultaneously visible MGRS 100 km tiles for entering the regional
+/// overview (`Visual` `TCI.tif`, single clearest depth-1 pass) tier.
+pub(crate) const VISUAL_MAX_MGRS_TILES: usize = 16;
+
+/// Hysteresis exit MGRS tile count for leaving the regional overview tier.
+pub(crate) const VISUAL_EXIT_MGRS_TILES: usize = 20;
+
+/// Maximum viewport ground resolution (`m/px`) for entering physical
 /// multi-band Sentinel-2 L2A + `SCL` analytical lenses.
 pub(crate) const ANALYTICAL_MAX_MPP: f64 = 150.0;
 
-/// Maximum simultaneously visible MGRS 100 km tiles for streaming physical
+/// Hysteresis exit ground resolution (`m/px`) for leaving physical
+/// multi-band Sentinel-2 L2A + `SCL` analytical streaming.
+pub(crate) const ANALYTICAL_EXIT_MPP: f64 = 175.0;
+
+/// Maximum simultaneously visible MGRS 100 km tiles for entering physical
 /// multi-band Sentinel-2 L2A + `SCL` analytical lenses.
 pub(crate) const ANALYTICAL_MAX_MGRS_TILES: usize = 9;
+
+/// Hysteresis exit MGRS tile count for leaving physical multi-band analytical
+/// streaming.
+pub(crate) const ANALYTICAL_EXIT_MGRS_TILES: usize = 12;
+
+/// Maximum viewport ground resolution (`m/px`) for keeping center-tile
+/// Timeline discovery ticks alive when zoomed out past pixel streaming.
+pub(crate) const TIMELINE_DISCOVERY_MAX_MPP: f64 = 1_000.0;
 
 /// Pan/zoom settle debounce window before firing new Tier-1 STAC discovery,
 /// Tier-2 hydration, or remote COG scene opens.
@@ -76,14 +95,13 @@ pub(crate) const fn composite_stack_cap_for_visible_tiles(visible_tile_count: us
     }
 }
 
-/// Split a [`SceneTemporalMode::CloudFreeComposite`] window into centered
-/// `(half_back, half_fwd)` day offsets around `target_date` (e.g. `14d` →
-/// `(7, 7)`, `30d` → `(15, 15)`, `7d` → `(3, 4)`).
-pub(crate) const fn composite_centered_half_window(window_days: u16) -> (i64, i64) {
-    let span = if window_days < 2 { 2 } else { window_days } as i64;
-    let half_back = span / 2;
-    let half_fwd = span - half_back;
-    (half_back, half_fwd)
+/// Compute the strictly trailing inclusive lookback offset (days before
+/// `target_date`) for [`SceneTemporalMode::CloudFreeComposite`]:
+/// `[target_date - lookback ..= target_date]` (e.g. `14d` → `13` days back,
+/// `1d` → `0` days back; NEVER selects acquisitions strictly after `target_date`).
+pub(crate) const fn composite_trailing_lookback_days(window_days: u16) -> i64 {
+    let span = if window_days < 1 { 1 } else { window_days } as i64;
+    span - 1
 }
 
 /// Minimum viewport-local bbox overlap fraction (`0..=1`) required for a scene
@@ -91,13 +109,22 @@ pub(crate) const fn composite_centered_half_window(window_days: u16) -> (i64, i6
 /// available.
 const FULL_VIEWPORT_COVERAGE_MIN: f32 = 0.85;
 
-/// Maximum automatic fallback expansion half-window (days) for swath-edge
-/// tiles in [`SceneTemporalMode::CloudFreeComposite`] mode.
-const MAX_COMPOSITE_FALLBACK_HALF_WINDOW_DAYS: i64 = 30;
+/// Maximum automatic trailing fallback lookback (days before `target_date`)
+/// for swath-edge / cloudy tiles in [`SceneTemporalMode::CloudFreeComposite`]
+/// mode (strictly backward in time; NEVER looks past `target_date`).
+const MAX_COMPOSITE_FALLBACK_LOOKBACK_DAYS: i64 = 30;
 
-/// Default half-window (days before/after `target_date`) searched for the
-/// nearest acquisition in [`SceneTemporalMode::SinglePass`] mode.
-pub(crate) const SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS: i64 = 15;
+/// Compute the expanded strictly-trailing fallback lookback (days before
+/// `target_date`) inspected when the primary composite window lacks a full
+/// clear base pass.
+pub(crate) const fn composite_fallback_lookback_days(window_days: u16) -> i64 {
+    let primary = composite_trailing_lookback_days(window_days);
+    if primary > MAX_COMPOSITE_FALLBACK_LOOKBACK_DAYS {
+        primary
+    } else {
+        MAX_COMPOSITE_FALLBACK_LOOKBACK_DAYS
+    }
+}
 
 /// Default maximum scene cloud cover percentage (`0..=100`) accepted by
 /// [`CatalogTemporalMosaic`](super::CatalogTemporalMosaic).
@@ -219,12 +246,13 @@ impl CatalogStreamKind {
     }
 }
 
-/// Result of evaluating the commercial-safe dual GSD + MGRS-count cutoff for a
-/// frame.
+/// Result of evaluating the commercial-safe dual GSD + MGRS-count cascade with
+/// zoom hysteresis and regional overview fallback for a frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CatalogCascadeDecision {
-    /// Camera is too coarse (orbital/continental zoom): zero STAC traffic; let
-    /// the planetary basemap (`BundledBlueMarble` → `NASA GIBS`) cover the globe.
+    /// Camera is too coarse (orbital/continental zoom): zero pixel streaming;
+    /// let the planetary basemap (`BundledBlueMarble` → `NASA GIBS`) cover the
+    /// globe.
     TooCoarse {
         viewport_mpp: f64,
         visible_mgrs_count: usize,
@@ -235,30 +263,59 @@ pub(crate) enum CatalogCascadeDecision {
     Stream {
         kind: CatalogStreamKind,
         visible_mgrs: Vec<String>,
+        /// `true` when operating in the `150..=300 m/px` regional overview
+        /// tier (single clearest depth-1 pass per tile).
+        regional_overview: bool,
+    },
+    /// Soft zoom-out retention for analytical indices (`175..=300/330 m/px`):
+    /// stop opening/hydrating NEW scenes while continuing to render coarse
+    /// overviews of already-open ready scenes instead of wiping them abruptly.
+    RetainExisting {
+        kind: CatalogStreamKind,
+        visible_mgrs: Vec<String>,
+        viewport_mpp: f64,
+        required_mpp: f64,
+        max_tiles: usize,
     },
 }
 
-/// Pure dual GSD + visible-MGRS-count cascade planner.
-///
-/// Enforces:
-/// - Analytical lenses (`NDVI`, `NDWI`, `NBR`, `NDSI`, `FalseColorNir`,
-///   explicit physical `TrueColor`) **skip** `visual` (`TCI.tif`) completely
-///   and activate only at `<= 150 m/px` & `<= 6` MGRS tiles.
-/// - `TrueColor` lens streams 1-COG `visual` (`TCI.tif`) at `<= 200 m/px` &
-///   `<= 9` MGRS tiles (or upgrades to physical `B04/B03/B02 + QA` at
-///   `<= 150 m/px` & `<= 6` MGRS tiles when `qa_mask_enabled` is `true`).
+/// Pure dual GSD + visible-MGRS-count cascade planner (cold-start entry without
+/// prior hysteresis state).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "convenience wrapper used in tests")
+)]
 pub(crate) fn plan_catalog_cascade(
     lens: &CatalogMosaicLens,
     qa_mask_enabled: bool,
     viewport_mpp: f64,
     visible_mgrs: Vec<String>,
 ) -> CatalogCascadeDecision {
+    plan_catalog_cascade_with_hysteresis(
+        lens,
+        qa_mask_enabled,
+        viewport_mpp,
+        visible_mgrs,
+        None,
+        false,
+    )
+}
+
+/// Pure dual GSD + visible-MGRS-count cascade planner with zoom hysteresis,
+/// regional `Visual` overview tier (`150..=300 m/px`, exit `> 330 m/px`), and
+/// smooth coarse-overview retention for already-open analytical scenes.
+pub(crate) fn plan_catalog_cascade_with_hysteresis(
+    lens: &CatalogMosaicLens,
+    qa_mask_enabled: bool,
+    viewport_mpp: f64,
+    visible_mgrs: Vec<String>,
+    previous: Option<&CatalogCascadeDecision>,
+    has_ready_analytical: bool,
+) -> CatalogCascadeDecision {
     if !viewport_mpp.is_finite() || viewport_mpp <= 0.0 || visible_mgrs.is_empty() {
         let (required_mpp, max_tiles) = match lens {
-            CatalogMosaicLens::TrueColor if !qa_mask_enabled => {
-                (VISUAL_MAX_MPP, VISUAL_MAX_MGRS_TILES)
-            }
-            _ => (ANALYTICAL_MAX_MPP, ANALYTICAL_MAX_MGRS_TILES),
+            CatalogMosaicLens::TrueColor => (VISUAL_MAX_MPP, VISUAL_MAX_MGRS_TILES),
+            CatalogMosaicLens::Analytical(_) => (ANALYTICAL_MAX_MPP, ANALYTICAL_MAX_MGRS_TILES),
         };
         return CatalogCascadeDecision::TooCoarse {
             viewport_mpp,
@@ -268,13 +325,54 @@ pub(crate) fn plan_catalog_cascade(
         };
     }
 
+    let was_analytical = matches!(
+        previous,
+        Some(CatalogCascadeDecision::Stream {
+            kind: CatalogStreamKind::BandMath(_),
+            ..
+        })
+    );
+    let was_streaming_or_overview = matches!(
+        previous,
+        Some(CatalogCascadeDecision::Stream { .. } | CatalogCascadeDecision::RetainExisting { .. })
+    );
+    let ana_mpp = if was_analytical {
+        ANALYTICAL_EXIT_MPP
+    } else {
+        ANALYTICAL_MAX_MPP
+    };
+    let ana_tiles = if was_analytical {
+        ANALYTICAL_EXIT_MGRS_TILES
+    } else {
+        ANALYTICAL_MAX_MGRS_TILES
+    };
+    let ov_mpp = if was_streaming_or_overview {
+        VISUAL_EXIT_MPP
+    } else {
+        VISUAL_MAX_MPP
+    };
+    let ov_tiles = if was_streaming_or_overview {
+        VISUAL_EXIT_MGRS_TILES
+    } else {
+        VISUAL_MAX_MGRS_TILES
+    };
+
     let count = visible_mgrs.len();
     match lens {
         CatalogMosaicLens::Analytical(recipe_id) => {
-            if viewport_mpp <= ANALYTICAL_MAX_MPP && count <= ANALYTICAL_MAX_MGRS_TILES {
+            if viewport_mpp <= ana_mpp && count <= ana_tiles {
                 CatalogCascadeDecision::Stream {
                     kind: CatalogStreamKind::BandMath(recipe_id.clone()),
                     visible_mgrs,
+                    regional_overview: false,
+                }
+            } else if has_ready_analytical && viewport_mpp <= ov_mpp && count <= ov_tiles {
+                CatalogCascadeDecision::RetainExisting {
+                    kind: CatalogStreamKind::BandMath(recipe_id.clone()),
+                    visible_mgrs,
+                    viewport_mpp,
+                    required_mpp: ANALYTICAL_MAX_MPP,
+                    max_tiles: ANALYTICAL_MAX_MGRS_TILES,
                 }
             } else {
                 CatalogCascadeDecision::TooCoarse {
@@ -286,28 +384,20 @@ pub(crate) fn plan_catalog_cascade(
             }
         }
         CatalogMosaicLens::TrueColor => {
-            if qa_mask_enabled
-                && viewport_mpp <= ANALYTICAL_MAX_MPP
-                && count <= ANALYTICAL_MAX_MGRS_TILES
-            {
+            if qa_mask_enabled && viewport_mpp <= ana_mpp && count <= ana_tiles {
                 CatalogCascadeDecision::Stream {
                     kind: CatalogStreamKind::BandMath("true_color".to_owned()),
                     visible_mgrs,
+                    regional_overview: false,
                 }
-            } else if !qa_mask_enabled
-                && viewport_mpp <= VISUAL_MAX_MPP
-                && count <= VISUAL_MAX_MGRS_TILES
-            {
+            } else if viewport_mpp <= ov_mpp && count <= ov_tiles {
+                let regional_overview = qa_mask_enabled
+                    || viewport_mpp > ANALYTICAL_MAX_MPP
+                    || count > ANALYTICAL_MAX_MGRS_TILES;
                 CatalogCascadeDecision::Stream {
                     kind: CatalogStreamKind::Visual,
                     visible_mgrs,
-                }
-            } else if qa_mask_enabled {
-                CatalogCascadeDecision::TooCoarse {
-                    viewport_mpp,
-                    visible_mgrs_count: count,
-                    required_mpp: ANALYTICAL_MAX_MPP,
-                    max_tiles: ANALYTICAL_MAX_MGRS_TILES,
+                    regional_overview,
                 }
             } else {
                 CatalogCascadeDecision::TooCoarse {
@@ -367,7 +457,7 @@ fn mgrs_bounding_ball(bbox: [f64; 4]) -> (Ball, DVec3) {
 /// Enumerate visible 100 km MGRS tiles intersecting `camera`'s frustum, sorted
 /// closest-to-camera-center first.
 ///
-/// Returns an empty vector at coarse zoom (`viewport_mpp > VISUAL_MAX_MPP * 1.25`)
+/// Returns an empty vector at coarse zoom (`viewport_mpp > VISUAL_EXIT_MPP * 1.1`)
 /// or over UPS polar regions (`lat < -80°` or `lat > 84°`).
 pub(crate) fn visible_mgrs_tiles_for_camera(
     camera: &Camera,
@@ -378,7 +468,7 @@ pub(crate) fn visible_mgrs_tiles_for_camera(
 ) -> Vec<String> {
     if !viewport_mpp.is_finite()
         || viewport_mpp <= 0.0
-        || viewport_mpp > VISUAL_MAX_MPP * 1.25
+        || viewport_mpp > VISUAL_EXIT_MPP * 1.1
         || width_px == 0
         || height_px == 0
     {
@@ -505,21 +595,20 @@ pub(crate) fn viewport_geo_bbox_for_camera(
 }
 
 /// Compute the calendar months needed to cover `target_date` under `mode`.
+///
+/// - [`SceneTemporalMode::SinglePass`]: strictly exact-date (`target_date`'s
+///   single calendar month).
+/// - [`SceneTemporalMode::CloudFreeComposite`]: strictly trailing
+///   `[target_date - (window_days - 1) ..= target_date]` (never future months).
 pub(crate) fn months_for_temporal_query(
     target_date: UtcDate,
     mode: SceneTemporalMode,
 ) -> Vec<YearMonth> {
     let (start, end) = match mode {
-        SceneTemporalMode::SinglePass => (
-            target_date.add_days(-SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS),
-            target_date.add_days(SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS),
-        ),
+        SceneTemporalMode::SinglePass => (target_date, target_date),
         SceneTemporalMode::CloudFreeComposite { window_days } => {
-            let (half_back, half_fwd) = composite_centered_half_window(window_days);
-            (
-                target_date.add_days(-half_back),
-                target_date.add_days(half_fwd),
-            )
+            let lookback = composite_trailing_lookback_days(window_days);
+            (target_date.add_days(-lookback), target_date)
         }
     };
     YearMonth::months_covering(start, end)
@@ -527,59 +616,89 @@ pub(crate) fn months_for_temporal_query(
 
 /// Compute the expanded calendar months inspected from local `discover_cache`
 /// when planning scenes (allows [`SceneTemporalMode::CloudFreeComposite`] to
-/// backfill swath-edge holes from already-cached adjacent months without
-/// triggering extra Tier-1 network fetches).
+/// backfill swath-edge holes strictly backward in time from already-cached
+/// earlier months without triggering extra Tier-1 network fetches or ever
+/// pulling in acquisitions after `target_date`).
 pub(crate) fn months_for_cached_scene_selection(
     target_date: UtcDate,
     mode: SceneTemporalMode,
 ) -> Vec<YearMonth> {
     let (start, end) = match mode {
-        SceneTemporalMode::SinglePass => (
-            target_date.add_days(-SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS),
-            target_date.add_days(SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS),
-        ),
+        SceneTemporalMode::SinglePass => (target_date, target_date),
         SceneTemporalMode::CloudFreeComposite { window_days } => {
-            let expanded =
-                i64::from(window_days.max(2)).min(MAX_COMPOSITE_FALLBACK_HALF_WINDOW_DAYS);
-            (
-                target_date.add_days(-expanded),
-                target_date.add_days(expanded),
-            )
+            let expanded = composite_fallback_lookback_days(window_days);
+            (target_date.add_days(-expanded), target_date)
         }
     };
     YearMonth::months_covering(start, end)
 }
 
-fn is_valid_non_antimeridian_bbox(bbox: [f64; 4]) -> bool {
+pub(super) fn is_valid_non_antimeridian_bbox(bbox: [f64; 4]) -> bool {
     bbox.iter().all(|v| v.is_finite()) && bbox[0] < bbox[2] && bbox[1] < bbox[3]
 }
 
-fn viewport_overlap_metrics(
+pub(super) fn intersect_bboxes(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    if !is_valid_non_antimeridian_bbox(a) || !is_valid_non_antimeridian_bbox(b) {
+        return None;
+    }
+    let w = a[0].max(b[0]);
+    let s = a[1].max(b[1]);
+    let e = a[2].min(b[2]);
+    let n = a[3].min(b[3]);
+    (w < e && s < n).then_some([w, s, e, n])
+}
+
+fn bbox_area(b: [f64; 4]) -> f64 {
+    (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+}
+
+/// Evaluate `(intersects_viewport, local_cov, is_full_vp)` for a single scene
+/// on an MGRS tile.
+///
+/// Normalizes geometric overlap against `tile_in_vp = intersect(mgrs_tile_bbox, vp_bbox)`
+/// (NOT the full multi-tile viewport area!) so zooming out across 2–16 MGRS tiles
+/// accurately reports `geom_cov ≈ 1.0` for full passes, AND weights effective
+/// coverage by `(1.0 - nodata / 100.0)` so diagonal 50%-empty swaths never
+/// masquerade as `local_cov = 1.0`.
+pub(super) fn viewport_overlap_metrics(
     tick_bbox: Option<[f64; 4]>,
+    mgrs_tile_bbox: Option<[f64; 4]>,
     viewport_bbox: Option<[f64; 4]>,
-    nodata: f32,
+    nodata_pct: Option<f32>,
 ) -> (bool, f32, bool) {
+    let nodata_clamped = nodata_pct
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let nodata_val = nodata_clamped.unwrap_or(0.0);
+    let data_frac = nodata_clamped.map_or(1.0, |nd| (1.0 - nd / 100.0).clamp(0.0, 1.0));
+
     if let (Some(tb), Some(vp)) = (
         tick_bbox.filter(|&b| is_valid_non_antimeridian_bbox(b)),
         viewport_bbox.filter(|&b| is_valid_non_antimeridian_bbox(b)),
     ) {
-        let iw = tb[0].max(vp[0]);
-        let ie = tb[2].min(vp[2]);
-        let is_ = tb[1].max(vp[1]);
-        let in_ = tb[3].min(vp[3]);
-        if iw < ie && is_ < in_ {
-            let vp_area = ((vp[2] - vp[0]) * (vp[3] - vp[1])).max(1e-12);
-            let inter_area = (ie - iw) * (in_ - is_);
-            let local_cov = ((inter_area / vp_area) as f32).clamp(1e-6, 1.0);
-            let is_full_vp =
-                local_cov >= FULL_VIEWPORT_COVERAGE_MIN && nodata <= SWATH_SLIVER_NODATA_PCT;
-            (true, local_cov, is_full_vp)
-        } else {
-            (false, 0.0, false)
-        }
+        let Some(tb_in_vp) = intersect_bboxes(tb, vp) else {
+            return (false, 0.0, false);
+        };
+        let ref_box = mgrs_tile_bbox
+            .and_then(|tile_b| intersect_bboxes(tile_b, vp))
+            .unwrap_or(vp);
+        let geom_cov = match intersect_bboxes(tb, ref_box) {
+            Some(inter) => {
+                let ref_area = bbox_area(ref_box).max(1e-12);
+                ((bbox_area(inter) / ref_area) as f32).clamp(1e-6, 1.0)
+            }
+            None => {
+                let vp_area = bbox_area(vp).max(1e-12);
+                ((bbox_area(tb_in_vp) / vp_area) as f32).clamp(1e-6, 1.0)
+            }
+        };
+        let local_cov = (geom_cov * data_frac).clamp(1e-6, 1.0);
+        let is_full_vp =
+            geom_cov >= FULL_VIEWPORT_COVERAGE_MIN && nodata_val <= SWATH_SLIVER_NODATA_PCT;
+        (true, local_cov, is_full_vp)
     } else {
-        let local_cov = (1.0 - nodata / 100.0).clamp(0.0, 1.0);
-        let is_full_vp = nodata <= SWATH_SLIVER_NODATA_PCT;
+        let local_cov = data_frac;
+        let is_full_vp = nodata_val <= SWATH_SLIVER_NODATA_PCT;
         (true, local_cov, is_full_vp)
     }
 }
@@ -589,21 +708,17 @@ fn viewport_overlap_metrics(
 /// / clearest scene drawn on top, while earlier elements act as cloud-free
 /// fallback layers beneath `SCL`-masked holes).
 ///
-/// - [`SceneTemporalMode::SinglePass`]: selects at most **1** acquisition
-///   within `±SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS`, ranking viewport-covering
-///   passes (`intersects && local_cov >= 0.85 && nodata <= 25%`) ahead of
-///   non-intersecting or partial swath slivers, then closest to `target_date`
-///   (tie-break: `date <= target_date`, lower `cloud_cover`, higher `local_cov`,
-///   then `id`).
-/// - [`SceneTemporalMode::CloudFreeComposite`]: selects up to
-///   `max_composite_stack` acquisitions inside the centered window
-///   `[target_date - half_back, target_date + half_fwd]` (automatically
-///   expanding to `±min(window_days, 30)` when fewer than `max_composite_stack`
-///   viewport-intersecting scenes or no full viewport-covering pass exist),
-///   scored by viewport-local clear fraction `local_cov * (1 - cloud/100)`
-///   quantized into 2% buckets, guaranteeing a full viewport-covering base
-///   scene (`local_cov >= 0.85 && nodata <= 25%`, or highest `local_cov`) at
-///   the bottom of the stack whenever one exists.
+/// - [`SceneTemporalMode::SinglePass`]: strictly exact-date (`date == target_date`),
+///   ignoring `max_cloud_cover` so the exact acquisition on `target_date` renders
+///   honestly (and returning empty when zero passes exist on `target_date` —
+///   NEVER silently substituting another date).
+/// - [`SceneTemporalMode::CloudFreeComposite`]: strictly trailing
+///   `[target_date - (window_days - 1) ..= target_date]` (expanding strictly
+///   backward up to `target_date - max(window_days - 1, 30) ..= target_date`
+///   when no full clear pass exists — NEVER selecting future acquisitions past
+///   `target_date`), scored by `local_cov * (1 - cloud/100)` quantized into 2%
+///   buckets, guaranteeing a full viewport-covering base pass at the bottom of
+///   the stack whenever one exists.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "convenience wrapper used in tests")
@@ -639,7 +754,6 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
     viewport_bbox: Option<[f64; 4]>,
 ) -> Vec<CatalogTickItem> {
     struct Candidate<'a> {
-        date: UtcDate,
         delta_days: i64,
         cc: f32,
         nodata_pct: Option<f32>,
@@ -662,11 +776,13 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
     }
 
     let target_norm = normalize_mgrs_code(mgrs_tile);
+    let mgrs_tile_bbox = mgrs_tile_geo_bounds(&target_norm);
     let max_cc = if max_cloud_cover.is_finite() {
         max_cloud_cover.clamp(0.0, 100.0)
     } else {
         100.0
     };
+    let filter_by_cloud = !mode.is_single_pass();
     let valid_vp = viewport_bbox.filter(|&b| is_valid_non_antimeridian_bbox(b));
 
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -689,20 +805,18 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
             .filter(|v| v.is_finite())
             .unwrap_or(50.0)
             .clamp(0.0, 100.0);
-        if cc > max_cc + 1e-4 {
+        if filter_by_cloud && cc > max_cc + 1e-4 {
             continue;
         }
         let nodata_pct = tick
             .nodata_percentage
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0));
-        let nodata = nodata_pct.unwrap_or(0.0);
         let delta_days = date.days_since(target_date);
         let (intersects, local_cov, is_full_vp) =
-            viewport_overlap_metrics(tick.bbox, valid_vp, nodata);
+            viewport_overlap_metrics(tick.bbox, mgrs_tile_bbox, valid_vp, nodata_pct);
         let eff_clear = local_cov * (1.0 - cc / 100.0);
         all_eligible.push(Candidate {
-            date,
             delta_days,
             cc,
             nodata_pct,
@@ -716,23 +830,17 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
 
     match mode {
         SceneTemporalMode::SinglePass => {
+            // Strictly exact-date: NEVER substitute a pass from another day.
             let mut candidates: Vec<Candidate<'_>> = all_eligible
                 .into_iter()
-                .filter(|c| c.delta_days.abs() <= SINGLE_PASS_SEARCH_HALF_WINDOW_DAYS)
+                .filter(|c| c.delta_days == 0 && c.intersects)
                 .collect();
             if candidates.is_empty() {
                 return Vec::new();
             }
             candidates.sort_by(|a, b| {
-                let da = a.delta_days.abs();
-                let db = b.delta_days.abs();
-                let a_after = a.date > target_date;
-                let b_after = b.date > target_date;
-                b.intersects
-                    .cmp(&a.intersects)
-                    .then_with(|| b.is_full_vp.cmp(&a.is_full_vp))
-                    .then_with(|| da.cmp(&db))
-                    .then_with(|| a_after.cmp(&b_after))
+                b.is_full_vp
+                    .cmp(&a.is_full_vp)
                     .then_with(|| a.cc.total_cmp(&b.cc))
                     .then_with(|| b.local_cov.total_cmp(&a.local_cov))
                     .then_with(|| a.tick.id.cmp(&b.tick.id))
@@ -741,29 +849,25 @@ pub(crate) fn select_scenes_for_mgrs_tile_with_cap(
         }
         SceneTemporalMode::CloudFreeComposite { window_days } => {
             let cap = max_composite_stack.max(1);
-            let (half_back, half_fwd) = composite_centered_half_window(window_days);
-            let expanded =
-                i64::from(window_days.max(2)).min(MAX_COMPOSITE_FALLBACK_HALF_WINDOW_DAYS);
+            let lookback = composite_trailing_lookback_days(window_days);
+            let fallback_lookback = composite_fallback_lookback_days(window_days);
 
             let mut candidates: Vec<Candidate<'_>> = Vec::new();
             let mut fallback: Vec<Candidate<'_>> = Vec::new();
             for cand in all_eligible {
-                if cand.delta_days >= -half_back && cand.delta_days <= half_fwd {
+                // Strictly trailing: NEVER include acquisitions after `target_date`.
+                if cand.delta_days > 0 {
+                    continue;
+                }
+                if cand.delta_days >= -lookback {
                     candidates.push(cand);
-                } else if cand.delta_days.abs() <= expanded {
+                } else if cand.delta_days >= -fallback_lookback {
                     fallback.push(cand);
                 }
             }
 
-            let primary_has_clear_full = candidates
-                .iter()
-                .any(Candidate::is_clear_full_short_circuit);
-            let primary_intersecting = candidates.iter().filter(|c| c.intersects).count();
-            let primary_has_full = candidates.iter().any(|c| c.is_full_vp);
-            if !primary_has_clear_full
-                && (primary_intersecting < cap || !primary_has_full)
-                && !fallback.is_empty()
-            {
+            let primary_has_full = candidates.iter().any(|c| c.intersects && c.is_full_vp);
+            if !primary_has_full && !fallback.is_empty() {
                 candidates.extend(fallback);
             }
 

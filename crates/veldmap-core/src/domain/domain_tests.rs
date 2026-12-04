@@ -92,6 +92,13 @@ fn builtin_registries_are_valid_and_consistent() {
     assert!(s2.supports_recipe(&evi));
     assert!(!landsat.supports_recipe(&ndre));
     assert!(landsat.supports_recipe(&evi));
+    assert_eq!(s2.collection_id.as_deref(), Some("sentinel-2-c1-l2a"));
+    assert_eq!(
+        find_sensor_profile_by_collection("sentinel-2-c1-l2a")
+            .unwrap()
+            .id,
+        "sentinel-2-l2a"
+    );
     assert_eq!(
         find_sensor_profile_by_collection("sentinel-2-l2a")
             .unwrap()

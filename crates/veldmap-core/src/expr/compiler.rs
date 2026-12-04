@@ -1,7 +1,7 @@
 //! Bounded stack-machine bytecode compiler and native-`f64` VM evaluator for
 //! [`BandExpr`].
 
-use super::ast::{BandExpr, BandExprError};
+use super::ast::{BandExpr, BandExprError, BinaryOp};
 use super::{
     EXPR_DIV_EPS, MAX_EXPR_BANDS_DIFF, MAX_EXPR_BANDS_SINGLE, MAX_VM_CONSTS, MAX_VM_OPS,
     MAX_VM_STACK, VM_CONST_VEC4_COUNT, VM_OP_VEC4_COUNT, op,
@@ -195,7 +195,7 @@ impl CompiledBandExpr {
                     }
                     stack[sp - 1] = x.log10();
                 }
-                op::ADD | op::SUB | op::MUL | op::DIV | op::MIN | op::MAX | op::POW => {
+                op::ADD | op::SUB | op::MUL | op::DIV | op::MIN | op::MAX | op::POW | op::NDIFF => {
                     if sp < 2 {
                         return f64::NAN;
                     }
@@ -222,6 +222,15 @@ impl CompiledBandExpr {
                                 return f64::NAN;
                             }
                             a.powf(b)
+                        }
+                        op::NDIFF => {
+                            let a_pos = a.max(0.0);
+                            let b_pos = b.max(0.0);
+                            let denom = a_pos + b_pos;
+                            if denom < EXPR_DIV_EPS {
+                                return f64::NAN;
+                            }
+                            (a_pos - b_pos) / denom
                         }
                         _ => unreachable!(),
                     };
@@ -334,6 +343,26 @@ impl Compiler {
                 self.push_op(op::encode(op.opcode(), 0), 1, 1)
             }
             BandExpr::Binary { op, lhs, rhs } => {
+                if *op == BinaryOp::Div
+                    && let (
+                        BandExpr::Binary {
+                            op: BinaryOp::Sub,
+                            lhs: sub_a,
+                            rhs: sub_b,
+                        },
+                        BandExpr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: add_lhs,
+                            rhs: add_rhs,
+                        },
+                    ) = (lhs.as_ref(), rhs.as_ref())
+                    && ((sub_a == add_lhs && sub_b == add_rhs)
+                        || (sub_a == add_rhs && sub_b == add_lhs))
+                {
+                    self.emit(sub_a)?;
+                    self.emit(sub_b)?;
+                    return self.push_op(op::encode(op::NDIFF, 0), 2, 1);
+                }
                 self.emit(lhs)?;
                 self.emit(rhs)?;
                 self.push_op(op::encode(op.opcode(), 0), 2, 1)

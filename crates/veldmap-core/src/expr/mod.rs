@@ -79,6 +79,14 @@ pub mod op {
     pub const CLAMP: u32 = 14;
     /// Guarded binary power: `pow(base, exp)` (`NaN` when `base < 0`).
     pub const POW: u32 = 15;
+    /// Non-negative-clamped normalized difference:
+    /// `(max(a, 0) - max(b, 0)) / (max(a, 0) + max(b, 0))`
+    /// (`NaN` when `max(a, 0) + max(b, 0) < EXPR_DIV_EPS`).
+    ///
+    /// Guards negative atmospheric-correction BOA reflectance residuals
+    /// (e.g., Sentinel-2 Collection 1 L2A `offset = -0.1`) so indices remain
+    /// bounded in `[-1, 1]` instead of blowing up across zero.
+    pub const NDIFF: u32 = 16;
 
     /// Pack `(opcode, arg)` into a single `u32` VM instruction word.
     #[must_use]

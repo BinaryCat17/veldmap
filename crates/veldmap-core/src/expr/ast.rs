@@ -223,6 +223,11 @@ impl BandExpr {
     }
 
     /// Normalized difference `(b{a} - b{b}) / (b{a} + b{b})`.
+    ///
+    /// Compiles to [`op::NDIFF`], clamping negative reflectance inputs to `0.0`
+    /// so atmospheric-correction BOA offsets (e.g. Sentinel-2 Collection 1 L2A)
+    /// stay bounded in `[-1, 1]` and yield `NaN` when both clamped operands sum
+    /// below [`super::EXPR_DIV_EPS`].
     #[must_use]
     pub fn normalized_diff(a: u8, b: u8) -> Self {
         Self::binary(

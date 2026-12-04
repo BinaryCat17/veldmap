@@ -10,7 +10,8 @@ use veldmap_core::clock::{SceneTemporalMode, UtcDate};
 
 use crate::format::{format_resolution, format_source_pixel_size};
 use crate::layers::{
-    CatalogMosaicCompareMode, LayerId, LayerSummary, LayerSummaryKind, TimelineCompareMode,
+    CatalogMosaicCompareMode, DiscoveredTick, LayerId, LayerSummary, LayerSummaryKind,
+    TimelineCompareMode,
 };
 use crate::ui::layers::catalog_mosaic::{catalog_too_coarse_reason, catalog_too_coarse_tooltip};
 use crate::ui::theme;
@@ -44,7 +45,7 @@ pub(crate) struct ProvenancePillMessage {
 fn find_nearest_clear_tick(
     target: UtcDate,
     max_cloud_cover: f32,
-    ticks: &[(UtcDate, Option<f32>)],
+    ticks: &[DiscoveredTick],
 ) -> Option<UtcDate> {
     if ticks.is_empty() {
         return None;
@@ -61,10 +62,12 @@ fn find_nearest_clear_tick(
 
     let very_clear: Vec<UtcDate> = ticks
         .iter()
-        .filter(|&&(d, cc)| {
-            d != target && cc.is_some_and(|c| c.is_finite() && c <= very_clear_limit)
+        .filter(|t| {
+            t.date != target
+                && t.cloud_cover
+                    .is_some_and(|c| c.is_finite() && c <= very_clear_limit)
         })
-        .map(|&(d, _)| d)
+        .map(|t| t.date)
         .collect();
     if let Some(best) = pick_nearest(very_clear) {
         return Some(best);
@@ -72,8 +75,12 @@ fn find_nearest_clear_tick(
 
     let acceptable: Vec<UtcDate> = ticks
         .iter()
-        .filter(|&&(d, cc)| d != target && cc.is_some_and(|c| c.is_finite() && c <= threshold))
-        .map(|&(d, _)| d)
+        .filter(|t| {
+            t.date != target
+                && t.cloud_cover
+                    .is_some_and(|c| c.is_finite() && c <= threshold)
+        })
+        .map(|t| t.date)
         .collect();
     if let Some(best) = pick_nearest(acceptable) {
         return Some(best);
@@ -82,15 +89,15 @@ fn find_nearest_clear_tick(
     // Fallback: clearest tick on a different day (or any finite-cloud tick < 95%).
     ticks
         .iter()
-        .filter(|&&(d, cc)| d != target && cc.is_none_or(|c| c.is_finite() && c < 95.0))
-        .min_by(|&&(da, ca), &&(db, cb)| {
-            let ca_v = ca.unwrap_or(50.0);
-            let cb_v = cb.unwrap_or(50.0);
-            let dist_a = da.days_since(target).unsigned_abs();
-            let dist_b = db.days_since(target).unsigned_abs();
+        .filter(|t| t.date != target && t.cloud_cover.is_none_or(|c| c.is_finite() && c < 95.0))
+        .min_by(|a, b| {
+            let ca_v = a.cloud_cover.unwrap_or(50.0);
+            let cb_v = b.cloud_cover.unwrap_or(50.0);
+            let dist_a = a.date.days_since(target).unsigned_abs();
+            let dist_b = b.date.days_since(target).unsigned_abs();
             ca_v.total_cmp(&cb_v).then_with(|| dist_a.cmp(&dist_b))
         })
-        .map(|&(d, _)| d)
+        .map(|t| t.date)
 }
 
 /// Derive a concise provenance summary for the topmost visible analytical
@@ -158,11 +165,28 @@ pub(crate) fn format_provenance_pill(
                         ProvenancePillAction::JumpToDate(d),
                     )
                 });
+                let is_no_pass_on_date = cm.temporal_mode.is_single_pass()
+                    && cm.visible_open_scenes == 0
+                    && cm.winning_center_date.is_none();
+                let primary = if is_no_pass_on_date {
+                    "No pass on this date".to_owned()
+                } else {
+                    "No clear imagery on this date".to_owned()
+                };
                 let tooltip = match nearest_clear {
+                    Some(d) if is_no_pass_on_date => format!(
+                        "No Sentinel-2 pass acquired on {} over the viewport (nearest clear pass: {}).",
+                        cm.epoch_b_date,
+                        d.format_iso()
+                    ),
                     Some(d) => format!(
                         "No cloud-free Sentinel-2 pass covers the viewport on {} (nearest clear pass: {}).",
                         cm.epoch_b_date,
                         d.format_iso()
+                    ),
+                    None if is_no_pass_on_date => format!(
+                        "No Sentinel-2 pass acquired on {} over the viewport. Pick an acquisition tick or switch to Cloud-Free composite.",
+                        cm.epoch_b_date
                     ),
                     None => format!(
                         "No cloud-free Sentinel-2 pass covers the viewport on {}. Try widening the date window or increasing Max cloud.",
@@ -170,7 +194,7 @@ pub(crate) fn format_provenance_pill(
                     ),
                 };
                 return Some(ProvenancePillMessage {
-                    primary: "No clear imagery on this date".to_owned(),
+                    primary,
                     lens_badge: None,
                     scale_hint: None,
                     is_warn: true,

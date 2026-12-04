@@ -962,16 +962,34 @@ fn host_429_without_retry_after_escalates_across_fresh_tiles_and_resets_on_succe
         );
     };
 
+    // Wait until the server recorded `target_hits` AND the client processed the
+    // 429 response inside `PipelineState`'s mutex (incrementing `failed_count`
+    // atomically under the same lock as `host_limiters.record_rate_limit_backoff`)
+    // so panning to the next fresh tile never cancels the in-flight request
+    // before its 429 cooldown is applied.
+    let wait_429_settled = |target_hits: usize, expected_429s: u64| {
+        wait_hits(target_hits);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while h.pipeline().status().failed_count < expected_429s && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let actual = h.pipeline().status().failed_count;
+        assert!(
+            actual >= expected_429s,
+            "timed out waiting for client to process 429 hit {target_hits} (failed_count={actual}, expected>={expected_429s})"
+        );
+    };
+
     // Wave 1: fresh tile_a hits 429 (attempt 0 -> 100ms host cooldown).
     h.pipeline()
         .reconcile_wanted(&wanted_map([tile_a]), |_| false);
-    wait_hits(1);
+    wait_429_settled(1, 1);
 
     // Wave 2: pan onto brand-new tile_b (tile_attempt = 0) -> hits 429 after ~100ms
     // and escalates host cooldown to attempt 1 (250ms)!
     h.pipeline()
         .reconcile_wanted(&wanted_map([tile_b]), |_| false);
-    wait_hits(2);
+    wait_429_settled(2, 2);
 
     // Wave 3: pan onto brand-new tile_c (tile_attempt = 0) -> must wait for the
     // escalated ~250ms host cooldown, then succeed with 200 OK (resetting escalation!).
@@ -988,7 +1006,7 @@ fn host_429_without_retry_after_escalates_across_fresh_tiles_and_resets_on_succe
     // escalation must have reset back to attempt 0 (~100ms, NOT ~600ms!).
     h.pipeline()
         .reconcile_wanted(&wanted_map([tile_d]), |_| false);
-    wait_hits(4);
+    wait_429_settled(4, 3);
 
     h.pipeline()
         .reconcile_wanted(&wanted_map([tile_e]), |_| false);
@@ -1010,6 +1028,10 @@ fn host_429_without_retry_after_escalates_across_fresh_tiles_and_resets_on_succe
     assert!(
         gap_2_to_3 >= Duration::from_millis(190),
         "second 429 on fresh tile must escalate host cooldown to ~250ms instead of resetting to 100ms, got {gap_2_to_3:?}"
+    );
+    assert!(
+        gap_4_to_5 >= Duration::from_millis(75),
+        "reset 429 cooldown must still enforce ~100ms delay, got {gap_4_to_5:?}"
     );
     assert!(
         gap_4_to_5 < Duration::from_millis(450),

@@ -37,8 +37,12 @@ pub const MIN_UTC_YEAR: i32 = 1970;
 /// Maximum supported calendar year for ISO date parsing & NASA GIBS clamping.
 pub const MAX_UTC_YEAR: i32 = 2100;
 
-/// Default initial UTC date (`2024-07-01`) matching the default NASA GIBS
-/// imagery date when no user preference is present.
+/// Deterministic test/fixture UTC date (`2024-07-01`).
+///
+/// Gated to tests / `test-support` so production code ALWAYS initializes
+/// clocks from [`SceneClock::recent_live`] (`today - 2d`) rather than a
+/// hard-coded historical date.
+#[cfg(any(test, feature = "test-support"))]
 pub const DEFAULT_SCENE_DATE: UtcDate = UtcDate {
     year: 2024,
     month: 7,
@@ -355,7 +359,7 @@ pub struct SceneClock {
 
 impl Default for SceneClock {
     fn default() -> Self {
-        Self::from_utc_date(DEFAULT_SCENE_DATE)
+        Self::recent_live()
     }
 }
 

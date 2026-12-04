@@ -67,6 +67,45 @@ fn scene_clock_and_nodata_wire_roundtrip() {
 }
 
 #[test]
+fn empty_and_partial_scene_clock_wire_fall_back_to_recent_live_never_2024() {
+    let expected_live = UtcDate::today_utc().add_days(-2);
+
+    // 1. Completely empty `{}` falls back to `SceneClock::recent_live()` (`today - 2d`, 14d composite).
+    let empty_wire: SceneClockWire = serde_json::from_str("{}").unwrap();
+    let from_empty = SceneClock::from(&empty_wire);
+    assert!(
+        (from_empty.active_date().days_since(expected_live)).abs() <= 1,
+        "empty SceneClockWire must boot on recent_live(), got {}",
+        from_empty.active_date_iso()
+    );
+    assert_ne!(from_empty.active_date_iso(), "2024-07-01");
+    assert_eq!(
+        from_empty.mode(),
+        SceneTemporalMode::CloudFreeComposite { window_days: 14 }
+    );
+
+    // 2. Partial wire with only explicit mode keeps `recent_live()` date + requested mode.
+    let mode_only: SceneClockWire =
+        serde_json::from_str(r#"{"mode":{"mode":"single_pass"}}"#).unwrap();
+    let from_mode_only = SceneClock::from(&mode_only);
+    assert!((from_mode_only.active_date().days_since(expected_live)).abs() <= 1);
+    assert_eq!(from_mode_only.mode(), SceneTemporalMode::SinglePass);
+
+    // 3. Unknown future mode falls back cleanly to `recent_live()`'s composite mode.
+    let future_mode: SceneClockWire =
+        serde_json::from_str(r#"{"mode":{"mode":"future_ai_blend","k":3}}"#).unwrap();
+    let from_future = SceneClock::from(&future_mode);
+    assert_eq!(
+        from_future.mode(),
+        SceneTemporalMode::CloudFreeComposite { window_days: 14 }
+    );
+
+    // 4. Corrupt primitive mode MUST still fail deserialization.
+    assert!(serde_json::from_str::<SceneClockWire>(r#"{"mode":123}"#).is_err());
+    assert!(serde_json::from_str::<SceneClockWire>(r#"{"mode":"single_pass"}"#).is_err());
+}
+
+#[test]
 fn lossy_deserializers_warn_on_unknown_and_reject_primitive_mismatches() {
     #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
     #[serde(rename_all = "snake_case")]

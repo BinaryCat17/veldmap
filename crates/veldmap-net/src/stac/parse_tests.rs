@@ -441,9 +441,53 @@ fn earthsearch_boa_offset_applied_normalizes_optical_reflectance_only() {
         assert_eq!(asset_offset(not_applied, key), Some(-0.1));
     }
 
-    // 3. Absent `earthsearch:boa_offset_applied` (Planetary Computer / CDSE / raw ESA) preserves `-0.1`.
+    // 3. Absent `earthsearch:boa_offset_applied` (Planetary Computer / CDSE / raw ESA / c1-l2a) preserves `-0.1`.
     let absent = &parsed.items[2];
     for key in ["red", "green", "blue", "nir", "scl", "aot", "wvp"] {
         assert_eq!(asset_offset(absent, key), Some(-0.1));
     }
+}
+
+#[test]
+fn parses_sentinel2_c1_l2a_snow_cirrus_shadow_and_harmonized_boa_offset() {
+    let json = serde_json::json!({
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "id": "S2A_T37TFM_20261202T082227_L2A",
+            "collection": "sentinel-2-c1-l2a",
+            "bbox": [40.290518, 45.937784, 41.755571, 46.946159],
+            "properties": {
+                "datetime": "2026-12-02T08:27:09.853Z",
+                "platform": "sentinel-2a",
+                "grid:code": "MGRS-37TFM",
+                "eo:cloud_cover": 0.178606,
+                "s2:nodata_pixel_percentage": 1.820266,
+                "s2:snow_ice_percentage": 92.985767,
+                "s2:thin_cirrus_percentage": 0.061041,
+                "s2:cloud_shadow_percentage": 0.25
+            },
+            "assets": {
+                "red": {
+                    "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/37/T/FM/2026/12/S2A_T37TFM_20261202T082227_L2A/B04.tif",
+                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                    "roles": ["data", "reflectance"],
+                    "raster:bands": [{"nodata": 0, "data_type": "uint16", "spatial_resolution": 10, "scale": 0.0001, "offset": -0.1}]
+                }
+            }
+        }]
+    });
+    let parsed = parse_search_response(&json, "https://earth-search.aws.element84.com/v1/search")
+        .expect("parse c1-l2a");
+    assert_eq!(parsed.items.len(), 1);
+    let item = &parsed.items[0];
+    assert_eq!(item.collection.as_deref(), Some("sentinel-2-c1-l2a"));
+    assert_eq!(item.mgrs_tile.as_deref(), Some("MGRS-37TFM"));
+    assert!((item.cloud_cover.expect("cc") - 0.178606).abs() < 1e-4);
+    assert!((item.nodata_percentage.expect("nd") - 1.820266).abs() < 1e-4);
+    assert!((item.snow_ice_percentage.expect("snow") - 92.985_76).abs() < 1e-3);
+    assert!((item.thin_cirrus_percentage.expect("cirrus") - 0.061041).abs() < 1e-4);
+    assert!((item.cloud_shadow_percentage.expect("shadow") - 0.25).abs() < 1e-4);
+    assert_eq!(item.assets[0].raster_bands[0].scale, Some(0.0001));
+    assert_eq!(item.assets[0].raster_bands[0].offset, Some(-0.1));
 }

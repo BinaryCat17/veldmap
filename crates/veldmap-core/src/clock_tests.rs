@@ -85,7 +85,22 @@ fn utc_date_parsing_formatting_and_arithmetic() {
 
 #[test]
 fn scene_clock_state_transitions_and_provenance_modes() {
-    let mut clock = SceneClock::default();
+    // Runtime `SceneClock::default()` must always boot on `recent_live()` (never `2024-07-01`).
+    let runtime_default = SceneClock::default();
+    let expected_live = UtcDate::today_utc().add_days(-2);
+    assert!(
+        (runtime_default.active_date().days_since(expected_live)).abs() <= 1,
+        "SceneClock::default() must track today - 2d, got {}",
+        runtime_default.active_date_iso()
+    );
+    assert_eq!(
+        runtime_default.mode(),
+        SceneTemporalMode::CloudFreeComposite {
+            window_days: DEFAULT_COMPOSITE_WINDOW_DAYS,
+        }
+    );
+
+    let mut clock = SceneClock::from_utc_date(DEFAULT_SCENE_DATE);
     assert_eq!(clock.active_date(), DEFAULT_SCENE_DATE);
     assert_eq!(clock.active_date_iso(), "2024-07-01");
     assert_eq!(clock.mode(), SceneTemporalMode::SinglePass);

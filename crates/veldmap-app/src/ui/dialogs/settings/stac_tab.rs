@@ -76,7 +76,7 @@ pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) -> bool 
             ui.add(
                 egui::TextEdit::singleline(&mut profile.collection)
                     .desired_width(300.0)
-                    .hint_text("sentinel-2-l2a (optional)"),
+                    .hint_text("sentinel-2-c1-l2a (optional)"),
             );
             ui.end_row();
 

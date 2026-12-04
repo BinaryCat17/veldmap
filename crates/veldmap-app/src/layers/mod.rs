@@ -64,8 +64,8 @@ pub(crate) use manager::{
 };
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogMosaicSummary, CatalogStreamKind, SceneProvenance, external_bands_from_stac_asset,
-    resolve_stac_item_recipe_assets,
+    CatalogMosaicSummary, CatalogStreamKind, DiscoveredTick, SceneProvenance,
+    external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
 };
 #[cfg(test)]
 pub(crate) use persist::{

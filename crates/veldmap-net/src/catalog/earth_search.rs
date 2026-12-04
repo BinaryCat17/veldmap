@@ -70,6 +70,9 @@ pub const TIER1_INCLUDED_FIELDS: &[&str] = &[
     "bbox",
     "properties",
     "properties.s2:nodata_pixel_percentage",
+    "properties.s2:snow_ice_percentage",
+    "properties.s2:thin_cirrus_percentage",
+    "properties.s2:cloud_shadow_percentage",
 ];
 
 /// STAC Fields extension exclusions for Tier-1 timeline tick discovery
@@ -1008,6 +1011,9 @@ mod tests {
             datetime: Some("2025-07-12T10:20:31Z".to_owned()),
             cloud_cover: Some(1.0),
             nodata_percentage: None,
+            snow_ice_percentage: None,
+            thin_cirrus_percentage: None,
+            cloud_shadow_percentage: None,
             platform: None,
             mgrs_tile: None,
             processing_level: None,

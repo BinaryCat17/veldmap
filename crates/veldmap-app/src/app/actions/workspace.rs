@@ -152,12 +152,20 @@ impl VeldmapApp {
         draft: &crate::storage::settings::AppSettingsDraft,
         apply_basemap_selection: bool,
     ) -> bool {
+        let had_temporal = self.has_temporal_context();
         let mut needs_repaint = super::super::apply_settings_draft(
             &mut self.storage,
             &mut self.workspace_basemap_override,
             draft,
             apply_basemap_selection,
         );
+        if self.effective_basemap() == crate::storage::settings::BasemapSelection::NasaGibsViirs
+            && !self.scene_clock_user_set
+            && !had_temporal
+        {
+            self.scene
+                .restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
+        }
         needs_repaint |= self.sync_scene_settings();
         self.panels
             .settings

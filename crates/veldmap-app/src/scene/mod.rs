@@ -236,7 +236,7 @@ impl SceneState {
             None => (None, None),
         };
 
-        let scene_clock = SceneClock::default();
+        let scene_clock = SceneClock::recent_live();
         let initial_gibs_date = scene_clock.active_date_iso();
         let basemap = TileStreamManager::new(TileStreamManagerDeps {
             config: basemap_config,

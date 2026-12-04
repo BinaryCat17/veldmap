@@ -1800,3 +1800,120 @@ fn band_math_r16u_ndvi_rgb_mrt_mixed_r32f_and_direct_scientific_match_r32f_refer
         "Direct Scientific R16Uint (3500*0.0001-0.1=0.25 on [0,0.25] Grayscale) must map to white, got {direct_right:?}"
     );
 }
+
+#[test]
+fn band_math_gpu_ndiff_guards_negative_sentinel2_boa_reflectance() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let frame = utm37_test_frame();
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(lat, lon, 18_000.0);
+    let config = QuadtreeConfig::geodetic(0);
+    let (width, height) = (128u32, 128u32);
+    let mut cache = GpuTileCache::new(64 * 1024 * 1024);
+    let mut globe = TestGlobe::new_srgb(device);
+
+    // Solid pure blue base layer to verify NaN discard on both-negative/zero pixels.
+    let src_base = SourceId::from_stable_key("ndiff-neg-boa-base");
+    let (_, tex_base) = upload_overlay_tile(device, queue, &mut cache, src_base, 16, 16, |_, _| {
+        [0, 0, 255, 255]
+    });
+
+    // Four quadrants covering negative Sentinel-2 C1 L2A BOA residuals + positive parity:
+    // TL: (-0.01, +0.009) -> -1.0 (RdYlGn red, NOT +19.0 green blow-up!)
+    // TR: (-0.02, -0.005) -> NaN  (discard to pure blue base)
+    // BL: (-0.01,  0.0  ) -> NaN  (discard to pure blue base)
+    // BR: (+0.60, +0.20 ) -> +0.5 (RdYlGn green)
+    let src_b0 = SourceId::from_stable_key("ndiff-neg-boa-b0");
+    let src_b1 = SourceId::from_stable_key("ndiff-neg-boa-b1");
+    let (_, tex_b0) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        src_b0,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, y| match (x < 16, y < 16) {
+            (true, true) => -0.01,
+            (false, true) => -0.02,
+            (true, false) => -0.01,
+            (false, false) => 0.6,
+        },
+    );
+    let (_, tex_b1) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        src_b1,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, y| match (x < 16, y < 16) {
+            (true, true) => 0.009,
+            (false, true) => -0.005,
+            (true, false) => 0.0,
+            (false, false) => 0.2,
+        },
+    );
+
+    let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(single_patch_layer(
+        &frame,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap.overlays.push(DrawOverlayLayer {
+        layer_id: 9950,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            mode: DrawBandMathMode::scalar(ndvi_expr),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -1.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            rgb_input_is_srgb: false,
+            qa_mask: DrawQaMaskConfig::default(),
+            epochs: vec![DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_b0, 11, 512, 512, 1.0, 0.0, tex_b0),
+                    scratch_band(&frame, src_b1, 12, 512, 512, 1.0, 0.0, tex_b1),
+                ],
+                qa: None,
+            }],
+        })),
+    });
+
+    let pixels = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap));
+    let is_blue_base = |px: [u8; 4]| px[0] < 20 && px[1] < 20 && px[2] > 230;
+    let tl = pixel_at(&pixels, width, width / 2 - 20, height / 2 - 20);
+    let tr = pixel_at(&pixels, width, width / 2 + 20, height / 2 - 20);
+    let bl = pixel_at(&pixels, width, width / 2 - 20, height / 2 + 20);
+    let br = pixel_at(&pixels, width, width / 2 + 20, height / 2 + 20);
+
+    assert!(
+        tl[0] > 140 && tl[0] > tl[1].saturating_add(80) && tl[2] < 80,
+        "TL (-0.01, +0.009) must clamp to -1.0 (RdYlGn red, not blown-up green), got {tl:?}"
+    );
+    assert!(
+        is_blue_base(tr),
+        "TR (-0.02, -0.005) must evaluate to NaN and discard to pure blue base, got {tr:?}"
+    );
+    assert!(
+        is_blue_base(bl),
+        "BL (-0.01, 0.0) must evaluate to NaN and discard to pure blue base, got {bl:?}"
+    );
+    assert!(
+        br[1] > 140 && br[1] > br[0].saturating_add(30),
+        "BR (+0.6, +0.2) must preserve positive NDVI +0.5 (RdYlGn green), got {br:?}"
+    );
+}

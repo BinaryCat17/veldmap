@@ -7,8 +7,8 @@ use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use crate::colormap::ColormapId;
 use crate::layers::{
     BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
-    CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary,
-    TimelineCompareMode, TrackKind,
+    CatalogStreamKind, DiscoveredTick, LayerId, LayerSummary, LayerSummaryKind,
+    SingleRasterSummary, TimelineCompareMode, TrackKind,
 };
 use crate::storage::settings::BasemapSelection;
 use crate::ui::hud::provenance::{
@@ -67,7 +67,15 @@ fn sample_catalog_layer(
                 epoch_a_date: has_comparison.then(|| "2024-07-05".to_owned()),
                 epoch_b_date: "2024-07-15".to_owned(),
                 temporal_mode: SceneTemporalMode::SinglePass,
-                discovered_ticks: vec![(d1, Some(4.0)), (d2, Some(28.0)), (d3, Some(72.0))],
+                discovered_ticks: if too_coarse {
+                    Vec::new()
+                } else {
+                    vec![
+                        DiscoveredTick::new(d1, Some(4.0), None, true),
+                        DiscoveredTick::new(d2, Some(28.0), Some(12.0), true),
+                        DiscoveredTick::new(d3, Some(72.0), None, false),
+                    ]
+                },
                 winning_center_date: Some(d2),
                 no_clear_imagery: false,
                 band_math: BandMathSummary {
@@ -226,7 +234,8 @@ fn provenance_pill_handles_coarse_tile_limit_cloud_free_no_clear_and_submetre() 
     let msg_cf = format_provenance_pill(10.0, &composite).expect("cloud-free pill");
     assert_eq!(msg_cf.primary, "Cloud-Free 14d · latest 2024-07-12");
 
-    // 4. No clear imagery on selected date offers [Nearest clear pass].
+    // 4. No clear imagery on selected date offers [Nearest clear pass];
+    //    exact-date SinglePass with zero open scenes reports "No pass on this date".
     let mut no_clear = active.clone();
     if let LayerSummaryKind::CatalogMosaic(cm) = &mut no_clear[0].kind {
         cm.no_clear_imagery = true;
@@ -243,6 +252,14 @@ fn provenance_pill_handles_coarse_tile_limit_cloud_free_no_clear_and_submetre() 
             ProvenancePillAction::JumpToDate(UtcDate::new(2024, 7, 15).expect("nearest clear"))
         ))
     );
+
+    let mut no_pass = no_clear.clone();
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut no_pass[0].kind {
+        cm.visible_open_scenes = 0;
+    }
+    let msg_np = format_provenance_pill(10.0, &no_pass).expect("no-pass pill");
+    assert_eq!(msg_np.primary, "No pass on this date");
+    assert!(msg_np.is_warn);
 
     // 5. Sub-metre scale hint and local ortho precedence.
     let msg_mismatch = format_provenance_pill(0.4, &active).expect("mismatch pill");
@@ -569,6 +586,48 @@ fn timeline_source_adaptive_modes_and_too_coarse_track_hint() {
         zoom_act,
         Some(TimelineAction::ZoomToStreamingAltitude(cm_id))
     );
+
+    // 3. Regional zoom-out (`too_coarse == true`, `<= 1,000 m/px`) WITH retained
+    //    center-tile ticks must keep Timeline ticks alive instead of wiping the track!
+    let mut regional_layers = coarse_layers;
+    if let LayerSummaryKind::CatalogMosaic(cm) = &mut regional_layers[0].kind {
+        cm.viewport_mpp = 600.0;
+        cm.discovered_ticks = vec![
+            DiscoveredTick::new(d1, Some(4.0), Some(0.5), true),
+            DiscoveredTick::new(d2, Some(28.0), Some(85.0), true),
+        ];
+    }
+    let regional_ctx = project_timeline_context(&regional_layers);
+    assert!(regional_ctx.too_coarse);
+    assert_eq!(
+        regional_ctx.ticks.len(),
+        2,
+        "regional zoom-out must retain center-tile ticks on the Timeline"
+    );
+    let regional_frame = harness.run_two_frames(|ui| {
+        show_timeline(
+            ui.ctx(),
+            vp_rect,
+            safe,
+            TimelineInputs {
+                clock: SceneClock::from_utc_date(d2),
+                archive_bounds: (
+                    SENTINEL2_ARCHIVE_MIN,
+                    UtcDate::new(2026, 12, 3).expect("max"),
+                ),
+                date_range: (d1, d3),
+                context: &regional_ctx,
+            },
+            &mut coarse_state,
+        )
+    });
+    assert!(
+        !output_contains_text(
+            &regional_frame.output.shapes,
+            "Zoom in to view acquisitions here"
+        ),
+        "regional zoom-out with center-tile ticks must render the tick track rather than replacing it with the empty orbital hint"
+    );
 }
 
 #[test]
@@ -771,9 +830,9 @@ fn provenance_nearest_clear_tick_respects_strict_max_cloud_cover_threshold() {
         cm.epoch_b_date = d_target.format_iso();
         // 25% tick is much closer (5 days) than 5% tick (20 days), but exceeds max_cloud_cover=15%.
         cm.discovered_ticks = vec![
-            (d_clear_5pct, Some(5.0)),
-            (d_cloudy_25pct, Some(25.0)),
-            (d_target, Some(90.0)),
+            DiscoveredTick::new(d_clear_5pct, Some(5.0), None, true),
+            DiscoveredTick::new(d_cloudy_25pct, Some(25.0), None, false),
+            DiscoveredTick::new(d_target, Some(90.0), None, false),
         ];
     }
 

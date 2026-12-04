@@ -224,6 +224,12 @@ pub struct CatalogTickItem {
     pub cloud_cover: Option<f32>,
     /// Optional Sentinel-2 `properties["s2:nodata_pixel_percentage"]` (`0..=100`).
     pub nodata_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:snow_ice_percentage"]` (`0..=100`).
+    pub snow_ice_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:thin_cirrus_percentage"]` (`0..=100`).
+    pub thin_cirrus_percentage: Option<f32>,
+    /// Optional Sentinel-2 `properties["s2:cloud_shadow_percentage"]` (`0..=100`).
+    pub cloud_shadow_percentage: Option<f32>,
     pub platform: Option<String>,
     pub mgrs_tile: Option<String>,
     pub processing_level: Option<String>,
@@ -239,6 +245,9 @@ impl CatalogTickItem {
             datetime: item.datetime,
             cloud_cover: item.cloud_cover,
             nodata_percentage: item.nodata_percentage,
+            snow_ice_percentage: item.snow_ice_percentage,
+            thin_cirrus_percentage: item.thin_cirrus_percentage,
+            cloud_shadow_percentage: item.cloud_shadow_percentage,
             platform: item.platform,
             mgrs_tile: item.mgrs_tile,
             processing_level: item.processing_level,

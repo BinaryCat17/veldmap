@@ -9,6 +9,7 @@ mod planner;
 
 pub(crate) use catalog_mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogMosaicSummary,
+    DiscoveredTick,
 };
 pub(in crate::layers) use catalog_mosaic::{
     CatalogMosaicPendingWork, CatalogSceneSlot, CatalogSceneSlotKey, CatalogTemporalMosaic,
@@ -19,5 +20,5 @@ pub(crate) use planner::{
     external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
 };
 pub(in crate::layers) use planner::{
-    CatalogSceneOpenSpec, VISUAL_MAX_MPP, resolve_stac_item_open_plan,
+    CatalogSceneOpenSpec, VISUAL_EXIT_MPP, resolve_stac_item_open_plan,
 };

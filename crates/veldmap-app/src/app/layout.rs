@@ -1124,7 +1124,10 @@ impl VeldmapApp {
                         needs_repaint = true;
                     }
                     hud::ProvenancePillAction::JumpToDate(date) => {
-                        needs_repaint |= self.apply_ribbon_active_date(date);
+                        if self.apply_ribbon_active_date(date) {
+                            self.persist_session_snapshot(&[]);
+                            needs_repaint = true;
+                        }
                     }
                 }
             }
