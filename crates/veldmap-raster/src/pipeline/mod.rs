@@ -28,13 +28,13 @@ pub use cascade::{EmittedTile, TileEmit};
 pub use chunk_cache::SharedChunkCache;
 pub use metadata::{
     BandInfo, BandSample, BandStats, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS,
-    PlacementCrs, RasterDescription, SampleType,
+    PlacementCrs, RasterDescription, SampleType, lossless_r16u_nodata, scientific_r16u_nodata,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use plan::MAX_SOURCE_SIDE;
 pub use plan::{
-    DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, relief_stream_spec_for_band,
-    stream_spec_for_band,
+    DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, preferred_scientific_stream_spec,
+    relief_stream_spec_for_band, scientific_r16u_stream_spec_for_band, stream_spec_for_band,
 };
 pub use region::{
     ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan, RegionChunkValues,
@@ -60,7 +60,7 @@ pub(crate) use radiometry::{
     expand_u8_into_rgba, is_data_f64, normalize_alpha_u8, percentile_stretch, raw_bytes_to_rgba,
     read_native_sample_f64,
 };
-pub(crate) use resample::{Window, resample_rgba8_window};
+pub(crate) use resample::{UintResampleMode, Window, resample_rgba8_window};
 pub(crate) use singleflight::SingleflightMap;
 
 /// Shared runtime context passed into analytical raster decoding calls.

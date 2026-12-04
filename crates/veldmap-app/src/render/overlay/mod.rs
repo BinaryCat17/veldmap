@@ -1,5 +1,5 @@
 //! Depth-less post-body warp-mesh overlay renderer supporting direct `Display`
-//! (`Rgba8UnormSrgb`), `Scientific` (`R32Float` 8-tap nodata-trilinear + live
+//! (`Rgba8UnormSrgb`), `Scientific` (`R32Float`/`R16Uint` 8-tap nodata-trilinear + live
 //! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`),
 //! analytical `Relief` (`R32Float` 56 B contravariant-tangent Hillshade /
 //! Slope / Aspect), multi-geocell `DemMosaic` (`Rgba8UnormSrgb` `blend: None`

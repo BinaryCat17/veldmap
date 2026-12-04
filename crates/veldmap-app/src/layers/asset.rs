@@ -15,7 +15,7 @@ use veldmap_core::tile::{
 };
 use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 
-use crate::gpu_tiles::tile_stream_bytes;
+use crate::gpu_tiles::tile_spec_bytes;
 
 use super::CrsOverride;
 use super::live_remote::LiveRemoteHandle;
@@ -157,7 +157,7 @@ pub(super) struct LayerStream {
 
 impl LayerStream {
     pub(super) fn new(meta: PyramidMeta) -> Self {
-        let initial_bytes = tile_stream_bytes(RASTER_TILE_SIZE, meta.spec.format, meta.spec.gutter);
+        let initial_bytes = tile_spec_bytes(RASTER_TILE_SIZE, meta.spec);
         Self {
             meta,
             wanted_shared: Arc::new(Mutex::new(HashSet::new())),
@@ -541,10 +541,32 @@ impl RasterAsset {
         self.nodata_override.resolve_u32(embedded)
     }
 
+    /// Return the active 16-bit unsigned nodata sentinel when this asset is
+    /// streaming on the lossless scientific `R16Uint` optical track (`None`
+    /// for `R32Float` or when nodata is absent/disabled).
+    pub(super) fn scientific_nodata_u16(&self) -> Option<u16> {
+        let spec = self.meta().spec;
+        if !spec.is_scientific_u16() {
+            return None;
+        }
+        self.source
+            .description()
+            .scientific_r16u_nodata(spec.band, self.nodata_override)
+            .flatten()
+    }
+
     pub(super) fn set_active_stream(&mut self, spec: TileStreamSpec) -> Result<bool, String> {
-        let base_spec =
-            veldmap_raster::stream_spec_for_band(spec.band, spec.format).with_gutter(spec.gutter);
-        let effective = base_spec.with_nodata_override(self.nodata_override);
+        let effective = if spec.is_scientific() && spec.gutter == 0 {
+            veldmap_raster::preferred_scientific_stream_spec(
+                self.source.description(),
+                spec.band,
+                self.nodata_override,
+            )
+        } else {
+            veldmap_raster::stream_spec_for_band(spec.band, spec.format)
+                .with_gutter(spec.gutter)
+                .with_nodata_override(self.nodata_override)
+        };
         if self.meta().spec == effective {
             return Ok(false);
         }
@@ -563,16 +585,30 @@ impl RasterAsset {
     }
 
     /// Apply a decode-time [`NodataOverride`] to this asset, returning
-    /// `Ok(Some((source_id, superseded_spec)))` when `decode_rev` changed.
+    /// `Ok(Some((source_id, superseded_spec)))` when `decode_rev` or format
+    /// changed (including lossless `R16Uint` ↔ `R32Float` fallback when an
+    /// override moves effective nodata outside `0..=65535`).
+    ///
+    /// Pass `is_relief = true` for Terrain Relief layers so even a `gutter = 0`
+    /// fallback Relief stream strictly preserves `PixelFormat::R32Float`.
     pub(super) fn set_nodata_override(
         &mut self,
         nodata_override: NodataOverride,
+        is_relief: bool,
     ) -> Result<Option<(SourceId, TileStreamSpec)>, String> {
         let sanitized = nodata_override.sanitized();
         let old_spec = self.meta().spec;
-        let base_spec = veldmap_raster::stream_spec_for_band(old_spec.band, old_spec.format)
-            .with_gutter(old_spec.gutter);
-        let new_spec = base_spec.with_nodata_override(sanitized);
+        let new_spec = if !is_relief && old_spec.is_scientific() && old_spec.gutter == 0 {
+            veldmap_raster::preferred_scientific_stream_spec(
+                self.source.description(),
+                old_spec.band,
+                sanitized,
+            )
+        } else {
+            veldmap_raster::stream_spec_for_band(old_spec.band, old_spec.format)
+                .with_gutter(old_spec.gutter)
+                .with_nodata_override(sanitized)
+        };
         if self.nodata_override == sanitized && old_spec == new_spec {
             return Ok(None);
         }

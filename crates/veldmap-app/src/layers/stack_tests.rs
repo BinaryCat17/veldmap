@@ -631,3 +631,340 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
     let cb_back = stack.topmost_colorbar_info().expect("optical colorbar");
     assert!(cb_back.title.contains("layer_200"));
 }
+
+struct U16StubSource {
+    fp: SourceFingerprint,
+    src: SourceId,
+    desc: RasterDescription,
+    downgrade_gutter_to_zero: bool,
+}
+
+impl U16StubSource {
+    fn arc(tag: u8, nodata: Option<f64>, downgrade_gutter_to_zero: bool) -> Arc<dyn RasterSource> {
+        use veldmap_core::tile::{BandKey, PixelFormat};
+        use veldmap_raster::{BandInfo, SampleType};
+
+        let fp = SourceFingerprint::from_digest([tag; 32]);
+        let src = SourceId::from_stable_key(&format!("u16-stub-{tag}"));
+        let desc = RasterDescription {
+            width: 512,
+            height: 512,
+            bands: vec![
+                BandInfo {
+                    band_key: BandKey::Display,
+                    index: 0,
+                    name: None,
+                    units: None,
+                    pixel_format: PixelFormat::Rgba8UnormSrgb,
+                    sample_type: SampleType::U16,
+                    scale: 1.0,
+                    offset: 0.0,
+                    has_embedded_scale_offset: false,
+                    nodata,
+                    channels: 1,
+                    has_alpha: false,
+                    has_sparse_chunks: false,
+                },
+                BandInfo {
+                    band_key: BandKey::Index(0),
+                    index: 0,
+                    name: Some("B04".to_owned()),
+                    units: None,
+                    pixel_format: PixelFormat::R32Float,
+                    sample_type: SampleType::U16,
+                    scale: 0.0001,
+                    offset: -0.1,
+                    has_embedded_scale_offset: true,
+                    nodata,
+                    channels: 1,
+                    has_alpha: false,
+                    has_sparse_chunks: false,
+                },
+            ],
+            ties: Vec::new(),
+            placement: None,
+            geographic_crs: None,
+            vertical_datum: None,
+            vertical_units: None,
+            vertical_units_explicit: false,
+            binding_trouble: None,
+            levels: vec![LevelPlan {
+                serve: ServeMode::Pointwise,
+                estimated_peak_bytes: 1024,
+                fits: true,
+            }],
+        };
+        Arc::new(Self {
+            fp,
+            src,
+            desc,
+            downgrade_gutter_to_zero,
+        })
+    }
+}
+
+impl RasterSource for U16StubSource {
+    fn fingerprint(&self) -> SourceFingerprint {
+        self.fp
+    }
+
+    fn source_id(&self) -> SourceId {
+        self.src
+    }
+
+    fn description(&self) -> &RasterDescription {
+        &self.desc
+    }
+
+    fn default_stream_spec(&self) -> veldmap_core::tile::TileStreamSpec {
+        veldmap_raster::preferred_scientific_stream_spec(
+            &self.desc,
+            veldmap_core::tile::BandKey::Index(0),
+            veldmap_core::tile::NodataOverride::Source,
+        )
+    }
+
+    fn pyramid_meta(
+        &self,
+        spec: veldmap_core::tile::TileStreamSpec,
+    ) -> Result<veldmap_raster::PyramidMeta, RasterError> {
+        let resolved = if self.downgrade_gutter_to_zero && spec.gutter > 0 {
+            spec.with_gutter(0)
+        } else {
+            spec
+        };
+        Ok(veldmap_raster::PyramidMeta {
+            source: self.src,
+            spec: resolved,
+            levels: self.desc.levels.clone(),
+        })
+    }
+
+    fn pass_peak_bytes(&self, _spec: veldmap_core::tile::TileStreamSpec) -> u64 {
+        1024
+    }
+
+    fn produce_pass(
+        &self,
+        _spec: veldmap_core::tile::TileStreamSpec,
+        _ctx: &DecodeContext<'_>,
+        _emit: TileEmit<'_>,
+    ) -> Result<(), RasterError> {
+        Ok(())
+    }
+
+    fn sample_band(
+        &self,
+        _spec: veldmap_core::tile::TileStreamSpec,
+        _px: u32,
+        _py: u32,
+        _ctx: &DecodeContext<'_>,
+    ) -> Result<veldmap_raster::BandSample, RasterError> {
+        Ok(veldmap_raster::BandSample::Unavailable)
+    }
+}
+
+#[test]
+fn u16_relief_layer_with_gutter_zero_fallback_preserves_r32f_on_nodata_override() {
+    use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
+    use veldmap_raster::relief_stream_spec_for_band;
+
+    use crate::layers::asset::LayerOrigin;
+    use crate::layers::layer::{SingleRasterPartsInput, build_single_raster_parts};
+    use crate::layers::{LayerStyleSpec, SingleRasterEdit, TrackKind};
+
+    let source = U16StubSource::arc(41, Some(0.0), true);
+    let mut layer = OverlayLayer::from_source(
+        LayerId(41),
+        PathBuf::from("/tmp/u16_dem_gutter0.tif"),
+        Arc::clone(&source),
+        utm_frame(30.0),
+        LayerInitOptions {
+            visible: true,
+            opacity: 1.0,
+            crs_override: None,
+            style: Some(LayerStyleSpec {
+                band_index: Some(0),
+                track: Some(TrackKind::Relief),
+                ..LayerStyleSpec::default()
+            }),
+            local_lens: None,
+        },
+        1,
+    );
+
+    assert!(layer.style().is_relief());
+    let initial_spec = layer.single_asset().expect("single").meta().spec;
+    assert_eq!(initial_spec.format, PixelFormat::R32Float);
+    assert_eq!(initial_spec.gutter, 0);
+    assert!(!initial_spec.is_scientific_u16());
+
+    for ov in [
+        NodataOverride::Value(0.0),
+        NodataOverride::Disabled,
+        NodataOverride::Value(-9999.0),
+        NodataOverride::Source,
+    ] {
+        let (changed, _) = layer.apply_single_raster_edit(SingleRasterEdit::SetNodataOverride(ov));
+        assert!(changed, "nodata edit {ov:?} should apply");
+        assert!(layer.style().is_relief());
+        let spec = layer.single_asset().expect("single").meta().spec;
+        assert_eq!(
+            spec.format,
+            PixelFormat::R32Float,
+            "Relief layer with gutter=0 fallback must stay R32Float under {ov:?}"
+        );
+        assert_eq!(spec.gutter, 0);
+        assert!(!spec.is_scientific_u16());
+        assert_eq!(
+            spec,
+            relief_stream_spec_for_band(BandKey::Index(0))
+                .with_gutter(0)
+                .with_nodata_override(ov),
+            "Relief gutter=0 spec must carry exact single-hashed decode_rev under {ov:?}"
+        );
+
+        // Fresh build_single_raster_parts with the same Relief style + nodata_override
+        // must produce the identical TileStreamSpec.
+        let (rebuilt_asset, rebuilt_style) = build_single_raster_parts(SingleRasterPartsInput {
+            name: "u16_dem_gutter0".to_owned(),
+            origin: LayerOrigin::Local {
+                path: PathBuf::from("/tmp/u16_dem_gutter0.tif"),
+            },
+            source: Arc::clone(&source),
+            frame: utm_frame(30.0),
+            crs_override: None,
+            style: Some(LayerStyleSpec {
+                band_index: Some(0),
+                track: Some(TrackKind::Relief),
+                nodata_override: ov,
+                ..LayerStyleSpec::default()
+            }),
+            relaid: 1,
+        });
+        assert!(rebuilt_style.is_relief());
+        assert_eq!(rebuilt_asset.meta().spec, spec);
+    }
+}
+
+#[test]
+fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
+    use veldmap_core::tile::{NodataOverride, PixelFormat};
+
+    use crate::layers::asset::LayerOrigin;
+    use crate::layers::layer::{SingleRasterPartsInput, build_single_raster_parts};
+    use crate::layers::{LayerStyleSpec, TrackKind};
+
+    let source = U16StubSource::arc(42, Some(0.0), false);
+    let sequence = [
+        (NodataOverride::Source, PixelFormat::R16Uint, true),
+        (NodataOverride::Value(0.0), PixelFormat::R16Uint, true),
+        (NodataOverride::Value(-9999.0), PixelFormat::R32Float, false),
+        (NodataOverride::Value(0.0), PixelFormat::R16Uint, true),
+        (NodataOverride::Disabled, PixelFormat::R16Uint, true),
+    ];
+
+    for track in [Some(TrackKind::Scientific), None] {
+        let (mut mutated_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
+            name: "s2_b04".to_owned(),
+            origin: LayerOrigin::Local {
+                path: PathBuf::from("/tmp/s2_b04.tif"),
+            },
+            source: Arc::clone(&source),
+            frame: utm_frame(10.0),
+            crs_override: None,
+            style: Some(LayerStyleSpec {
+                band_index: track.map(|_| 0),
+                track,
+                nodata_override: NodataOverride::Source,
+                ..LayerStyleSpec::default()
+            }),
+            relaid: 1,
+        });
+
+        for &(ov, expected_fmt, expected_sci_u16) in &sequence {
+            let _ = mutated_asset
+                .set_nodata_override(ov, false)
+                .expect("set_nodata_override");
+            let mutated_spec = mutated_asset.meta().spec;
+            assert_eq!(
+                mutated_spec.format, expected_fmt,
+                "track={track:?}, ov={ov:?} mutated format"
+            );
+            assert_eq!(
+                mutated_spec.is_scientific_u16(),
+                expected_sci_u16,
+                "track={track:?}, ov={ov:?} mutated scientific_u16"
+            );
+
+            let (built_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
+                name: "s2_b04".to_owned(),
+                origin: LayerOrigin::Local {
+                    path: PathBuf::from("/tmp/s2_b04.tif"),
+                },
+                source: Arc::clone(&source),
+                frame: utm_frame(10.0),
+                crs_override: None,
+                style: Some(LayerStyleSpec {
+                    band_index: track.map(|_| 0),
+                    track,
+                    nodata_override: ov,
+                    ..LayerStyleSpec::default()
+                }),
+                relaid: 1,
+            });
+            assert_eq!(
+                built_asset.meta().spec,
+                mutated_spec,
+                "build_single_raster_parts must match set_nodata_override bit-for-bit for track={track:?}, ov={ov:?}"
+            );
+        }
+    }
+
+    // Also verify Display and Categorical tracks produce identical single-hashed
+    // specs between build_single_raster_parts and set_nodata_override.
+    for track in [TrackKind::Display, TrackKind::Categorical] {
+        let ov = NodataOverride::Value(0.0);
+        let (mut mutated_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
+            name: "s2_b04".to_owned(),
+            origin: LayerOrigin::Local {
+                path: PathBuf::from("/tmp/s2_b04.tif"),
+            },
+            source: Arc::clone(&source),
+            frame: utm_frame(10.0),
+            crs_override: None,
+            style: Some(LayerStyleSpec {
+                band_index: Some(0),
+                track: Some(track),
+                nodata_override: NodataOverride::Source,
+                ..LayerStyleSpec::default()
+            }),
+            relaid: 1,
+        });
+        let _ = mutated_asset
+            .set_nodata_override(ov, false)
+            .expect("set_nodata_override");
+
+        let (built_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
+            name: "s2_b04".to_owned(),
+            origin: LayerOrigin::Local {
+                path: PathBuf::from("/tmp/s2_b04.tif"),
+            },
+            source: Arc::clone(&source),
+            frame: utm_frame(10.0),
+            crs_override: None,
+            style: Some(LayerStyleSpec {
+                band_index: Some(0),
+                track: Some(track),
+                nodata_override: ov,
+                ..LayerStyleSpec::default()
+            }),
+            relaid: 1,
+        });
+        assert_eq!(
+            built_asset.meta().spec,
+            mutated_asset.meta().spec,
+            "build_single_raster_parts must match set_nodata_override for track={track:?}"
+        );
+    }
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
+use veldmap_core::tile::{BandKey, SourceId, StreamKey, TileStreamSpec};
 use veldmap_raster::BandStats;
 
 use crate::clamp_opacity;
@@ -57,10 +57,8 @@ impl OverlayLayer {
         }
         let check = |asset: &RasterAsset, style: &LayerStyle| {
             let spec = asset.meta().spec;
-            (spec.format == PixelFormat::R32Float
-                && !style.is_relief()
-                && style.scientific().needs_stats())
-            .then_some(spec.band)
+            (spec.is_scientific() && !style.is_relief() && style.scientific().needs_stats())
+                .then_some(spec.band)
         };
         match &self.kind {
             LayerKind::SingleRaster {
@@ -114,7 +112,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, style, .. } => {
                 if asset.source_id() == source_id
                     && asset.meta().spec.band == band
-                    && asset.meta().spec.format == PixelFormat::R32Float
+                    && asset.meta().spec.is_scientific()
                 {
                     apply(style.scientific_mut())
                 } else {
@@ -314,7 +312,7 @@ impl OverlayLayer {
                     let sanitized = nodata.sanitized();
                     let mut superseded = Vec::new();
                     let mut changed = false;
-                    match asset.set_nodata_override(sanitized) {
+                    match asset.set_nodata_override(sanitized, style.is_relief()) {
                         Ok(Some(old)) => {
                             superseded.push(old);
                             style.set_nodata_override(sanitized);

@@ -20,8 +20,8 @@ use crate::common::{
 };
 
 use super::{
-    scratch_band, single_patch_layer, upload_overlay_tile, upload_r8u_tile, upload_r16u_tile,
-    upload_r32f_tile, utm37_test_frame,
+    scratch_band, scratch_band_u16, single_patch_layer, upload_overlay_tile, upload_r8u_tile,
+    upload_r16u_scientific_tile, upload_r16u_tile, upload_r32f_tile, utm37_test_frame,
 };
 
 #[test]
@@ -888,6 +888,7 @@ fn band_math_multi_piece_and_empty_band_scratch_rendering() {
             },
             scale: 1.0,
             offset: 0.0,
+            nodata_u16: None,
         };
 
     let chm_expr = BandExpr::difference(0, 1).compile().expect("diff");
@@ -1221,5 +1222,581 @@ fn qa_mask_3x3_dilation_applies_to_visual_rgb_only_and_keeps_scalar_exact() {
     assert!(
         is_blue_base(scalar_cloud),
         "Scalar scientific mode must still mask exact cloud texel x=7, got {scalar_cloud:?}"
+    );
+}
+
+#[test]
+fn band_math_r16u_ndvi_rgb_mrt_mixed_r32f_and_direct_scientific_match_r32f_reference() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let frame = utm37_test_frame();
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(lat, lon, 18_000.0);
+    let config = QuadtreeConfig::geodetic(0);
+    let (width, height) = (128u32, 128u32);
+    let mut cache = GpuTileCache::new(64 * 1024 * 1024);
+    let mut globe = TestGlobe::new_srgb(device);
+
+    // Solid pure blue base layer to verify clean nodata = 0 discard.
+    let src_base = SourceId::from_stable_key("r16u-parity-base");
+    let (_, tex_base) = upload_overlay_tile(device, queue, &mut cache, src_base, 16, 16, |_, _| {
+        [0, 0, 255, 255]
+    });
+
+    let assert_pixels_close = |label: &str, actual: [u8; 4], expected: [u8; 4]| {
+        for ch in 0..4 {
+            assert!(
+                actual[ch].abs_diff(expected[ch]) <= 2,
+                "{label}: channel {ch} diverged (actual={actual:?}, expected={expected:?})"
+            );
+        }
+    };
+    let is_blue_base = |px: [u8; 4]| px[0] < 20 && px[1] < 20 && px[2] > 230;
+    let render_layers = |globe: &mut TestGlobe, layers: Vec<DrawOverlayLayer>| -> Vec<u8> {
+        let mut snap = build_empty_snapshot(cam, width, height, &config);
+        snap.overlays = layers;
+        render_srgb(globe, device, queue, width, height, &Arc::new(snap))
+    };
+
+    // 1. Two-band NDVI (`scale = 0.0001, offset = 0.0, nodata = 0`):
+    //    Left half = 0 (nodata -> discards to blue base); Right half = NIR 8000 (0.8), Red 2000 (0.2) -> NDVI 0.6.
+    let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+    let (_, u16_nir) = upload_r16u_scientific_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r16u-ndvi-nir"),
+        BandKey::Index(0),
+        32,
+        32,
+        Some(0),
+        |x, _| if x < 16 { 0 } else { 8000 },
+    );
+    let (_, u16_red) = upload_r16u_scientific_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r16u-ndvi-red"),
+        BandKey::Index(0),
+        32,
+        32,
+        Some(0),
+        |x, _| if x < 16 { 0 } else { 2000 },
+    );
+    let (_, f32_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r32f-ndvi-nir"),
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { f32::NAN } else { 8000.0 },
+    );
+    let (_, f32_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r32f-ndvi-red"),
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { f32::NAN } else { 2000.0 },
+    );
+
+    let ndvi_u16_layer = DrawBandMathLayer {
+        mode: DrawBandMathMode::scalar(ndvi_expr),
+        colormap: ColormapId::RdYlGn,
+        invert_colormap: false,
+        stretch_min: -1.0,
+        stretch_max: 1.0,
+        rgb_min: [0.0; 3],
+        rgb_max: [1.0; 3],
+        rgb_gamma: 1.0,
+        rgb_input_is_srgb: false,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-ndvi-nir"),
+                    10,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Some(0),
+                    Arc::clone(&u16_nir),
+                ),
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-ndvi-red"),
+                    11,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Some(0),
+                    Arc::clone(&u16_red),
+                ),
+            ],
+            qa: None,
+        }],
+    };
+    assert!(
+        ndvi_u16_layer.can_use_mrt(),
+        "homogeneous R16Uint NDVI bands must take the co-grid MRT fast path"
+    );
+
+    let ndvi_f32_layer = DrawBandMathLayer {
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-ndvi-nir"),
+                    12,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Arc::clone(&f32_nir),
+                ),
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-ndvi-red"),
+                    13,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Arc::clone(&f32_red),
+                ),
+            ],
+            qa: None,
+        }],
+        ..ndvi_u16_layer.clone()
+    };
+
+    let px_ndvi_u16 = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 201,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(ndvi_u16_layer)),
+            },
+        ],
+    );
+    let px_ndvi_f32 = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 202,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(ndvi_f32_layer)),
+            },
+        ],
+    );
+    let ndvi_left = pixel_at(&px_ndvi_u16, width, width / 2 - 20, height / 2);
+    let ndvi_right_u16 = pixel_at(&px_ndvi_u16, width, width / 2 + 20, height / 2);
+    let ndvi_right_f32 = pixel_at(&px_ndvi_f32, width, width / 2 + 20, height / 2);
+    assert!(
+        is_blue_base(ndvi_left),
+        "R16Uint NDVI nodata=0 left half must discard cleanly to blue base, got {ndvi_left:?}"
+    );
+    assert!(
+        !is_blue_base(ndvi_right_u16) && ndvi_right_u16[1] > ndvi_right_u16[0],
+        "R16Uint NDVI 0.6 right half must render lush green, got {ndvi_right_u16:?}"
+    );
+    assert_pixels_close("NDVI R16Uint vs R32Float", ndvi_right_u16, ndvi_right_f32);
+
+    // 2. Three-band Sentinel-2 L2A RGB (`scale = 0.0001, offset = -0.1, nodata = 0`, MRT fast path!):
+    //    Right half DNs: R=3500 (0.25), G=2500 (0.15), B=1500 (0.05) over [0.0, 0.35].
+    let (_, u16_r) = upload_r16u_scientific_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r16u-rgb-r"),
+        BandKey::Index(0),
+        32,
+        32,
+        Some(0),
+        |x, _| if x < 16 { 0 } else { 3500 },
+    );
+    let (_, u16_g) = upload_r16u_scientific_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r16u-rgb-g"),
+        BandKey::Index(0),
+        32,
+        32,
+        Some(0),
+        |x, _| if x < 16 { 0 } else { 2500 },
+    );
+    let (_, u16_b) = upload_r16u_scientific_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r16u-rgb-b"),
+        BandKey::Index(0),
+        32,
+        32,
+        Some(0),
+        |x, _| if x < 16 { 0 } else { 1500 },
+    );
+    let (_, f32_r) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r32f-rgb-r"),
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { f32::NAN } else { 3500.0 },
+    );
+    let (_, f32_g) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r32f-rgb-g"),
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { f32::NAN } else { 2500.0 },
+    );
+    let (_, f32_b) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        SourceId::from_stable_key("r32f-rgb-b"),
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { f32::NAN } else { 1500.0 },
+    );
+
+    let rgb_u16_layer = DrawBandMathLayer {
+        mode: DrawBandMathMode::Rgb,
+        colormap: ColormapId::Viridis,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 1.0,
+        rgb_min: [0.0; 3],
+        rgb_max: [0.35; 3],
+        rgb_gamma: 1.0,
+        rgb_input_is_srgb: false,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-rgb-r"),
+                    20,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Some(0),
+                    Arc::clone(&u16_r),
+                ),
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-rgb-g"),
+                    21,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Some(0),
+                    Arc::clone(&u16_g),
+                ),
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-rgb-b"),
+                    22,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Some(0),
+                    Arc::clone(&u16_b),
+                ),
+            ],
+            qa: None,
+        }],
+    };
+    assert!(
+        rgb_u16_layer.can_use_mrt(),
+        "homogeneous R16Uint 3-band RGB must take the co-grid MRT fast path"
+    );
+    let rgb_f32_layer = DrawBandMathLayer {
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-rgb-r"),
+                    23,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    f32_r,
+                ),
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-rgb-g"),
+                    24,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    f32_g,
+                ),
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-rgb-b"),
+                    25,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    f32_b,
+                ),
+            ],
+            qa: None,
+        }],
+        ..rgb_u16_layer.clone()
+    };
+
+    let px_rgb_u16 = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 203,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(rgb_u16_layer)),
+            },
+        ],
+    );
+    let px_rgb_f32 = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 204,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(rgb_f32_layer)),
+            },
+        ],
+    );
+    let rgb_left = pixel_at(&px_rgb_u16, width, width / 2 - 20, height / 2);
+    let rgb_right_u16 = pixel_at(&px_rgb_u16, width, width / 2 + 20, height / 2);
+    let rgb_right_f32 = pixel_at(&px_rgb_f32, width, width / 2 + 20, height / 2);
+    assert!(
+        is_blue_base(rgb_left),
+        "R16Uint RGB nodata=0 left half must discard cleanly to blue base, got {rgb_left:?}"
+    );
+    assert!(
+        rgb_right_u16[0] > rgb_right_u16[1] && rgb_right_u16[1] > rgb_right_u16[2],
+        "Sentinel-2 RGB reflectance ordering R(0.25) > G(0.15) > B(0.05) must hold, got {rgb_right_u16:?}"
+    );
+    assert_pixels_close("RGB R16Uint vs R32Float", rgb_right_u16, rgb_right_f32);
+
+    // 3. Mixed R16Uint (optical b0) + R32Float (float/DEM b1):
+    //    Must cleanly disable MRT and fall back to per-band scratch passes matching R32Float ref!
+    let diff_expr = BandExpr::parse("b0 - b1")
+        .expect("parse")
+        .compile()
+        .expect("compile");
+    let mixed_layer = DrawBandMathLayer {
+        mode: DrawBandMathMode::scalar(diff_expr),
+        colormap: ColormapId::Viridis,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 1.0,
+        rgb_min: [0.0; 3],
+        rgb_max: [1.0; 3],
+        rgb_gamma: 1.0,
+        rgb_input_is_srgb: false,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band_u16(
+                    &frame,
+                    SourceId::from_stable_key("r16u-ndvi-nir"),
+                    30,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Some(0),
+                    Arc::clone(&u16_nir),
+                ),
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-ndvi-red"),
+                    31,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Arc::clone(&f32_red),
+                ),
+            ],
+            qa: None,
+        }],
+    };
+    assert!(
+        !mixed_layer.can_use_mrt(),
+        "mixed R16Uint + R32Float BandMath must fall back to per-band scratch passes"
+    );
+    let mixed_ref = DrawBandMathLayer {
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-ndvi-nir"),
+                    32,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Arc::clone(&f32_nir),
+                ),
+                scratch_band(
+                    &frame,
+                    SourceId::from_stable_key("r32f-ndvi-red"),
+                    33,
+                    512,
+                    512,
+                    0.0001,
+                    0.0,
+                    Arc::clone(&f32_red),
+                ),
+            ],
+            qa: None,
+        }],
+        ..mixed_layer.clone()
+    };
+    let px_mixed = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 205,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(mixed_layer)),
+            },
+        ],
+    );
+    let px_mixed_ref = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            DrawOverlayLayer {
+                layer_id: 206,
+                opacity: 1.0,
+                content: DrawOverlayContent::BandMath(Box::new(mixed_ref)),
+            },
+        ],
+    );
+    assert!(
+        is_blue_base(pixel_at(&px_mixed, width, width / 2 - 20, height / 2)),
+        "Mixed R16Uint+R32Float nodata left half must discard cleanly"
+    );
+    assert_pixels_close(
+        "Mixed R16Uint+R32Float vs R32Float",
+        pixel_at(&px_mixed, width, width / 2 + 20, height / 2),
+        pixel_at(&px_mixed_ref, width, width / 2 + 20, height / 2),
+    );
+
+    // 4. Standalone Direct SingleRaster Scientific R16Uint (`overlay_scientific_u16.wgsl`) vs R32Float:
+    let px_direct_u16 = render_layers(
+        &mut globe,
+        vec![
+            single_patch_layer(
+                &frame,
+                src_base,
+                1,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Display,
+                Arc::clone(&tex_base),
+            ),
+            single_patch_layer(
+                &frame,
+                SourceId::from_stable_key("r16u-rgb-r"),
+                40,
+                MIN_WARP_SEGMENTS,
+                DrawOverlayTrack::Scientific {
+                    scale: 0.0001,
+                    offset: -0.1,
+                    stretch_min: 0.0,
+                    stretch_max: 0.25,
+                    log10_db: false,
+                    colormap: ColormapId::Grayscale,
+                    invert_colormap: false,
+                    nodata_u16: Some(0),
+                },
+                Arc::clone(&u16_r),
+            ),
+        ],
+    );
+    let direct_left = pixel_at(&px_direct_u16, width, width / 2 - 20, height / 2);
+    let direct_right = pixel_at(&px_direct_u16, width, width / 2 + 20, height / 2);
+    assert!(
+        is_blue_base(direct_left),
+        "Direct Scientific R16Uint nodata=0 must discard cleanly to blue base, got {direct_left:?}"
+    );
+    assert!(
+        direct_right[0] > 240 && direct_right[1] > 240 && direct_right[2] > 240,
+        "Direct Scientific R16Uint (3500*0.0001-0.1=0.25 on [0,0.25] Grayscale) must map to white, got {direct_right:?}"
     );
 }

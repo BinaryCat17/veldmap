@@ -159,9 +159,22 @@ pub enum PixelFormat {
     R32Float,
     /// 8-bit unsigned integer categorical/QA masks (1 byte/pixel).
     R8Uint,
-    /// 16-bit unsigned integer categorical/QA masks (2 bytes/pixel).
+    /// 16-bit unsigned integer tiles (2 bytes/pixel): used for both lossless
+    /// scientific optical bands (identified by [`SCIENTIFIC_U16_REV_BIT`] in
+    /// [`TileStreamSpec::decode_rev`]) and discrete categorical/QA masks.
     R16Uint,
 }
+
+/// Bit 29 of [`TileStreamSpec::decode_rev`] reserved to identify lossless
+/// scientific `R16Uint` optical streams (nodata-skipping numeric resampling,
+/// full `u16` mipmap chain, linear `dn * scale + offset` GPU Pass A scaling,
+/// and scalar CPU probing), keeping them strictly disjoint from discrete
+/// categorical/QA `R16Uint` streams (`bit 29 == 0`) across `TileKey`,
+/// `DiskTileKey`, `StreamKey`, and `SharedChunkCache`.
+///
+/// Preserved across all [`NodataOverride`] variants (`Source`, `Disabled` in
+/// bit 30, and `Value` in bit 31).
+pub const SCIENTIFIC_U16_REV_BIT: u32 = 0x2000_0000;
 
 impl PixelFormat {
     /// Exact unpacked byte size of a single pixel in this format.
@@ -319,9 +332,12 @@ impl NodataOverride {
     /// - [`Self::Source`] preserves `base_rev` unchanged so existing tile
     ///   caches experience zero invalidation.
     /// - [`Self::Disabled`] maps to `0x4000_0000 | (base_rev & 0x3FFF_FFFF)`.
-    /// - [`Self::Value`] maps to `0x8000_0000 | (hash & 0x7FFF_FFFF)` using a
-    ///   deterministic FNV-1a hash of `(base_rev, canonical_f64_bits)`.
+    /// - [`Self::Value`] maps to
+    ///   `0x8000_0000 | (base_rev & SCIENTIFIC_U16_REV_BIT) | (hash & 0x1FFF_FFFF)`
+    ///   using a deterministic FNV-1a hash of `(base_rev, canonical_f64_bits)`,
+    ///   preserving [`SCIENTIFIC_U16_REV_BIT`] (bit 29) across all overrides.
     pub fn decode_rev(self, base_rev: u32) -> u32 {
+        let sci_bit = base_rev & SCIENTIFIC_U16_REV_BIT;
         match self.sanitized() {
             Self::Source => base_rev,
             Self::Disabled => 0x4000_0000 | (base_rev & 0x3FFF_FFFF),
@@ -330,8 +346,8 @@ impl NodataOverride {
                 bytes[..4].copy_from_slice(&base_rev.to_le_bytes());
                 bytes[4..].copy_from_slice(&v.to_bits().to_le_bytes());
                 let h = fnv1a_64(&bytes);
-                let folded = ((h ^ (h >> 32)) as u32) & 0x7FFF_FFFF;
-                0x8000_0000 | folded
+                let folded = ((h ^ (h >> 32)) as u32) & 0x1FFF_FFFF;
+                0x8000_0000 | sci_bit | folded
             }
         }
     }
@@ -373,8 +389,22 @@ impl TileStreamSpec {
         self.with_decode_rev(nodata.decode_rev(self.decode_rev))
     }
 
+    /// Return `true` when this stream is a lossless scientific `R16Uint`
+    /// optical stream (as opposed to a discrete categorical/QA `R16Uint` mask).
+    pub const fn is_scientific_u16(self) -> bool {
+        matches!(self.format, PixelFormat::R16Uint)
+            && (self.decode_rev & SCIENTIFIC_U16_REV_BIT) != 0
+    }
+
+    /// Return `true` when this stream carries continuous scientific scalar
+    /// samples (`R32Float` or lossless scientific `R16Uint`).
+    pub const fn is_scientific(self) -> bool {
+        matches!(self.format, PixelFormat::R32Float) || self.is_scientific_u16()
+    }
+
     /// Return `true` when `self` and `other` address the same `(band, format,
-    /// gutter)` stream independent of `decode_rev`.
+    /// gutter, scientific_u16)` stream independent of `NodataOverride` revision
+    /// bits.
     pub const fn same_stream(self, other: Self) -> bool {
         let same_band = match (self.band, other.band) {
             (BandKey::Display, BandKey::Display) => true,
@@ -389,28 +419,47 @@ impl TileStreamSpec {
                 | (PixelFormat::R8Uint, PixelFormat::R8Uint)
                 | (PixelFormat::R16Uint, PixelFormat::R16Uint)
         );
-        same_band && same_format && self.gutter == other.gutter
+        same_band
+            && same_format
+            && self.gutter == other.gutter
+            && self.is_scientific_u16() == other.is_scientific_u16()
     }
 }
 
 /// Identifies one independent raster pyramid stream (`source`, `band`,
-/// `format`, `gutter`) independent of `decode_rev`.
+/// `format`, `gutter`, `scientific_u16`) independent of `NodataOverride`
+/// revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamKey {
     pub source: SourceId,
     pub band: BandKey,
     pub format: PixelFormat,
     pub gutter: u8,
+    pub scientific_u16: bool,
 }
 
 impl StreamKey {
-    /// Construct a [`StreamKey`] for `(source, band, format, gutter)`.
+    /// Construct a [`StreamKey`] for `(source, band, format, gutter)` with
+    /// default (`scientific_u16 = false`) semantics.
     pub const fn new(source: SourceId, band: BandKey, format: PixelFormat, gutter: u8) -> Self {
         Self {
             source,
             band,
             format,
             gutter,
+            scientific_u16: false,
+        }
+    }
+
+    /// Construct a [`StreamKey`] from `(source, spec)`, preserving whether an
+    /// `R16Uint` stream carries scientific optical samples vs discrete classes.
+    pub const fn from_spec(source: SourceId, spec: TileStreamSpec) -> Self {
+        Self {
+            source,
+            band: spec.band,
+            format: spec.format,
+            gutter: spec.gutter,
+            scientific_u16: spec.is_scientific_u16(),
         }
     }
 
@@ -445,5 +494,52 @@ mod tests {
             SourceFingerprint::from_hex(&format!("z{}", &hex[1..])),
             None
         );
+    }
+
+    #[test]
+    fn scientific_u16_rev_bit_survives_all_nodata_overrides_and_partitions_streams() {
+        use super::{
+            BandKey, NodataOverride, PixelFormat, SCIENTIFIC_U16_REV_BIT, SourceId, StreamKey,
+            TileStreamSpec,
+        };
+
+        let cat = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R16Uint, 0, 2);
+        let sci = TileStreamSpec::new(
+            BandKey::Index(0),
+            PixelFormat::R16Uint,
+            0,
+            2 | SCIENTIFIC_U16_REV_BIT,
+        );
+        assert!(!cat.is_scientific_u16());
+        assert!(!cat.is_scientific());
+        assert!(sci.is_scientific_u16());
+        assert!(sci.is_scientific());
+        assert!(!cat.same_stream(sci));
+
+        let src = SourceId::new(42);
+        assert_ne!(
+            StreamKey::from_spec(src, cat),
+            StreamKey::from_spec(src, sci)
+        );
+
+        for ov in [
+            NodataOverride::Source,
+            NodataOverride::Disabled,
+            NodataOverride::Value(0.0),
+            NodataOverride::Value(65535.0),
+            NodataOverride::Value(-9999.0),
+        ] {
+            let cat_ov = cat.with_nodata_override(ov);
+            let sci_ov = sci.with_nodata_override(ov);
+            assert!(
+                !cat_ov.is_scientific_u16(),
+                "cat must stay non-sci for {ov:?}"
+            );
+            assert!(sci_ov.is_scientific_u16(), "sci must stay sci for {ov:?}");
+            assert_ne!(cat_ov.decode_rev, sci_ov.decode_rev);
+            assert!(cat.same_stream(cat_ov));
+            assert!(sci.same_stream(sci_ov));
+            assert!(!cat_ov.same_stream(sci_ov));
+        }
     }
 }

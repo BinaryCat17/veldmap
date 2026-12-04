@@ -123,6 +123,20 @@ pub const OVERLAY_SCIENTIFIC_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
 );
+/// Embedded WGSL source for depth-less post-body lossless scientific (`R16Uint`) raster overlays.
+pub const OVERLAY_SCIENTIFIC_U16_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/palette_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
+    include_str!("../shaders/r16u_common.wgsl"),
+    "\n",
+    include_str!("../shaders/overlay_scientific_u16.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
+);
 /// Embedded WGSL source for depth-less post-body categorical (`R8Uint`/`R16Uint`) raster overlays.
 pub const OVERLAY_CATEGORICAL_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
@@ -166,6 +180,18 @@ pub const BAND_MATH_SCRATCH_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
 );
+/// Embedded WGSL source for single-band lossless `R16Uint` Band Math scratch rasterization.
+pub const BAND_MATH_SCRATCH_U16_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
+    include_str!("../shaders/r16u_common.wgsl"),
+    "\n",
+    include_str!("../shaders/band_math_scratch_u16.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
+);
 /// Embedded WGSL source for 2..=4 attachment MRT `R32Float` Band Math scratch rasterization.
 pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
@@ -175,6 +201,18 @@ pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_scratch_mrt.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
+);
+/// Embedded WGSL source for 2..=4 attachment MRT lossless `R16Uint` Band Math scratch rasterization.
+pub const BAND_MATH_SCRATCH_MRT_U16_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
+    include_str!("../shaders/r16u_common.wgsl"),
+    "\n",
+    include_str!("../shaders/band_math_scratch_mrt_u16.wgsl"),
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
 );
@@ -234,13 +272,19 @@ pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("xyz_overlay.wgsl", XYZ_OVERLAY_WGSL),
     ("overlay.wgsl", OVERLAY_WGSL),
     ("overlay_scientific.wgsl", OVERLAY_SCIENTIFIC_WGSL),
+    ("overlay_scientific_u16.wgsl", OVERLAY_SCIENTIFIC_U16_WGSL),
     ("overlay_categorical.wgsl", OVERLAY_CATEGORICAL_WGSL),
     ("overlay_relief.wgsl", OVERLAY_RELIEF_WGSL),
     ("vector.wgsl", VECTOR_WGSL),
     ("composite.wgsl", COMPOSITE_WGSL),
     ("scratch_nan_fill.wgsl", SCRATCH_NAN_FILL_WGSL),
     ("band_math_scratch.wgsl", BAND_MATH_SCRATCH_WGSL),
+    ("band_math_scratch_u16.wgsl", BAND_MATH_SCRATCH_U16_WGSL),
     ("band_math_scratch_mrt.wgsl", BAND_MATH_SCRATCH_MRT_WGSL),
+    (
+        "band_math_scratch_mrt_u16.wgsl",
+        BAND_MATH_SCRATCH_MRT_U16_WGSL,
+    ),
     ("band_math_mask.wgsl", BAND_MATH_MASK_WGSL),
     ("band_math_reduce.wgsl", BAND_MATH_REDUCE_WGSL),
     ("band_math_composite.wgsl", BAND_MATH_COMPOSITE_WGSL),

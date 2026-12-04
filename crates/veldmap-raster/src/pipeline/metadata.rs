@@ -5,7 +5,7 @@
 //! lives in `crate::tiff::georef`.
 
 use veldmap_core::geo::{CrsSpec, DatumWarning};
-use veldmap_core::tile::{BandKey, PixelFormat};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
 
 use super::plan::LevelPlan;
 
@@ -160,6 +160,12 @@ pub struct BandInfo {
     pub nodata: Option<f64>,
     pub channels: usize,
     pub has_alpha: bool,
+    /// True when any chunk belonging to this band (across base and overview
+    /// IFDs) is sparse (`offset == 0 || byte_count == 0`). Sparse bands require
+    /// an explicit `Some(nodata_u16)` sentinel to use lossless scientific
+    /// `R16Uint`; otherwise they fall back to `R32Float` so sparse chunks
+    /// decode to `f32::NAN` matching CPU probes.
+    pub has_sparse_chunks: bool,
 }
 
 impl BandInfo {
@@ -183,6 +189,7 @@ impl BandInfo {
             nodata,
             channels,
             has_alpha,
+            has_sparse_chunks: false,
         }
     }
 }
@@ -345,6 +352,20 @@ impl RasterDescription {
         self.bands.iter().find(|b| b.band_key == band)
     }
 
+    /// If `band` (under `nodata_override`) is eligible for the lossless
+    /// scientific `R16Uint` optical pipeline, returns `Some(nodata_u16)` where
+    /// `nodata_u16` is the exact `Option<u16>` nodata sentinel (`Some(0)` for
+    /// Sentinel-2 L2A / Landsat C2, `None` when nodata is absent or disabled).
+    /// Returns `None` when the band must remain `R32Float`.
+    pub fn scientific_r16u_nodata(
+        &self,
+        band: BandKey,
+        nodata_override: NodataOverride,
+    ) -> Option<Option<u16>> {
+        let info = self.band_info(band)?;
+        scientific_r16u_nodata(info, nodata_override)
+    }
+
     /// Iterate over individual indexed bands (`BandKey::Index(_)`).
     pub fn indexed_bands(&self) -> impl Iterator<Item = &BandInfo> {
         self.bands
@@ -360,6 +381,46 @@ impl RasterDescription {
             .iter()
             .filter(|b| matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_)))
     }
+}
+
+/// Return `Some(nodata_u16)` when `effective_nodata` can be represented
+/// losslessly in an unsigned 16-bit scientific `R16Uint` stream (`None`, or an
+/// exact finite integer in `0..=65535`). Returns `None` when `effective_nodata`
+/// is negative, fractional, non-finite, or `> 65535` (requiring `R32Float`).
+pub fn lossless_r16u_nodata(effective_nodata: Option<f64>) -> Option<Option<u16>> {
+    match effective_nodata {
+        None => Some(None),
+        Some(v)
+            if v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&v) =>
+        {
+            Some(Some(v as u16))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Return `Some(nodata_u16)` when `info` under `nodata_override` is eligible
+/// for the lossless scientific `R16Uint` optical pipeline:
+/// - native sample type is unsigned 16-bit integer (`SampleType::U16`),
+/// - scientific numeric band (`info.pixel_format == PixelFormat::R32Float`,
+///   excluding `Palette` / `Display` / discrete categorical tracks),
+/// - effective nodata after `nodata_override` is representable as `Option<u16>`,
+/// - if the band contains sparse TIFF chunks (`info.has_sparse_chunks`),
+///   effective nodata is `Some(_)` so sparse chunks fill with the nodata
+///   sentinel instead of colliding with valid `0` pixels (falling back to
+///   `R32Float` where sparse chunks decode to `f32::NAN`).
+pub fn scientific_r16u_nodata(
+    info: &BandInfo,
+    nodata_override: NodataOverride,
+) -> Option<Option<u16>> {
+    if info.sample_type != SampleType::U16 || info.pixel_format != PixelFormat::R32Float {
+        return None;
+    }
+    let effective_nodata = nodata_override.resolve(info.nodata);
+    if info.has_sparse_chunks && effective_nodata.is_none() {
+        return None;
+    }
+    lossless_r16u_nodata(effective_nodata)
 }
 
 #[cfg(test)]
@@ -383,6 +444,7 @@ mod tests {
                 nodata: None,
                 channels: 1,
                 has_alpha: false,
+                has_sparse_chunks: false,
             }],
             ties: Vec::new(),
             placement: None,
@@ -443,6 +505,63 @@ mod tests {
         assert_eq!(
             band_beats_inferred.vertical_label_for_band(BandKey::Index(0)),
             Some("ft WGS84 ellipsoid".to_owned())
+        );
+    }
+
+    #[test]
+    fn scientific_r16u_nodata_gates_sparse_bands_without_effective_nodata() {
+        let mut band = BandInfo {
+            band_key: BandKey::Index(0),
+            index: 0,
+            name: None,
+            units: None,
+            pixel_format: PixelFormat::R32Float,
+            sample_type: SampleType::U16,
+            scale: 1.0,
+            offset: 0.0,
+            has_embedded_scale_offset: false,
+            nodata: Some(0.0),
+            channels: 1,
+            has_alpha: false,
+            has_sparse_chunks: true,
+        };
+        // Sparse U16 band with effective nodata = Some(0) stays lossless R16Uint.
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Source),
+            Some(Some(0))
+        );
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Value(65535.0)),
+            Some(Some(65535))
+        );
+        // Disabling nodata on a sparse U16 band must fall back to R32Float.
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Disabled),
+            None
+        );
+
+        // Sparse U16 band with no source nodata falls back to R32Float unless
+        // an explicit u16 NodataOverride::Value is applied.
+        band.nodata = None;
+        assert_eq!(scientific_r16u_nodata(&band, NodataOverride::Source), None);
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Disabled),
+            None
+        );
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Value(0.0)),
+            Some(Some(0))
+        );
+
+        // Non-sparse U16 band with no nodata stays R16Uint (nodata = None).
+        band.has_sparse_chunks = false;
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Source),
+            Some(None)
+        );
+        assert_eq!(
+            scientific_r16u_nodata(&band, NodataOverride::Disabled),
+            Some(None)
         );
     }
 }

@@ -8,11 +8,11 @@ use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_core::tile::{DecodedTile, NodataOverride, RASTER_TILE_SIZE, StreamKey, TileKey};
 use veldmap_raster::{
     AdmittedPass, DecodeJob, DecodeJobKey, PyramidMeta, RasterError, RasterSource,
-    generate_tile_mipmaps,
+    generate_stream_tile_mipmaps,
 };
 use veldmap_storage::DiskTileKey;
 
-use crate::gpu_tiles::tile_stream_bytes;
+use crate::gpu_tiles::tile_spec_bytes;
 
 use super::super::disk_cache::{TileWriteBatch, load_cached_tile};
 use super::super::runtime::OverlayRuntime;
@@ -111,6 +111,17 @@ enum CacheDrainOutcome {
     NeedsPass(HashSet<TileKey>),
 }
 
+fn scientific_u16_nodata_for_pass(spec: &PassJobSpec) -> Option<u16> {
+    let stream_spec = spec.meta.spec;
+    if !stream_spec.is_scientific_u16() {
+        return None;
+    }
+    spec.source
+        .description()
+        .scientific_r16u_nodata(stream_spec.band, spec.nodata_override)
+        .flatten()
+}
+
 /// Stream any disk-cache hits (`Qoi` or `Lz4Raw`) for `spec.admitted.tiles`
 /// immediately (never buffering an entire rung in RAM or discarding partial
 /// hits on 1 miss).
@@ -124,6 +135,7 @@ fn drain_pass_cache_hits(spec: &PassJobSpec) -> CacheDrainOutcome {
     let stream_key = spec.admitted.key;
     let pass_id = spec.admitted.pass_id;
     let pass_cancel = &spec.admitted.cancel;
+    let sci_u16_nodata = scientific_u16_nodata_for_pass(spec);
     let mut already_hit: HashSet<TileKey> = HashSet::new();
     let mut any_miss = false;
     let mut dk = DiskTileKey::from_tile_key(spec.fingerprint_hex.clone(), &first_tk);
@@ -134,7 +146,7 @@ fn drain_pass_cache_hits(spec: &PassJobSpec) -> CacheDrainOutcome {
         dk.level = tk.level;
         dk.x = tk.x;
         dk.y = tk.y;
-        if let Some(tile) = load_cached_tile(disk, &dk) {
+        if let Some(tile) = load_cached_tile(disk, &dk, sci_u16_nodata) {
             if deliver_pass_tile(&spec.runtime, stream_key, pass_id, tk, tile, pass_cancel) {
                 already_hit.insert(tk);
             }
@@ -168,6 +180,7 @@ fn run_source_pass(
         .collect();
     let max_level = spec.meta.max_level();
     let stream_spec = spec.meta.spec;
+    let sci_u16_nodata = scientific_u16_nodata_for_pass(spec);
     let mut write_batch = TileWriteBatch::new();
     let ctx = spec
         .runtime
@@ -206,7 +219,7 @@ fn run_source_pass(
             || initial_missing.contains(&tk)
             || lock_unpoisoned(&spec.wanted_shared).contains(&tk);
         if should_upload {
-            generate_tile_mipmaps(&mut tile);
+            generate_stream_tile_mipmaps(&mut tile, stream_spec, sci_u16_nodata);
             let _ = deliver_pass_tile(&spec.runtime, stream_key, pass_id, tk, tile, pass_cancel);
         }
         Ok(())
@@ -280,11 +293,7 @@ pub(super) fn submit_pass_job(spec: PassJobSpec) {
     let job = DecodeJob {
         key: DecodeJobKey::Pass(stream_key),
         priority: veldmap_core::tile::TilePriority::default(),
-        queued_bytes: queued_bytes.max(tile_stream_bytes(
-            RASTER_TILE_SIZE,
-            spec.meta.spec.format,
-            spec.meta.spec.gutter,
-        )),
+        queued_bytes: queued_bytes.max(tile_spec_bytes(RASTER_TILE_SIZE, spec.meta.spec)),
         cancel: pass_cancel,
         work: Box::new(move || run_pass_job(spec, guard)),
     };

@@ -8,7 +8,9 @@ use veldmap_core::tile::{PixelFormat, RASTER_TILE_SIZE, grid_dim, tile_extent};
 
 use crate::RasterError;
 
-use super::resample::{bleed_alpha, halve_f32, halve_rgba8, halve_uint_nearest};
+use super::resample::{
+    UintResampleMode, bleed_alpha, halve_f32, halve_r16u, halve_rgba8, halve_uint_nearest,
+};
 
 /// Structured tile payload emitted by [`super::RasterSource::produce_pass`]
 /// and internal pyramid drivers.
@@ -195,18 +197,41 @@ fn push_f32_gutter1_row(
 pub(crate) struct Cascade {
     format: PixelFormat,
     gutter: u8,
+    uint_mode: UintResampleMode,
     bands: Vec<CascadeBand>,
 }
 
 impl Cascade {
     /// Allocate cascade bands for `format` and `gutter` (`0` or `1` on
-    /// `R32Float`) from `base_level` up to the single-tile apex.
+    /// `R32Float`) from `base_level` up to the single-tile apex, using
+    /// nearest-neighbor resampling for `R8Uint`/`R16Uint`.
     pub(crate) fn new(
         base_level: u8,
         base_w: u32,
         base_h: u32,
         format: PixelFormat,
         gutter: u8,
+    ) -> Self {
+        Self::with_uint_mode(
+            base_level,
+            base_w,
+            base_h,
+            format,
+            gutter,
+            UintResampleMode::Nearest,
+        )
+    }
+
+    /// Allocate cascade bands with explicit unsigned-integer resampling
+    /// semantics (`Nearest` for categorical/QA vs `ScientificU16` for
+    /// lossless scientific optical `R16Uint`).
+    pub(crate) fn with_uint_mode(
+        base_level: u8,
+        base_w: u32,
+        base_h: u32,
+        format: PixelFormat,
+        gutter: u8,
+        uint_mode: UintResampleMode,
     ) -> Self {
         let effective_gutter = if gutter == 1 && format == PixelFormat::R32Float {
             1
@@ -230,6 +255,7 @@ impl Cascade {
         Self {
             format,
             gutter: effective_gutter,
+            uint_mode,
             bands,
         }
     }
@@ -388,10 +414,13 @@ impl Cascade {
             let band = &self.bands[i];
             let filled = &band.buf[..width_usize * (rows as usize) * bpp];
             debug_assert_eq!(width.div_ceil(2), self.bands[i + 1].width);
-            let halved = match self.format {
-                PixelFormat::Rgba8UnormSrgb => halve_rgba8(filled, width, rows),
-                PixelFormat::R32Float => halve_f32(filled, width, rows),
-                PixelFormat::R8Uint | PixelFormat::R16Uint => {
+            let halved = match (self.format, self.uint_mode) {
+                (PixelFormat::Rgba8UnormSrgb, _) => halve_rgba8(filled, width, rows),
+                (PixelFormat::R32Float, _) => halve_f32(filled, width, rows),
+                (PixelFormat::R16Uint, UintResampleMode::ScientificU16 { nodata }) => {
+                    halve_r16u(filled, width, rows, nodata)
+                }
+                (PixelFormat::R8Uint | PixelFormat::R16Uint, _) => {
                     halve_uint_nearest(filled, width, rows, bpp)
                 }
             };

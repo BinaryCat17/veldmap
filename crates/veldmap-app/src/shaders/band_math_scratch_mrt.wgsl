@@ -12,6 +12,7 @@ struct ScratchMrtPatchUniform {
     uv_rects: array<vec4<f32>, 4>,
     scale_offsets: array<vec4<f32>, 4>,
     mip_counts: vec4<u32>,
+    nodata_values: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;

@@ -259,18 +259,20 @@ fn finish_timeline_scalar_diff<'layers>(
                     stretch_max: diff.stretch_max as f32,
                     qa_mask: DrawQaMaskConfig::default(),
                     epoch_a: vec![DrawBandEpoch {
-                        bands: vec![DrawScratchBand::new(
+                        bands: vec![DrawScratchBand::new_with_nodata(
                             warp_a,
                             scale_a as f32,
                             offset_a as f32,
+                            asset_a.scientific_nodata_u16(),
                         )],
                         qa: None,
                     }],
                     epoch_b: vec![DrawBandEpoch {
-                        bands: vec![DrawScratchBand::new(
+                        bands: vec![DrawScratchBand::new_with_nodata(
                             warp_b,
                             scale_b as f32,
                             offset_b as f32,
+                            asset_b.scientific_nodata_u16(),
                         )],
                         qa: None,
                     }],

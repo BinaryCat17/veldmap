@@ -56,7 +56,9 @@ pub use basemap::{
 pub use image_codec::{MAX_PNG_ENCODE_BYTES, MAX_PNG_ENCODE_SIDE, encode_png_rgba8};
 #[cfg(any(test, feature = "test-support"))]
 pub use image_codec::{has_jpeg_magic, has_png_magic, has_webp_magic};
-pub use mipmap::generate_tile_mipmaps;
+pub use mipmap::{
+    generate_r16u_scientific_mipmaps, generate_stream_tile_mipmaps, generate_tile_mipmaps,
+};
 pub use open::{
     OpenRasterOptions, OpenedRaster, SidecarReader, open_raster, open_raster_with_options,
 };
@@ -68,8 +70,9 @@ pub use pipeline::{
     RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, ServeMode, SharedChunkCache,
     TileEmit, TileFailureOutcome, TileScheduler, aligned_block_footprint_bytes,
     batch_region_chunk_plans, coalesce_byte_ranges, collect_batch_prefetch_plan,
-    frame_from_description_with_override, prefetch_plan_footprint_bytes,
-    relief_stream_spec_for_band, stream_spec_for_band,
+    frame_from_description_with_override, lossless_r16u_nodata, preferred_scientific_stream_spec,
+    prefetch_plan_footprint_bytes, relief_stream_spec_for_band, scientific_r16u_nodata,
+    scientific_r16u_stream_spec_for_band, stream_spec_for_band,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use pipeline::{MAX_SOURCE_SIDE, frame_from_description};

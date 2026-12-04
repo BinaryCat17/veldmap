@@ -33,7 +33,8 @@ struct ScientificPatchUniform {
     invert_colormap: u32,
     /// Number of uploaded mip levels (`>= 1`) on `tile_tex`.
     mip_count: u32,
-    _pad0: u32,
+    /// Unused for `R32Float` (carries `u16` nodata sentinel for `R16Uint`).
+    nodata_u32: u32,
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;

@@ -298,8 +298,7 @@ fn resolve_single_asset_target<'a>(
     let spec = asset.meta().spec;
     let band_info = asset.description().band_info(spec.band);
     let has_affine = band_info.is_some_and(has_affine_scaling);
-    let log10_db =
-        spec.format == PixelFormat::R32Float && style.scientific().preset().is_log10_db();
+    let log10_db = spec.is_scientific() && style.scientific().preset().is_log10_db();
     if style.is_relief() && spec.format == PixelFormat::R32Float {
         ResolvedProbeTarget::Terrain {
             source: TerrainProbeSource::Open(asset),

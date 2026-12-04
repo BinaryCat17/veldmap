@@ -313,7 +313,13 @@ impl TiffSource {
             per_band_nodata,
             display_nodata,
             initial_mapping,
-        } = build_bands_and_stretch(&base_ifd, meta.nodata_f64, &meta.gdal_meta, external_bands);
+        } = build_bands_and_stretch(
+            &base_ifd,
+            &cached_overviews,
+            meta.nodata_f64,
+            &meta.gdal_meta,
+            external_bands,
+        );
 
         let mut ifds = Vec::with_capacity(1 + cached_overviews.len());
         ifds.push(base_ifd);

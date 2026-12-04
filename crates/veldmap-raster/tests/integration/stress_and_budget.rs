@@ -166,12 +166,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
         let started = Arc::clone(&bulk_started);
         let rel = release_bulk.clone();
         let pass_cancel = shutdown.child_token();
-        let pass_key = StreamKey {
-            source: SourceId::new(100 + u64::from(x)),
-            band: BandKey::Display,
-            format: PixelFormat::Rgba8UnormSrgb,
-            gutter: 0,
-        };
+        let pass_key = StreamKey::display(SourceId::new(100 + u64::from(x)));
         assert!(bulk_handle.submit(DecodeJob {
             key: DecodeJobKey::Pass(pass_key),
             priority: TilePriority::default(),

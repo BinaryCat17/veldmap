@@ -599,3 +599,303 @@ fn read_tiff_datetime_handles_eof_ifd_beyond_64k_classic_bigtiff_and_big_endian(
         None
     );
 }
+
+#[test]
+fn scientific_r16u_optical_tiff_decodes_resamples_probes_and_falls_back_on_non_u16_override() {
+    use veldmap_core::tile::NodataOverride;
+    use veldmap_raster::{
+        ChunkCachePolicy, RegionChunkValues, preferred_scientific_stream_spec, stream_spec_for_band,
+    };
+
+    let harness = DecodeHarness::new();
+    let ctx = harness.ctx();
+
+    // 4x2 Sentinel-2-like single-band U16 GeoTIFF (`nodata = 0`, `scale = 0.0001`, `offset = -0.1`).
+    let samples: [u16; 8] = [1000, 0, 0, 0, 3000, 0, 0, 0];
+    let mut u16_tif = Vec::new();
+    {
+        let mut enc = TiffEncoder::new(Cursor::new(&mut u16_tif)).expect("enc");
+        let mut dir = enc.image_directory().expect("dir");
+        write_ifd_header(
+            &mut dir,
+            &TiffIfdHeader {
+                width: 4,
+                height: 2,
+                samples_per_pixel: 1,
+                bits_per_sample: &[16],
+                photometric: 1,
+                compression: 1,
+                planar_configuration: 1,
+                sample_format: Some(1), // Uint
+                is_overview: false,
+            },
+        );
+        dir.write_tag(Tag::GdalNodata, "0").expect("nodata");
+        dir.write_tag(
+            Tag::Unknown(42112),
+            "<GDALMetadata><Item name=\"SCALE\" sample=\"0\">0.0001</Item><Item name=\"OFFSET\" sample=\"0\">-0.1</Item></GDALMetadata>",
+        )
+        .expect("gdal_meta");
+        let sample_bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        write_single_strip_u32(&mut dir, 2, &sample_bytes);
+        dir.finish().expect("finish");
+    }
+
+    let src = open_mem_tiff(u16_tif, &harness.budget, &harness.cancel).expect("open u16");
+    let default_spec = src.default_stream_spec();
+    assert_eq!(default_spec.format, PixelFormat::R16Uint);
+    assert!(
+        default_spec.is_scientific_u16(),
+        "single-band optical U16 GeoTIFF must default to scientific R16Uint"
+    );
+
+    // 1. Decode level-0 tile as lossless R16Uint (2 B/px) and verify exact DNs.
+    let tile = src
+        .decode_pointwise_tile(default_spec, 0, 0, 0, &ctx)
+        .expect("decode r16u");
+    assert_eq!(tile.format(), PixelFormat::R16Uint);
+    let decoded_dns: Vec<u16> = tile
+        .data()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+        .collect();
+    assert_eq!(decoded_dns, samples.as_slice());
+
+    // 2. CPU Hover/Inspect probe hits warm SharedChunkCache and returns BandSample::Scalar
+    //    matching f32 physical scaling (`dn * 0.0001 - 0.1`) to < 1e-6.
+    assert_eq!(
+        src.sample_band(default_spec, 1, 0, &ctx).expect("probe nd"),
+        BandSample::Nodata
+    );
+    match src
+        .sample_band(default_spec, 0, 1, &ctx)
+        .expect("probe valid")
+    {
+        BandSample::Scalar { raw, physical } => {
+            assert_eq!(raw, 3000.0);
+            let expected = 3000.0_f64.mul_add(0.0001, -0.1);
+            assert!((physical - expected).abs() < 1e-9);
+            let gpu_f32 = 3000.0_f32.mul_add(0.0001, -0.1);
+            assert!((physical as f32 - gpu_f32).abs() < 1e-6);
+        }
+        other => panic!("expected Scalar sample for scientific R16Uint, got {other:?}"),
+    }
+
+    // 3. Categorical R16Uint on the same file remains strictly disjoint & returns Categorical.
+    let cat_spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R16Uint);
+    assert!(!cat_spec.is_scientific_u16());
+    assert_eq!(
+        src.sample_band(cat_spec, 0, 1, &ctx).expect("probe cat"),
+        BandSample::Categorical(3000)
+    );
+
+    // 4. Region reader on scientific R16Uint returns ScalarF64 matching physical values.
+    let region = src
+        .read_region_chunk(default_spec, 0, ChunkCachePolicy::ReadWrite, &ctx)
+        .expect("read region");
+    match region.values {
+        RegionChunkValues::ScalarF64(vals) => {
+            assert!((vals[0] - 0.0).abs() < 1e-9); // 1000 * 0.0001 - 0.1 == 0.0
+            assert!(vals[1].is_nan());
+            assert!((vals[4] - 0.2).abs() < 1e-9); // 3000 * 0.0001 - 0.1 == 0.2
+        }
+        other => panic!("expected ScalarF64 region chunk, got {other:?}"),
+    }
+
+    // 5. NodataOverride eligibility: non-u16 overrides fall back cleanly to R32Float;
+    //    Disabled and exact u16 values stay lossless R16Uint.
+    let desc = src.description();
+    assert!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Source)
+            .is_scientific_u16()
+    );
+    assert!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Disabled)
+            .is_scientific_u16()
+    );
+    assert!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Value(65535.0))
+            .is_scientific_u16()
+    );
+    assert_eq!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Value(-9999.0))
+            .format,
+        PixelFormat::R32Float
+    );
+    assert_eq!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Value(0.5))
+            .format,
+        PixelFormat::R32Float
+    );
+    assert_eq!(
+        preferred_scientific_stream_spec(desc, BandKey::Index(0), NodataOverride::Value(70000.0))
+            .format,
+        PixelFormat::R32Float
+    );
+}
+
+#[test]
+fn sparse_u16_tiff_keeps_r16u_with_nodata_and_falls_back_to_r32f_without_nodata() {
+    use veldmap_core::tile::NodataOverride;
+    use veldmap_raster::preferred_scientific_stream_spec;
+
+    let harness = DecodeHarness::new();
+    let ctx = harness.ctx();
+
+    let build_sparse_u16_tiff = |nodata_tag: Option<&str>, sparse_only_in_overview: bool| {
+        let mut buf = Vec::new();
+        {
+            let mut enc = TiffEncoder::new(Cursor::new(&mut buf)).expect("enc");
+            // Base IFD (4x4 U16)
+            {
+                let mut dir = enc.image_directory().expect("base dir");
+                write_ifd_header(
+                    &mut dir,
+                    &TiffIfdHeader {
+                        width: 4,
+                        height: 4,
+                        samples_per_pixel: 1,
+                        bits_per_sample: &[16],
+                        photometric: 1,
+                        compression: 1,
+                        planar_configuration: 1,
+                        sample_format: Some(1),
+                        is_overview: false,
+                    },
+                );
+                if let Some(nd) = nodata_tag {
+                    dir.write_tag(Tag::GdalNodata, nd).expect("nodata");
+                }
+                if sparse_only_in_overview {
+                    let pixels: Vec<u8> =
+                        [2500u16; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    write_single_strip_u32(&mut dir, 4, &pixels);
+                } else {
+                    dir.write_tag(Tag::RowsPerStrip, 4u32).expect("rps");
+                    dir.write_tag(Tag::StripOffsets, &[0u32][..]).expect("off");
+                    dir.write_tag(Tag::StripByteCounts, &[0u32][..])
+                        .expect("bc");
+                }
+                dir.finish().expect("finish base");
+            }
+            if sparse_only_in_overview {
+                // Overview IFD (2x2 U16) with a sparse strip.
+                let mut dir = enc.image_directory().expect("ov dir");
+                write_ifd_header(
+                    &mut dir,
+                    &TiffIfdHeader {
+                        width: 2,
+                        height: 2,
+                        samples_per_pixel: 1,
+                        bits_per_sample: &[16],
+                        photometric: 1,
+                        compression: 1,
+                        planar_configuration: 1,
+                        sample_format: Some(1),
+                        is_overview: true,
+                    },
+                );
+                dir.write_tag(Tag::RowsPerStrip, 2u32).expect("ov rps");
+                dir.write_tag(Tag::StripOffsets, &[0u32][..])
+                    .expect("ov off");
+                dir.write_tag(Tag::StripByteCounts, &[0u32][..])
+                    .expect("ov bc");
+                dir.finish().expect("finish ov");
+            }
+        }
+        open_mem_tiff(buf, &harness.budget, &harness.cancel).expect("open sparse U16 TIFF")
+    };
+
+    // 1. Sparse U16 TIFF with nodata = Some(0) stays R16Uint for Source, but
+    //    falls back to R32Float when NodataOverride::Disabled clears nodata.
+    let sparse_nd0 = build_sparse_u16_tiff(Some("0"), false);
+    let band0_nd0 = sparse_nd0
+        .description()
+        .band_info(BandKey::Index(0))
+        .expect("band 0");
+    assert!(band0_nd0.has_sparse_chunks);
+    assert!(
+        sparse_nd0.default_stream_spec().is_scientific_u16(),
+        "sparse U16 TIFF with nodata = 0 must stay lossless R16Uint"
+    );
+    assert!(
+        preferred_scientific_stream_spec(
+            sparse_nd0.description(),
+            BandKey::Index(0),
+            NodataOverride::Source
+        )
+        .is_scientific_u16()
+    );
+    assert_eq!(
+        preferred_scientific_stream_spec(
+            sparse_nd0.description(),
+            BandKey::Index(0),
+            NodataOverride::Disabled
+        )
+        .format,
+        PixelFormat::R32Float,
+        "disabling nodata on a sparse U16 TIFF must fall back to R32Float"
+    );
+
+    // 2. Sparse U16 TIFF with nodata = None falls back to R32Float (where
+    //    sparse chunks decode to f32::NAN matching CPU BandSample::Nodata),
+    //    and upgrades to R16Uint only if an explicit u16 override is supplied.
+    let sparse_no_nd = build_sparse_u16_tiff(None, false);
+    let band0_none = sparse_no_nd
+        .description()
+        .band_info(BandKey::Index(0))
+        .expect("band 0");
+    assert!(band0_none.has_sparse_chunks);
+    let fallback_spec = sparse_no_nd.default_stream_spec();
+    assert_eq!(fallback_spec.format, PixelFormat::R32Float);
+    assert_eq!(
+        preferred_scientific_stream_spec(
+            sparse_no_nd.description(),
+            BandKey::Index(0),
+            NodataOverride::Disabled
+        )
+        .format,
+        PixelFormat::R32Float
+    );
+    assert!(
+        preferred_scientific_stream_spec(
+            sparse_no_nd.description(),
+            BandKey::Index(0),
+            NodataOverride::Value(0.0)
+        )
+        .is_scientific_u16()
+    );
+    // Verify decoded R32Float tile pixels are NaN (matching CPU BandSample::Nodata).
+    let tile = sparse_no_nd
+        .decode_pointwise_tile(fallback_spec, 0, 0, 0, &ctx)
+        .expect("decode sparse fallback tile");
+    assert_eq!(tile.format(), PixelFormat::R32Float);
+    let first_px = f32::from_ne_bytes(tile.data()[0..4].try_into().expect("4 bytes"));
+    assert!(
+        first_px.is_nan(),
+        "sparse R32Float fallback pixel must be NaN"
+    );
+    assert_eq!(
+        sparse_no_nd
+            .sample_band(fallback_spec, 0, 0, &ctx)
+            .expect("probe sparse"),
+        BandSample::Nodata
+    );
+
+    // 3. Dense base IFD + sparse overview IFD also detects `has_sparse_chunks`.
+    let sparse_ov = build_sparse_u16_tiff(None, true);
+    assert!(
+        sparse_ov
+            .description()
+            .band_info(BandKey::Index(0))
+            .expect("band 0")
+            .has_sparse_chunks,
+        "sparse overview IFD must set BandInfo::has_sparse_chunks"
+    );
+    assert_eq!(
+        sparse_ov.default_stream_spec().format,
+        PixelFormat::R32Float
+    );
+}

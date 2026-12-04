@@ -144,11 +144,17 @@ pub(super) fn build_single_raster_parts(
         .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
             s.nodata_override.sanitized()
         });
-    let base_preferred_spec = style
+    let preferred_spec = style
         .as_ref()
         .and_then(|s| s.resolve_stream_spec(desc))
-        .unwrap_or_else(|| source.default_stream_spec());
-    let preferred_spec = base_preferred_spec.with_nodata_override(nodata_override);
+        .unwrap_or_else(|| {
+            let def = source.default_stream_spec();
+            if def.is_scientific() && def.gutter == 0 {
+                veldmap_raster::preferred_scientific_stream_spec(desc, def.band, nodata_override)
+            } else {
+                def.with_nodata_override(nodata_override)
+            }
+        });
     let fallback_spec = veldmap_raster::DISPLAY_STREAM_SPEC.with_nodata_override(nodata_override);
     let meta = source
         .pyramid_meta(preferred_spec)

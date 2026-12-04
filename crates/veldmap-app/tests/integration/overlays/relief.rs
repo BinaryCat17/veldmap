@@ -279,6 +279,7 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
                 log10_db: false,
                 colormap: ColormapId::Viridis,
                 invert_colormap: false,
+                nodata_u16: None,
             },
             texture: Arc::clone(&tex_ramp),
         })],
@@ -585,6 +586,7 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
             },
             scale: 1.0,
             offset: 0.0,
+            nodata_u16: None,
         }
     };
 

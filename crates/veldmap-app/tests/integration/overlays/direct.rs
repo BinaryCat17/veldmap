@@ -421,6 +421,7 @@ fn scientific_r32float_nodata_linear_db_and_trilinear_render_and_sweep_cleanly()
         log10_db: false,
         colormap: ColormapId::Grayscale,
         invert_colormap: false,
+        nodata_u16: None,
     };
     let snap = build_sci_snap(cam, linear_track.clone());
     let pixels = render_srgb(&mut globe, device, queue, width, height, &snap);
@@ -447,6 +448,7 @@ fn scientific_r32float_nodata_linear_db_and_trilinear_render_and_sweep_cleanly()
             log10_db: true,
             colormap: ColormapId::Grayscale,
             invert_colormap: false,
+            nodata_u16: None,
         },
     );
     let pixels_db = render_srgb(&mut globe, device, queue, width, height, &snap_db);

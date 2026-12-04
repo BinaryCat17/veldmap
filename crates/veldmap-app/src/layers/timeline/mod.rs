@@ -16,7 +16,7 @@ use veldmap_core::clock::UtcDate;
 use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey};
+use veldmap_core::tile::{BandKey, SourceId, StreamKey};
 
 use crate::clamp_unit_ratio;
 use crate::colormap::ColormapId;
@@ -540,7 +540,7 @@ impl TimelineLayerData {
                     SceneContent::Single(asset)
                         if asset.source_id() == source_id
                             && asset.meta().spec.band == band
-                            && asset.meta().spec.format == PixelFormat::R32Float
+                            && asset.meta().spec.is_scientific()
                 )
             });
         if !matches_ready {

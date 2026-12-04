@@ -61,6 +61,21 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
                 log10_db: sci.preset().is_log10_db(),
                 colormap: sci.colormap(),
                 invert_colormap: sci.invert_colormap(),
+                nodata_u16: None,
+            }
+        }
+        PixelFormat::R16Uint if spec.is_scientific_u16() => {
+            let (scale, offset) = asset.band_scale_offset();
+            let sci = style.scientific();
+            DrawOverlayTrack::Scientific {
+                scale: scale as f32,
+                offset: offset as f32,
+                stretch_min: sci.min() as f32,
+                stretch_max: sci.max() as f32,
+                log10_db: sci.preset().is_log10_db(),
+                colormap: sci.colormap(),
+                invert_colormap: sci.invert_colormap(),
+                nodata_u16: asset.scientific_nodata_u16(),
             }
         }
         PixelFormat::R8Uint | PixelFormat::R16Uint => DrawOverlayTrack::Categorical {
@@ -525,6 +540,7 @@ fn finish_scaled_piece_patches<'layers>(
         },
         scale: (scale * extra_scale) as f32,
         offset: (offset * extra_scale) as f32,
+        nodata_u16: asset.scientific_nodata_u16(),
     })
 }
 
@@ -1265,6 +1281,7 @@ fn push_single_piece_draw_bands(
                 },
                 scale: (scale * extra_scale) as f32,
                 offset: (offset * extra_scale) as f32,
+                nodata_u16: asset.scientific_nodata_u16(),
             }]));
         }
     }

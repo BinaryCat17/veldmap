@@ -269,6 +269,7 @@ mod tests {
                         nodata: None,
                         channels: 1,
                         has_alpha: false,
+                        has_sparse_chunks: false,
                     }],
                     ties: Vec::new(),
                     placement: None,

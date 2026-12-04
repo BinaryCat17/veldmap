@@ -206,26 +206,26 @@ pub(super) fn build_scientific_categorical_summaries(
     let desc = asset.description();
     let active_band_info = desc.band_info(active_spec.band);
     let sci = style.scientific();
-    let scientific =
-        (active_spec.format == PixelFormat::R32Float && !style.is_relief()).then(|| {
-            let (scale, offset) = active_band_info.map_or((1.0, 0.0), |b| (b.scale, b.offset));
-            ScientificSummary {
-                preset: sci.preset(),
-                min: sci.min(),
-                max: sci.max(),
-                colormap: sci.colormap(),
-                invert_colormap: sci.invert_colormap(),
-                units: active_band_info.and_then(|b| b.units.clone()),
-                scale,
-                offset,
-                stats: sci.stats().map(Arc::clone),
-                stats_loading: sci.is_loading(),
-            }
-        });
-    let categorical = matches!(
-        active_spec.format,
-        PixelFormat::R8Uint | PixelFormat::R16Uint
-    )
+    let scientific = (active_spec.is_scientific() && !style.is_relief()).then(|| {
+        let (scale, offset) = active_band_info.map_or((1.0, 0.0), |b| (b.scale, b.offset));
+        ScientificSummary {
+            preset: sci.preset(),
+            min: sci.min(),
+            max: sci.max(),
+            colormap: sci.colormap(),
+            invert_colormap: sci.invert_colormap(),
+            units: active_band_info.and_then(|b| b.units.clone()),
+            scale,
+            offset,
+            stats: sci.stats().map(Arc::clone),
+            stats_loading: sci.is_loading(),
+        }
+    });
+    let categorical = (!active_spec.is_scientific_u16()
+        && matches!(
+            active_spec.format,
+            PixelFormat::R8Uint | PixelFormat::R16Uint
+        ))
     .then(|| CategoricalSummary {
         palette: style.categorical_palette(),
         has_source_color_map: style.has_source_color_map(),
@@ -602,7 +602,7 @@ fn single_colorbar_info(
     asset: &RasterAsset,
     style: &LayerStyle,
 ) -> Option<ColorbarInfo> {
-    if asset.meta().spec.format != PixelFormat::R32Float {
+    if !asset.meta().spec.is_scientific() {
         return None;
     }
     if style.is_relief() {

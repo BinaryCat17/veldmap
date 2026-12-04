@@ -41,6 +41,7 @@ fn synthetic_rgbnir_desc() -> RasterDescription {
                 nodata: None,
                 channels: 4,
                 has_alpha: false,
+                has_sparse_chunks: false,
             },
             BandInfo {
                 band_key: BandKey::Index(0),
@@ -55,6 +56,7 @@ fn synthetic_rgbnir_desc() -> RasterDescription {
                 nodata: None,
                 channels: 1,
                 has_alpha: false,
+                has_sparse_chunks: false,
             },
             BandInfo {
                 band_key: BandKey::Index(1),
@@ -69,6 +71,7 @@ fn synthetic_rgbnir_desc() -> RasterDescription {
                 nodata: None,
                 channels: 1,
                 has_alpha: false,
+                has_sparse_chunks: false,
             },
             BandInfo {
                 band_key: BandKey::Index(2),
@@ -83,6 +86,7 @@ fn synthetic_rgbnir_desc() -> RasterDescription {
                 nodata: None,
                 channels: 1,
                 has_alpha: false,
+                has_sparse_chunks: false,
             },
             BandInfo {
                 band_key: BandKey::Index(3),
@@ -97,6 +101,7 @@ fn synthetic_rgbnir_desc() -> RasterDescription {
                 nodata: None,
                 channels: 1,
                 has_alpha: false,
+                has_sparse_chunks: false,
             },
         ],
         ties: Vec::new(),
@@ -475,7 +480,10 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
     );
 
     // Failed set_layer_stream (invalid band index) must leave active LocalLens intact.
-    let bad_spec = stream_spec_for_band(BandKey::Index(99), PixelFormat::R32Float);
+    let bad_spec = veldmap_raster::stream_spec_for_band(
+        BandKey::Index(99),
+        veldmap_core::tile::PixelFormat::R32Float,
+    );
     assert!(mgr.set_layer_stream(lid, bad_spec).is_err());
     assert_eq!(
         mgr.stack_for_test()

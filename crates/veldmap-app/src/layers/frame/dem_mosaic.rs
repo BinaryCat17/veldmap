@@ -83,6 +83,7 @@ pub(super) fn finish_dem_mosaic_layer<'layers>(
             warp,
             scale: (scale * z_to_m) as f32,
             offset: (offset * z_to_m) as f32,
+            nodata_u16: None,
         });
     }
 

@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use image::{ImageBuffer, ImageFormat, Rgba};
-use veldmap_core::tile::{BandKey, PixelFormat, PlanetaryScheme, QuadTileId, SourceId, StreamKey};
+use veldmap_core::tile::{PixelFormat, PlanetaryScheme, QuadTileId, SourceId, StreamKey};
 
 use crate::decode_map_tile_with_mipmaps;
 
@@ -224,12 +224,7 @@ fn pass_job_keys_deduplicate_and_two_lane_threads_carry_distinct_names() {
         shared: Arc::clone(&shared),
     };
     let tok = CancelToken::new();
-    let pass_key = StreamKey {
-        source: SourceId::new(42),
-        band: BandKey::Display,
-        format: PixelFormat::Rgba8UnormSrgb,
-        gutter: 0,
-    };
+    let pass_key = StreamKey::display(SourceId::new(42));
     assert!(handle.submit(DecodeJob {
         key: DecodeJobKey::Pass(pass_key),
         priority: TilePriority::default(),

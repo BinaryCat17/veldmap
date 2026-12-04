@@ -58,8 +58,8 @@ const MIN_ARCHIVE_PREFETCH_YEAR: i32 = 2017;
 /// STAC `POST /search` calls.
 const MAX_HYDRATED_ITEM_CACHE: usize = 128;
 
-/// Default single-tile VRAM weight for 10 m Sentinel-2 `512×512` `R32Float`
-/// mipmapped tiles (~1.4 MiB) used for band-scaled logical pyramid appetite.
+/// Fallback single-tile VRAM weight (`512×512` 4-byte mipmapped tile, ~1.4 MiB)
+/// used before any tile has been observed for the active catalog lens.
 const DEFAULT_CATALOG_MOSAIC_TILE_BYTES: usize = 512 * 512 * 4 * 4 / 3;
 
 /// Unique cache key for one open catalog scene in [`AsyncSlotCache`].
@@ -377,7 +377,7 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     offline_missed_hydrate_ids: HashSet<String>,
     offline_missed_scene_keys: HashSet<CatalogSceneSlotKey>,
     last_error: Option<String>,
-    observed_tile_bytes: usize,
+    observed_tile_bytes: Option<usize>,
     ticks_cache: Mutex<DiscoveredTicksCache>,
 }
 
@@ -447,7 +447,7 @@ impl CatalogTemporalMosaic {
             offline_missed_hydrate_ids: HashSet::new(),
             offline_missed_scene_keys: HashSet::new(),
             last_error: None,
-            observed_tile_bytes: DEFAULT_CATALOG_MOSAIC_TILE_BYTES,
+            observed_tile_bytes: None,
             ticks_cache: Mutex::new(DiscoveredTicksCache::default()),
         };
         if req.compare != CatalogMosaicCompareMode::Single {
@@ -546,6 +546,13 @@ impl CatalogTemporalMosaic {
                 self.invalidate_discovered_ticks_if_fallback();
             }
             CatalogCascadeDecision::Stream { kind, .. } => {
+                if self
+                    .active_stream_kind
+                    .as_ref()
+                    .is_some_and(|prev| prev != &kind)
+                {
+                    self.observed_tile_bytes = None;
+                }
                 self.active_stream_kind = Some(kind);
                 self.recompute_planned_scenes();
             }
@@ -602,6 +609,7 @@ impl CatalogTemporalMosaic {
                 self.band_math_style =
                     BandMathStyle::from_recipe_id(lens.physical_recipe_id(), qa_schema, qa_enabled);
                 self.lens = lens;
+                self.observed_tile_bytes = None;
                 self.diff_style = default_diff_style_for_lens(&self.lens);
                 // Reset incompatible compare modes back to Single so app-level
                 // `SwipeState` never desyncs with the layer's active compare mode.
@@ -794,6 +802,13 @@ impl CatalogTemporalMosaic {
                 let mgrs_changed = self.visible_mgrs != *visible_mgrs;
                 self.visible_mgrs = visible_mgrs.clone();
                 self.viewport_bbox = viewport_geo_bbox_for_camera(camera, width_px, height_px);
+                if self
+                    .active_stream_kind
+                    .as_ref()
+                    .is_some_and(|prev| prev != kind)
+                {
+                    self.observed_tile_bytes = None;
+                }
                 self.active_stream_kind = Some(kind.clone());
                 if was_too_coarse || mgrs_changed {
                     self.invalidate_discovered_ticks_cache();
@@ -1703,17 +1718,29 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
-        let mut matched = false;
-        for slot in self.slots.ready_values_mut() {
-            matched |= slot.content.observe_stream_tile_bytes(stream, bytes);
+        let mut matched_active = false;
+        for (key, slot) in self.slots.ready_iter_mut() {
+            if slot.content.observe_stream_tile_bytes(stream, bytes)
+                && self
+                    .active_stream_kind
+                    .as_ref()
+                    .is_none_or(|active| active == &key.stream_kind)
+            {
+                matched_active = true;
+            }
         }
-        if matched && bytes > self.observed_tile_bytes {
-            self.observed_tile_bytes = bytes;
+        if matched_active && bytes > 0 {
+            self.observed_tile_bytes = Some(
+                self.observed_tile_bytes
+                    .map_or(bytes, |prev| prev.max(bytes)),
+            );
         }
     }
 
     pub(in crate::layers) fn observed_tile_bytes(&self) -> usize {
-        self.observed_tile_bytes.max(1)
+        self.observed_tile_bytes
+            .unwrap_or(DEFAULT_CATALOG_MOSAIC_TILE_BYTES)
+            .max(1)
     }
 
     /// Effective logical band multiplier for the currently active stream kind
@@ -1733,7 +1760,7 @@ impl CatalogTemporalMosaic {
             return 0;
         }
         let bands = self.active_band_weight();
-        ((self.observed_tile_bytes as u64).saturating_mul(bands as u64)).max(1024)
+        ((self.observed_tile_bytes() as u64).saturating_mul(bands as u64)).max(1024)
     }
 
     pub(in crate::layers) fn source_pixel_size_m(&self) -> Option<(f64, f64)> {

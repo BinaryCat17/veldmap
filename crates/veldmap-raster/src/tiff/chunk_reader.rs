@@ -1,6 +1,6 @@
 //! Stateless direct raw-chunk TIFF reader bridging [`TiffSourceView`] to
 //! [`Chunked`] and [`SharedChunkCache`] across `Display`, `Scientific`
-//! (`R32Float`), and `Categorical` (`R8Uint`/`R16Uint`) streams.
+//! (`R32Float`/`R16Uint`), and `Categorical` (`R8Uint`/`R16Uint`) streams.
 //!
 //! Pure pixel-format conversion lives in [`super::chunk_convert`].
 

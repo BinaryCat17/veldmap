@@ -160,7 +160,7 @@ pub(super) struct ScientificPatchUniform {
     pub(super) stretch_mode: u32,
     pub(super) invert_colormap: u32,
     pub(super) mip_count: u32,
-    pub(super) _pad0: u32,
+    pub(super) nodata_u32: u32,
 }
 
 #[repr(C)]
@@ -229,7 +229,7 @@ pub(super) struct ScratchBandPatchUniform {
     pub(super) uv_rect: [f32; 4],
     pub(super) offset: f32,
     pub(super) mip_count: u32,
-    pub(super) _pad0: u32,
+    pub(super) nodata_u32: u32,
     pub(super) _pad1: u32,
 }
 
@@ -253,6 +253,7 @@ pub(super) struct ScratchMrtPatchUniform {
     pub(super) uv_rects: [[f32; 4]; 4],
     pub(super) scale_offsets: [[f32; 4]; 4],
     pub(super) mip_counts: [u32; 4],
+    pub(super) nodata_values: [u32; 4],
 }
 
 #[repr(C)]
@@ -482,6 +483,7 @@ define_uniforms! {
             stretch_mode => 48,
             invert_colormap => 52,
             mip_count => 56,
+            nodata_u32 => 60,
         },
         Categorical => CategoricalPatchUniform (
             48,
@@ -535,6 +537,7 @@ define_uniforms! {
             uv_rect => 16,
             offset => 32,
             mip_count => 36,
+            nodata_u32 => 40,
         },
         ScratchMask => ScratchMaskPatchUniform (
             48,
@@ -550,7 +553,7 @@ define_uniforms! {
             dilate_mask => 44,
         },
         ScratchMrt => ScratchMrtPatchUniform (
-            160,
+            176,
             "scratch MRT patch dynamic uniform layout",
             "arena scratch MRT dynamic uniform bind group"
         ) {
@@ -559,6 +562,7 @@ define_uniforms! {
             uv_rects => 16,
             scale_offsets => 80,
             mip_counts => 144,
+            nodata_values => 160,
         },
         BandMathComposite => BandMathCompositeUniform (
             256,

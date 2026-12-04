@@ -800,6 +800,7 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
             nodata: None,
             channels: 1,
             has_alpha: false,
+            has_sparse_chunks: false,
         }],
         placement: None,
         ties: Vec::new(),

@@ -2252,6 +2252,7 @@ fn priority1_vs_priority2_discovery_loading_and_cached_discovered_ticks() {
                     nodata: None,
                     channels: 1,
                     has_alpha: false,
+                    has_sparse_chunks: false,
                 }],
                 ties: Vec::new(),
                 placement: None,
@@ -2351,4 +2352,161 @@ fn priority1_vs_priority2_discovery_loading_and_cached_discovered_ticks() {
     let ticks_updated = mosaic.discovered_ticks();
     assert_eq!(ticks_updated.len(), 2);
     assert_eq!(mosaic.discovered_ticks_recompute_count(), after_cached + 1);
+}
+
+#[test]
+fn observed_tile_bytes_unlocks_r16u_and_resets_on_lens_switch() {
+    use std::path::PathBuf;
+
+    use veldmap_core::geo::Frame;
+    use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec};
+    use veldmap_raster::{
+        BandInfo, BandSample, DecodeContext, LevelPlan, PyramidMeta, RasterDescription,
+        RasterError, RasterSource, SampleType, ServeMode, TileEmit,
+        scientific_r16u_stream_spec_for_band,
+    };
+
+    use crate::layers::asset::{GeoBinding, LayerOrigin, RasterAsset};
+    use crate::layers::scene_content::SceneContent;
+
+    struct DummyU16Source {
+        fp: SourceFingerprint,
+        id: SourceId,
+        desc: RasterDescription,
+    }
+    impl RasterSource for DummyU16Source {
+        fn fingerprint(&self) -> SourceFingerprint {
+            self.fp
+        }
+        fn source_id(&self) -> SourceId {
+            self.id
+        }
+        fn description(&self) -> &RasterDescription {
+            &self.desc
+        }
+        fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
+            Ok(PyramidMeta {
+                source: self.id,
+                spec,
+                levels: self.desc.levels.clone(),
+            })
+        }
+        fn pass_peak_bytes(&self, _spec: TileStreamSpec) -> u64 {
+            1024
+        }
+        fn produce_pass(
+            &self,
+            _spec: TileStreamSpec,
+            _ctx: &DecodeContext<'_>,
+            _emit: TileEmit<'_>,
+        ) -> Result<(), RasterError> {
+            Ok(())
+        }
+        fn sample_band(
+            &self,
+            _spec: TileStreamSpec,
+            _px: u32,
+            _py: u32,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<BandSample, RasterError> {
+            Ok(BandSample::Unavailable)
+        }
+    }
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            ..CatalogMosaicOpenRequest::default()
+        },
+        SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date")),
+    );
+    let default_bytes = mosaic.observed_tile_bytes();
+    assert_eq!(default_bytes, 512 * 512 * 4 * 4 / 3);
+
+    let id = SourceId::from_stable_key("r16u-mosaic-tile-bytes");
+    let source = Arc::new(DummyU16Source {
+        fp: SourceFingerprint::from_digest([9u8; 32]),
+        id,
+        desc: RasterDescription {
+            width: 512,
+            height: 512,
+            bands: vec![BandInfo {
+                band_key: BandKey::Index(0),
+                index: 0,
+                name: Some("B04".to_owned()),
+                units: None,
+                pixel_format: PixelFormat::R32Float,
+                sample_type: SampleType::U16,
+                scale: 0.0001,
+                offset: -0.1,
+                has_embedded_scale_offset: true,
+                nodata: Some(0.0),
+                channels: 1,
+                has_alpha: false,
+                has_sparse_chunks: false,
+            }],
+            ties: Vec::new(),
+            placement: None,
+            geographic_crs: None,
+            vertical_datum: None,
+            vertical_units: None,
+            vertical_units_explicit: false,
+            binding_trouble: None,
+            levels: vec![LevelPlan {
+                serve: ServeMode::Pointwise,
+                estimated_peak_bytes: 1024,
+                fits: true,
+            }],
+        },
+    });
+    let spec = scientific_r16u_stream_spec_for_band(BandKey::Index(0));
+    let meta = source.pyramid_meta(spec).expect("meta");
+    let frame = Frame::quad([(47.0, 8.0), (47.0, 9.0), (46.0, 9.0), (46.0, 8.0)]).expect("frame");
+    let asset = RasterAsset::new(
+        "B04".to_owned(),
+        LayerOrigin::Local {
+            path: PathBuf::from("b04.tif"),
+        },
+        source,
+        GeoBinding::new(frame, 512, 512, 0, None, 1),
+        meta,
+    );
+    let stream_key = asset.stream().stream_key();
+    let slot_key = CatalogSceneSlotKey {
+        item_id: "S2_R16U_TEST".to_owned(),
+        stream_kind: CatalogStreamKind::BandMath("ndvi".to_owned()),
+    };
+    mosaic.insert_test_ready_scene(
+        false,
+        slot_key,
+        SceneContent::BandSet {
+            bands: vec![asset],
+            qa: None,
+        },
+        SceneProvenance {
+            scene_id: "S2_R16U_TEST".to_owned(),
+            acquisition_utc: Some("2025-07-15T10:00:00Z".to_owned()),
+            date_label: "2025-07-15".to_owned(),
+            mgrs_tile: Some("32TLS".to_owned()),
+            cloud_cover: Some(5.0),
+        },
+    );
+
+    // First observed R16Uint tile (~700 KiB) replaces the 1.4 MiB default floor!
+    let r16u_tile_bytes = 512 * 512 * 2 * 4 / 3;
+    mosaic.observe_stream_tile_bytes(stream_key, r16u_tile_bytes);
+    assert_eq!(mosaic.observed_tile_bytes(), r16u_tile_bytes);
+
+    // Smaller observed tile keeps the current lens max; larger observed tile raises it.
+    mosaic.observe_stream_tile_bytes(stream_key, 256 * 256 * 2);
+    assert_eq!(mosaic.observed_tile_bytes(), r16u_tile_bytes);
+    let larger = r16u_tile_bytes + 4096;
+    mosaic.observe_stream_tile_bytes(stream_key, larger);
+    assert_eq!(mosaic.observed_tile_bytes(), larger);
+
+    // Switching lens resets observed_tile_bytes back to None (fallback default until
+    // the new lens observes its first tile).
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(CatalogMosaicLens::TrueColor));
+    assert!(changed);
+    assert_eq!(mosaic.observed_tile_bytes(), default_bytes);
 }

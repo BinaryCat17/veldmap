@@ -11,7 +11,8 @@ use super::uniforms::{CameraUniform, PaletteUniform, UNIFORM_SLOT_COUNT, Uniform
 use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex, GpuVertexColor};
 use super::{
     COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL,
-    OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL, XYZ_OVERLAY_WGSL,
+    OVERLAY_SCIENTIFIC_U16_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL,
+    XYZ_OVERLAY_WGSL,
 };
 
 pub(super) use scratch::ScratchPipelines;
@@ -192,6 +193,7 @@ pub(super) struct BodyPipelines {
 pub(super) struct OverlayPipelines {
     pub(super) display: wgpu::RenderPipeline,
     pub(super) scientific: wgpu::RenderPipeline,
+    pub(super) scientific_u16: wgpu::RenderPipeline,
     pub(super) categorical: wgpu::RenderPipeline,
     pub(super) relief_alpha: wgpu::RenderPipeline,
     pub(super) relief_multiply: wgpu::RenderPipeline,
@@ -506,6 +508,20 @@ fn create_overlay_pipelines(
         "overlay scientific R32Float pipeline (depth-less)",
         "fs_scientific",
     );
+    let scientific_u16 = create_overlay_track_pipeline(
+        device,
+        "overlay scientific R16Uint wgsl",
+        OVERLAY_SCIENTIFIC_U16_WGSL,
+        "overlay scientific R16Uint pipeline layout",
+        &[
+            Some(&layouts.camera_layout),
+            Some(layouts.dynamic_uniform_layout(UniformSlot::Scientific)),
+            Some(tile_bind_groups.uint_layout()),
+            Some(&layouts.palette_uniform_layout),
+        ],
+        "overlay scientific R16Uint pipeline (depth-less)",
+        "fs_scientific_u16",
+    );
     let categorical = create_overlay_track_pipeline(
         device,
         "overlay categorical Uint wgsl",
@@ -565,6 +581,7 @@ fn create_overlay_pipelines(
     OverlayPipelines {
         display,
         scientific,
+        scientific_u16,
         categorical,
         relief_alpha,
         relief_multiply,

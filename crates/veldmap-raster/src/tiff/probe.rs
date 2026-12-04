@@ -238,8 +238,12 @@ fn sample_cached_band(
     match spec.format {
         PixelFormat::R8Uint => Ok(categorical_sample(u32::from(slice[0]), band_nodata)),
         PixelFormat::R16Uint => {
-            let v = u32::from(u16::from_ne_bytes([slice[0], slice[1]]));
-            Ok(categorical_sample(v, band_nodata))
+            let v = u16::from_ne_bytes([slice[0], slice[1]]);
+            if spec.is_scientific_u16() {
+                Ok(scalar_sample(f64::from(v), band_nodata, scale, offset))
+            } else {
+                Ok(categorical_sample(u32::from(v), band_nodata))
+            }
         }
         PixelFormat::R32Float => {
             let raw = f64::from(f32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]));

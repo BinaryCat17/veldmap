@@ -319,6 +319,28 @@ impl CachedIfd {
         self.pixel_layout.alpha_channel()
     }
 
+    /// Return whether any chunk belonging to `band` in this IFD is sparse
+    /// (`offset == 0 || byte_count == 0`).
+    pub(super) fn band_has_sparse_chunks(&self, band: usize) -> bool {
+        let count = self.chunks_per_plane as usize;
+        let start = match self.planar {
+            PlanarConfig::Chunky => 0,
+            PlanarConfig::Planar => self.band_plane(band).saturating_mul(count),
+        };
+        let Some(end) = start.checked_add(count) else {
+            return true;
+        };
+        let (Some(offs), Some(lens)) = (
+            self.offsets.get(start..end),
+            self.byte_counts.get(start..end),
+        ) else {
+            return true;
+        };
+        offs.iter()
+            .zip(lens.iter())
+            .any(|(&off, &len)| off == 0 || len == 0)
+    }
+
     /// Validate a chunk's uncompressed size, compression-bomb cap, and backing
     /// file bounds, returning `Ok(None)` for sparse (`offset == 0 || len == 0`)
     /// chunks. Shared between remote range planning and raw-chunk decoding.

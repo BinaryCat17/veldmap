@@ -1,5 +1,5 @@
 //! Background band-statistics sampling (`BandStatsTracker`) for scientific
-//! (`R32Float`) raster layers with queue-rejection-safe RAII completion guards.
+//! (`R32Float`/`R16Uint`) raster layers with queue-rejection-safe RAII completion guards.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -482,6 +482,7 @@ mod tests {
                     nodata: None,
                     channels: 1,
                     has_alpha: false,
+                    has_sparse_chunks: false,
                 }],
                 ties: Vec::new(),
                 placement: None,

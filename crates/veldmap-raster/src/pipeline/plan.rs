@@ -5,12 +5,14 @@ use std::collections::HashSet;
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::tile::{
-    BandKey, PixelFormat, SourceId, StreamKey, TileKey, TileScheme, TileStreamSpec, level_count,
+    BandKey, NodataOverride, PixelFormat, SCIENTIFIC_U16_REV_BIT, SourceId, StreamKey, TileKey,
+    TileScheme, TileStreamSpec, level_count,
 };
 
 use crate::RasterError;
 
 use super::grid::Grid;
+use super::metadata::RasterDescription;
 
 /// Maximum raster side dimension accepted for untiled/stripped rasters and
 /// full-frame PNG sources.
@@ -41,6 +43,32 @@ pub const fn stream_spec_for_band(band: BandKey, format: PixelFormat) -> TileStr
         PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint => TRACK_DECODE_REV,
     };
     TileStreamSpec::new(band, format, 0, rev)
+}
+
+/// Construct the canonical lossless scientific `R16Uint` [`TileStreamSpec`]
+/// for `band` (`gutter = 0`, `SCIENTIFIC_U16_REV_BIT` set in `decode_rev`).
+pub const fn scientific_r16u_stream_spec_for_band(band: BandKey) -> TileStreamSpec {
+    TileStreamSpec::new(
+        band,
+        PixelFormat::R16Uint,
+        0,
+        TRACK_DECODE_REV | SCIENTIFIC_U16_REV_BIT,
+    )
+}
+
+/// Select the preferred scientific [`TileStreamSpec`] for `(desc, band,
+/// nodata_override)`: lossless `R16Uint` when eligible (`SampleType::U16`,
+/// non-palette, effective nodata in `Option<u16>`), else `R32Float`.
+pub fn preferred_scientific_stream_spec(
+    desc: &RasterDescription,
+    band: BandKey,
+    nodata_override: NodataOverride,
+) -> TileStreamSpec {
+    if desc.scientific_r16u_nodata(band, nodata_override).is_some() {
+        scientific_r16u_stream_spec_for_band(band).with_nodata_override(nodata_override)
+    } else {
+        stream_spec_for_band(band, PixelFormat::R32Float).with_nodata_override(nodata_override)
+    }
 }
 
 /// Construct the canonical `gutter = 1` terrain-relief [`TileStreamSpec`]
@@ -99,12 +127,7 @@ pub struct PyramidMeta {
 impl PyramidMeta {
     /// Return the [`StreamKey`] identifying this pyramid stream.
     pub const fn stream_key(&self) -> StreamKey {
-        StreamKey::new(
-            self.source,
-            self.spec.band,
-            self.spec.format,
-            self.spec.gutter,
-        )
+        StreamKey::from_spec(self.source, self.spec)
     }
 
     /// Coarsest apex level index (`levels.len().saturating_sub(1)`).

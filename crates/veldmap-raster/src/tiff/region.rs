@@ -13,7 +13,7 @@ use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 use crate::RasterError;
 use crate::pipeline::{
     ByteRange, ChunkCachePolicy, DecodeContext, PixelRect, PrefetchPlan, RegionChunk,
-    RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
+    RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes, is_data_f64,
 };
 
 use super::chunk_convert::{convert_categorical_chunk_to_u16, for_each_band_sample_f64};
@@ -128,6 +128,27 @@ fn unpack_cached_r32f_to_physical_f64(
     out
 }
 
+fn unpack_cached_r16u_to_physical_f64(
+    bytes: &[u8],
+    pixels: usize,
+    nodata: Option<f64>,
+    scale: f64,
+    offset: f64,
+) -> Vec<f64> {
+    let mut out = Vec::with_capacity(pixels);
+    for chunk in bytes.as_chunks::<2>().0.iter().take(pixels) {
+        let raw = f64::from(u16::from_ne_bytes([chunk[0], chunk[1]]));
+        if is_data_f64(raw, nodata) {
+            let phys = raw.mul_add(scale, offset);
+            out.push(if phys.is_finite() { phys } else { f64::NAN });
+        } else {
+            out.push(f64::NAN);
+        }
+    }
+    out.resize(pixels, f64::NAN);
+    out
+}
+
 fn unpack_cached_categorical_to_u16(bytes: &[u8], format: PixelFormat, pixels: usize) -> Vec<u16> {
     match format {
         PixelFormat::R8Uint => {
@@ -169,7 +190,7 @@ pub(super) fn read_tiff_region_chunk(
         PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint
     ) {
         return Err(RasterError::Decode(
-            "region chunk reader only supports Scientific (R32Float) and Categorical (R8Uint/R16Uint) formats"
+            "region chunk reader only supports Scientific (R32Float/R16Uint) and Categorical (R8Uint/R16Uint) formats"
                 .to_owned(),
         ));
     }
@@ -234,6 +255,65 @@ pub(super) fn read_tiff_region_chunk(
                 RawChunkPayload::Bytes(data) => {
                     let mut out = Vec::with_capacity(pixels);
                     let nodata = view.nodata_for_band(band_idx);
+                    for_each_band_sample_f64(&data, base, band_idx, pixels, 1, nodata, |sample| {
+                        let v = match sample {
+                            Some(raw) => {
+                                let phys = raw.mul_add(scale, offset);
+                                if phys.is_finite() { phys } else { f64::NAN }
+                            }
+                            None => f64::NAN,
+                        };
+                        out.push(v);
+                    });
+                    out.resize(pixels, f64::NAN);
+                    out
+                }
+            };
+            Ok(RegionChunk {
+                chunk_index,
+                rect,
+                values: RegionChunkValues::ScalarF64(values),
+            })
+        }
+        PixelFormat::R16Uint if spec.is_scientific_u16() => {
+            if is_sparse_chunk {
+                return Ok(RegionChunk {
+                    chunk_index,
+                    rect,
+                    values: RegionChunkValues::ScalarF64(vec![f64::NAN; pixels]),
+                });
+            }
+            let nodata = view.nodata_for_band(band_idx);
+            if let Some(cached) = fetch_base_chunk_with_policy(
+                view,
+                spec,
+                chunk_index,
+                cache_policy,
+                || Ok(None),
+                ctx,
+            )? {
+                let values =
+                    unpack_cached_r16u_to_physical_f64(&cached.data, pixels, nodata, scale, offset);
+                return Ok(RegionChunk {
+                    chunk_index,
+                    rect,
+                    values: RegionChunkValues::ScalarF64(values),
+                });
+            }
+            let est_bytes =
+                chunk_working_bytes(dims.stored_w, dims.stored_h, base.band_raw_pixel_bytes(), 8);
+            let _lease = ctx.budget_tracker.reserve_blocking(est_bytes, ctx.cancel)?;
+            let (_dw, _dh, payload) = decode_raw_chunk(
+                view.access,
+                base,
+                base.band_plane(band_idx),
+                chunk_index,
+                ctx.cancel,
+            )?;
+            let values = match payload {
+                RawChunkPayload::Sparse => vec![f64::NAN; pixels],
+                RawChunkPayload::Bytes(data) => {
+                    let mut out = Vec::with_capacity(pixels);
                     for_each_band_sample_f64(&data, base, band_idx, pixels, 1, nodata, |sample| {
                         let v = match sample {
                             Some(raw) => {

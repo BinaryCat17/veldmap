@@ -149,3 +149,52 @@ fn scientific_and_categorical_resamplers_match_halve_and_skip_nan_slivers() {
     );
     assert_eq!(win_u16, halved_u16);
 }
+
+#[test]
+fn scientific_r16u_resampler_skips_nodata_matches_halve_and_guards_slivers() {
+    let u16_bytes =
+        |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+
+    let src = u16_bytes(&[1000, 0, 3000, 0]);
+    let halved = halve_r16u(&src, 2, 2, Some(0));
+    assert_eq!(read_u16_ne(&halved, 0), 2000);
+
+    let win = resample_r16u_window(
+        &src,
+        2,
+        2,
+        Window {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 2.0,
+        },
+        1,
+        1,
+        Some(0),
+    );
+    assert_eq!(read_u16_ne(&win, 0), 2000);
+
+    // All-nodata block preserves nodata sentinel (even non-zero sentinel like 65535).
+    let all_nd = u16_bytes(&[65535; 4]);
+    let halved_nd = halve_r16u(&all_nd, 2, 2, Some(65535));
+    assert_eq!(read_u16_ne(&halved_nd, 0), 65535);
+
+    // Tiny sliver (1e-13) into valid neighbor must NOT bleed into all-nodata cell.
+    let sliver_src = u16_bytes(&[4000, 0]);
+    let sliver_out = resample_r16u_window(
+        &sliver_src,
+        2,
+        1,
+        Window {
+            x0: 1.0 - 1e-13,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 1.0,
+        },
+        1,
+        1,
+        Some(0),
+    );
+    assert_eq!(read_u16_ne(&sliver_out, 0), 0);
+}

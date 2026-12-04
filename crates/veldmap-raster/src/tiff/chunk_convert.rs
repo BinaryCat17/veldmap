@@ -1,5 +1,5 @@
 //! Pure pixel-format conversion routines for decoded raw TIFF chunks across
-//! Display (`Rgba8UnormSrgb`), Scientific (`R32Float`), and Categorical
+//! Display (`Rgba8UnormSrgb`), Scientific (`R32Float`/`R16Uint`), and Categorical
 //! (`R8Uint`/`R16Uint`) streams, plus shared single-band sample iteration.
 
 use crate::RasterError;

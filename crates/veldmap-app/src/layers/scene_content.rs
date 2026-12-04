@@ -222,7 +222,7 @@ impl SceneContent {
         band_math_style: Option<&BandMathStyle>,
     ) -> bool {
         match self {
-            Self::Single(asset) => asset.meta().spec.format == PixelFormat::R32Float,
+            Self::Single(asset) => asset.meta().spec.is_scientific(),
             Self::BandSet { .. } => band_math_style.is_some_and(BandMathStyle::is_diffable),
         }
     }

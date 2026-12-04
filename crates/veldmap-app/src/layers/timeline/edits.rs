@@ -11,7 +11,7 @@ use crate::render::ScratchDemand;
 
 use super::super::band_math::BandMathStyle;
 use super::super::scene_content::SceneContent;
-use super::super::style::normalize_stretch_range;
+use super::super::style::{LayerStyle, normalize_stretch_range};
 use super::TimelineLayerData;
 use super::epoch::ReadyComparePair;
 use super::types::TimelineCompareMode;
@@ -295,9 +295,13 @@ impl TimelineLayerData {
         let mut superseded = Vec::new();
         if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
             let sanitized = nodata.sanitized();
+            let is_relief = self
+                .single_layer_style
+                .as_ref()
+                .is_some_and(LayerStyle::is_relief);
             for content in self.slots.ready_values_mut() {
                 if let SceneContent::Single(asset) = content {
-                    match asset.set_nodata_override(sanitized) {
+                    match asset.set_nodata_override(sanitized, is_relief) {
                         Ok(Some(old)) => {
                             superseded.push(old);
                             changed = true;

@@ -8,8 +8,22 @@
 
 use crate::color::{linear_to_srgb_lut, linear_to_srgb_u8, srgb_to_linear_lut};
 use crate::mipmap::{
-    DownsampleRounding, downsample_r32f_2x, downsample_rgba8_2x, read_f32_ne, write_f32_ne,
+    DownsampleRounding, avoid_nodata_collision_u16, downsample_r16u_2x, downsample_r32f_2x,
+    downsample_rgba8_2x, read_f32_ne, read_u16_ne, write_f32_ne, write_u16_ne,
 };
+
+/// Resampling semantics for unsigned integer (`R8Uint`/`R16Uint`) streams:
+/// - `Nearest` for discrete categorical/QA masks (never averages class/bitfield IDs)
+/// - `ScientificU16` for lossless scientific optical `R16Uint` bands (nodata-skipping
+///   area-weighted/box averaging).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UintResampleMode {
+    #[default]
+    Nearest,
+    ScientificU16 {
+        nodata: Option<u16>,
+    },
+}
 
 /// Alpha-weighted linear-light 2x2 sRGB block average
 /// (`w x h` -> `ceil(w/2) x ceil(h/2)`).
@@ -338,6 +352,69 @@ pub(super) fn resample_f32_window(
     dh: u32,
 ) -> Vec<u8> {
     resample_f32_window_with_oob(src, sw, sh, window, dw, dh, OobMargins::default())
+}
+
+/// Nodata-skipping 2x2 block average for scientific `R16Uint`
+/// (`w x h` -> `ceil(w/2) x ceil(h/2)`).
+pub(super) fn halve_r16u(src: &[u8], w: u32, h: u32, nodata: Option<u16>) -> Vec<u8> {
+    downsample_r16u_2x(src, w, h, nodata, DownsampleRounding::Ceil)
+}
+
+/// Area-weighted nodata-skipping resampling of fractional `window` inside a
+/// scientific `R16Uint` buffer (`sw x sh`) to `dw x dh`.
+pub(super) fn resample_r16u_window(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    window: Window,
+    dw: u32,
+    dh: u32,
+    nodata: Option<u16>,
+) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(src.len(), (sw as usize) * (sh as usize) * 2);
+    if window.is_identity(sw, sh, dw, dh) {
+        return src.to_vec();
+    }
+
+    let x_spans = spans(window.x0, window.x1, dw);
+    let y_spans = spans(window.y0, window.y1, dh);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 2];
+    let nodata_fill = nodata.unwrap_or(0);
+    for (dy, &(y0, y1)) in y_spans.iter().enumerate() {
+        for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+            let mut sum = 0.0f64;
+            let mut weight = 0.0f64;
+            let mut sy = y0.max(0.0).floor() as u32;
+            while f64::from(sy) < y1 && sy < sh {
+                let wy = overlap(sy, y0, y1);
+                let row = (sy as usize) * (sw as usize);
+                let mut sx = x0.max(0.0).floor() as u32;
+                while f64::from(sx) < x1 && sx < sw {
+                    let wx = overlap(sx, x0, x1);
+                    let v = read_u16_ne(src, row + (sx as usize));
+                    if nodata != Some(v) {
+                        let w = wx * wy;
+                        sum += f64::from(v) * w;
+                        weight += w;
+                    }
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            let cell_area = (x1 - x0) * (y1 - y0);
+            let val = if weight > cell_area * 1e-9 {
+                let avg = (sum / weight).round().clamp(0.0, f64::from(u16::MAX)) as u16;
+                avoid_nodata_collision_u16(avg, nodata)
+            } else {
+                nodata_fill
+            };
+            write_u16_ne(&mut out, dy * (dw as usize) + dx, val);
+        }
+    }
+    out
 }
 
 /// Non-averaging nearest-neighbor 2x2 decimation for categorical `R8Uint` /

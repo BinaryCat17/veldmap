@@ -25,6 +25,7 @@ use super::super::uniforms::{
     UniformSlot,
 };
 use super::mesh::OverlayMeshPool;
+use super::scratch_epoch::encode_nodata_u32;
 use super::{safe_inv_range, sanitize_scale_offset, stage_patch_uniforms};
 
 type TileTextureLookup =
@@ -49,6 +50,7 @@ fn lookup_r32f_tile<'a>(
 /// direct overlay layer.
 struct LayerDrawBindings<'a> {
     pipeline: &'a wgpu::RenderPipeline,
+    scientific_u16_pipeline: Option<&'a wgpu::RenderPipeline>,
     uniform_bg: &'a wgpu::BindGroup,
     expected_layout: OverlayVertexLayout,
     palette_bg: Option<&'a wgpu::BindGroup>,
@@ -65,6 +67,7 @@ impl<'a> LayerDrawBindings<'a> {
         match track {
             DrawOverlayTrack::Display => Some(Self {
                 pipeline: &pipelines.display,
+                scientific_u16_pipeline: None,
                 uniform_bg: arena.bind_group(UniformSlot::Overlay),
                 expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: None,
@@ -72,6 +75,7 @@ impl<'a> LayerDrawBindings<'a> {
             }),
             DrawOverlayTrack::Scientific { .. } => Some(Self {
                 pipeline: &pipelines.scientific,
+                scientific_u16_pipeline: Some(&pipelines.scientific_u16),
                 uniform_bg: arena.bind_group(UniformSlot::Scientific),
                 expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: Some(palettes.bind_group(track)?),
@@ -79,6 +83,7 @@ impl<'a> LayerDrawBindings<'a> {
             }),
             DrawOverlayTrack::Categorical { .. } => Some(Self {
                 pipeline: &pipelines.categorical,
+                scientific_u16_pipeline: None,
                 uniform_bg: arena.bind_group(UniformSlot::Categorical),
                 expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: Some(palettes.bind_group(track)?),
@@ -94,6 +99,7 @@ impl<'a> LayerDrawBindings<'a> {
                 };
                 Some(Self {
                     pipeline,
+                    scientific_u16_pipeline: None,
                     uniform_bg: arena.bind_group(UniformSlot::Relief),
                     expected_layout: OverlayVertexLayout::Relief,
                     palette_bg: Some(
@@ -107,12 +113,21 @@ impl<'a> LayerDrawBindings<'a> {
         }
     }
 
-    fn texture_bind_group(
+    fn resolve_patch_binding(
         &self,
         bind_groups: &'a TileBindGroupCache,
         texture: &Arc<GpuTile>,
-    ) -> Option<&'a wgpu::BindGroup> {
-        (self.texture_lookup)(bind_groups, texture)
+    ) -> Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup, bool)> {
+        if let Some(u16_pipe) = self.scientific_u16_pipeline
+            && texture.format == PixelFormat::R16Uint
+        {
+            return Some((u16_pipe, bind_groups.get_uint(texture)?, true));
+        }
+        Some((
+            self.pipeline,
+            (self.texture_lookup)(bind_groups, texture)?,
+            false,
+        ))
     }
 }
 
@@ -203,6 +218,7 @@ enum PreparedTrackParams {
         stretch_inv_range: f32,
         stretch_mode: u32,
         invert_colormap: u32,
+        nodata_u32: u32,
     },
     Categorical {
         has_nodata: u32,
@@ -226,6 +242,7 @@ impl PreparedTrackParams {
                 stretch_max,
                 log10_db,
                 invert_colormap,
+                nodata_u16,
                 ..
             } => {
                 let (safe_scale, safe_offset) = sanitize_scale_offset(*scale, *offset);
@@ -237,6 +254,7 @@ impl PreparedTrackParams {
                     stretch_inv_range,
                     stretch_mode: ScientificStretchMode::from_log10_db(*log10_db).as_u32(),
                     invert_colormap: u32::from(*invert_colormap),
+                    nodata_u32: encode_nodata_u32(*nodata_u16),
                 }
             }
             DrawOverlayTrack::Categorical { nodata_value, .. } => Self::Categorical {
@@ -314,6 +332,7 @@ pub(super) fn push_direct_uniforms(
             stretch_inv_range,
             stretch_mode,
             invert_colormap,
+            nodata_u32,
         } => stage_patch_uniforms(
             meshes,
             arena,
@@ -331,7 +350,7 @@ pub(super) fn push_direct_uniforms(
                 stretch_mode,
                 invert_colormap,
                 mip_count: patch.texture.mip_level_count.max(1),
-                _pad0: 0,
+                nodata_u32,
             },
         ),
         PreparedTrackParams::Categorical {
@@ -379,7 +398,7 @@ pub(super) fn record_direct_layer<'a>(
         return;
     };
 
-    let mut pipeline_bound = false;
+    let mut bound_u16_variant: Option<bool> = None;
     let mut last_index_key: Option<(u32, bool)> = None;
     let mut last_tex_id: Option<u64> = None;
 
@@ -393,16 +412,19 @@ pub(super) fn record_direct_layer<'a>(
         let Some(mesh) = ctx.meshes.peek(&patch.mesh_key) else {
             continue;
         };
-        let Some(tex_bg) = bindings.texture_bind_group(ctx.bind_groups, &patch.texture) else {
+        let Some((pipeline, tex_bg, is_u16)) =
+            bindings.resolve_patch_binding(ctx.bind_groups, &patch.texture)
+        else {
             continue;
         };
 
-        if !pipeline_bound {
-            pass.set_pipeline(bindings.pipeline);
+        if bound_u16_variant != Some(is_u16) {
+            pass.set_pipeline(pipeline);
             if let Some(pbg) = bindings.palette_bg {
                 pass.set_bind_group(3, pbg, &[]);
             }
-            pipeline_bound = true;
+            bound_u16_variant = Some(is_u16);
+            last_tex_id = None;
         }
         if last_tex_id != Some(patch.texture.tile_id) {
             pass.set_bind_group(2, tex_bg, &[]);

@@ -183,14 +183,15 @@ impl TileKey {
     }
 
     /// Extract the [`StreamKey`] identifying this tile's source/band/format/gutter
-    /// stream.
+    /// stream (preserving scientific vs categorical `R16Uint` partitioning).
     pub const fn stream_key(&self) -> StreamKey {
-        StreamKey {
-            source: self.source,
-            band: self.band,
-            format: self.format,
-            gutter: self.gutter,
-        }
+        StreamKey::from_spec(self.source, self.stream_spec())
+    }
+
+    /// Return `true` when this tile belongs to a lossless scientific `R16Uint`
+    /// optical stream.
+    pub const fn is_scientific_u16(&self) -> bool {
+        self.stream_spec().is_scientific_u16()
     }
 
     /// Extract the planetary geometric `(scheme, level, x, y)` identifier,

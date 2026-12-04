@@ -12,7 +12,7 @@ use crate::gpu_tiles::GpuTile;
 use super::pipelines::texture_2d_layout_entry;
 
 type CachedBindGroupEntry = (Weak<GpuTile>, PixelFormat, wgpu::BindGroup);
-type CachedMrtBindGroupEntry = ([Weak<GpuTile>; 4], wgpu::BindGroup, u64);
+type CachedMrtBindGroupEntry = ([Weak<GpuTile>; 4], PixelFormat, wgpu::BindGroup, u64);
 
 /// Soft ceiling on combinatorial live 4-band MRT bind-group tuples pruned on
 /// frame start (strictly keeping entries touched during the active frame).
@@ -29,16 +29,21 @@ fn entry_matches(
         && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(gpu_tile))
 }
 
-fn mrt_entry_matches(entry: &CachedMrtBindGroupEntry, tiles: [&Arc<GpuTile>; 4]) -> bool {
-    entry.0.iter().zip(tiles).all(|(weak, tile)| {
-        weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(tile))
-    })
+fn mrt_entry_matches(
+    entry: &CachedMrtBindGroupEntry,
+    tiles: [&Arc<GpuTile>; 4],
+    expected_format: PixelFormat,
+) -> bool {
+    entry.1 == expected_format
+        && entry.0.iter().zip(tiles).all(|(weak, tile)| {
+            weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(tile))
+        })
 }
 
 /// `Weak<GpuTile>`-guarded cache of `wgpu::BindGroup` entries across all
 /// supported tile pixel formats (`Rgba8UnormSrgb`, `R32Float`, `R8Uint`,
-/// `R16Uint`, plus 4-slot MRT `R32Float` bundles), keyed by process-unique
-/// `GpuTile::tile_id`.
+/// `R16Uint`, plus 4-slot MRT `R32Float` and `R16Uint` bundles), keyed by
+/// process-unique `GpuTile::tile_id`.
 ///
 /// Hoisted into `egui_wgpu::CallbackResources` so `GlobeRenderer` and future
 /// multi-viewport renderers (e.g. `Image2DRenderer`) share identical layouts
@@ -48,6 +53,7 @@ pub struct TileBindGroupCache {
     r32f_layout: wgpu::BindGroupLayout,
     r32f_mrt_layout: wgpu::BindGroupLayout,
     uint_layout: wgpu::BindGroupLayout,
+    uint_mrt_layout: wgpu::BindGroupLayout,
     tile_sampler: wgpu::Sampler,
     entries: HashMap<u64, CachedBindGroupEntry>,
     mrt_entries: HashMap<[u64; 4], CachedMrtBindGroupEntry>,
@@ -87,8 +93,16 @@ impl TileBindGroupCache {
         });
 
         let uint_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("tile Uint categorical texture layout"),
+            label: Some("tile Uint categorical/scientific texture layout"),
             entries: &[texture_2d_layout_entry(0, wgpu::TextureSampleType::Uint)],
+        });
+
+        let uint_mrt_entries: [wgpu::BindGroupLayoutEntry; 4] = std::array::from_fn(|binding| {
+            texture_2d_layout_entry(binding as u32, wgpu::TextureSampleType::Uint)
+        });
+        let uint_mrt_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile Uint MRT 4-band texture layout"),
+            entries: &uint_mrt_entries,
         });
 
         let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -107,6 +121,7 @@ impl TileBindGroupCache {
             r32f_layout,
             r32f_mrt_layout,
             uint_layout,
+            uint_mrt_layout,
             tile_sampler,
             entries: HashMap::new(),
             mrt_entries: HashMap::new(),
@@ -128,6 +143,10 @@ impl TileBindGroupCache {
 
     pub(super) fn uint_layout(&self) -> &wgpu::BindGroupLayout {
         &self.uint_layout
+    }
+
+    pub(super) fn uint_mrt_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.uint_mrt_layout
     }
 
     /// Ensure a format-appropriate bind group exists for `gpu_tile`.
@@ -209,22 +228,26 @@ impl TileBindGroupCache {
         self.mrt_epoch = self.mrt_epoch.wrapping_add(1);
         if self.mrt_entries.len() > MAX_MRT_BIND_GROUPS {
             let prev_epoch = self.mrt_epoch.wrapping_sub(1);
-            self.mrt_entries.retain(|_, (weaks, _, epoch)| {
+            self.mrt_entries.retain(|_, (weaks, _, _, epoch)| {
                 *epoch == prev_epoch && weaks.iter().all(|w| w.strong_count() > 0)
             });
         }
     }
 
-    /// Ensure a 4-texture `R32Float` MRT bind group exists for `tiles`.
+    /// Ensure a homogeneous 4-texture MRT bind group (`R32Float` or `R16Uint`)
+    /// exists for `tiles`.
     pub(super) fn ensure_mrt(&mut self, device: &wgpu::Device, tiles: [&Arc<GpuTile>; 4]) {
-        if tiles.iter().any(|t| t.format != PixelFormat::R32Float) {
+        let format = tiles[0].format;
+        if !matches!(format, PixelFormat::R32Float | PixelFormat::R16Uint)
+            || tiles[1..].iter().any(|t| t.format != format)
+        {
             return;
         }
         let key = tiles.map(|t| t.tile_id);
         if let Some(entry) = self.mrt_entries.get_mut(&key)
-            && mrt_entry_matches(entry, tiles)
+            && mrt_entry_matches(entry, tiles, format)
         {
-            entry.2 = self.mrt_epoch;
+            entry.3 = self.mrt_epoch;
             return;
         }
         let entries: [wgpu::BindGroupEntry<'_>; 4] =
@@ -232,21 +255,30 @@ impl TileBindGroupCache {
                 binding: i as u32,
                 resource: wgpu::BindingResource::TextureView(&tiles[i].view),
             });
+        let (label, layout) = match format {
+            PixelFormat::R32Float => ("tile R32Float MRT 4-band bind group", &self.r32f_mrt_layout),
+            PixelFormat::R16Uint => ("tile R16Uint MRT 4-band bind group", &self.uint_mrt_layout),
+            _ => return,
+        };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tile R32Float MRT 4-band bind group"),
-            layout: &self.r32f_mrt_layout,
+            label: Some(label),
+            layout,
             entries: &entries,
         });
         self.mrt_entries
-            .insert(key, (tiles.map(Arc::downgrade), bg, self.mrt_epoch));
+            .insert(key, (tiles.map(Arc::downgrade), format, bg, self.mrt_epoch));
     }
 
-    /// Look up the cached 4-texture MRT bind group for `tiles`.
-    pub(super) fn get_mrt(&self, tiles: [&Arc<GpuTile>; 4]) -> Option<&wgpu::BindGroup> {
+    /// Look up the cached 4-texture MRT bind group for `tiles` matching `expected_format`.
+    pub(super) fn get_mrt(
+        &self,
+        tiles: [&Arc<GpuTile>; 4],
+        expected_format: PixelFormat,
+    ) -> Option<&wgpu::BindGroup> {
         let key = tiles.map(|t| t.tile_id);
         self.mrt_entries
             .get(&key)
-            .and_then(|entry| mrt_entry_matches(entry, tiles).then_some(&entry.1))
+            .and_then(|entry| mrt_entry_matches(entry, tiles, expected_format).then_some(&entry.2))
     }
 
     /// Drop entries whose backing `GpuTile` has been evicted and released.
@@ -254,7 +286,7 @@ impl TileBindGroupCache {
         self.entries
             .retain(|_, (weak, _, _)| weak.strong_count() > 0);
         self.mrt_entries
-            .retain(|_, (weaks, _, _)| weaks.iter().all(|w| w.strong_count() > 0));
+            .retain(|_, (weaks, _, _, _)| weaks.iter().all(|w| w.strong_count() > 0));
     }
 
     /// Total cached bind groups across all pixel formats.

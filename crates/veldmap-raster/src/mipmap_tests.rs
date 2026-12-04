@@ -184,3 +184,69 @@ fn rgba8_npot_5x3_folds_trailing_column_and_row_into_2x1_mip() {
     assert_eq!(mip1[6], 0);
     assert_eq!(mip1[7], 255);
 }
+
+#[test]
+fn scientific_r16u_mipmaps_skip_nodata_round_cleanly_avoid_interior_collision_and_handle_npot() {
+    use veldmap_core::tile::{BandKey, SCIENTIFIC_U16_REV_BIT, TileStreamSpec};
+
+    let u16_bytes =
+        |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+    let read_u16 = |bytes: &[u8], idx: usize| -> u16 {
+        let o = idx * 2;
+        u16::from_ne_bytes([bytes[o], bytes[o + 1]])
+    };
+
+    // 4x2 tile with nodata = Some(0):
+    // Left 2x2 has [1000, 0, 3000, 0] -> 2000; Right 2x2 is all 0 -> 0.
+    let data = u16_bytes(&[1000, 0, 0, 0, 3000, 0, 0, 0]);
+    let mut tile = DecodedTile::try_new(4, 2, PixelFormat::R16Uint, data).expect("u16 tile");
+    let sci_spec = TileStreamSpec::new(
+        BandKey::Index(0),
+        PixelFormat::R16Uint,
+        0,
+        2 | SCIENTIFIC_U16_REV_BIT,
+    );
+    generate_stream_tile_mipmaps(&mut tile, sci_spec, Some(0));
+    assert_eq!(tile.mip_level_count(), 3); // 4x2 -> 2x1 -> 1x1
+    let mip1 = tile.mip_data(1).expect("mip1");
+    assert_eq!(read_u16(mip1, 0), 2000);
+    assert_eq!(read_u16(mip1, 1), 0);
+    let mip2 = tile.mip_data(2).expect("mip2");
+    assert_eq!(read_u16(mip2, 0), 2000);
+
+    // Categorical R16Uint stays strictly 1 mip via generate_stream_tile_mipmaps.
+    let cat_spec = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R16Uint, 0, 2);
+    generate_stream_tile_mipmaps(&mut tile, cat_spec, Some(0));
+    assert_eq!(tile.mip_level_count(), 1);
+
+    // Interior nodata collision guard: [1999, 2001, 1999, 2001] with nodata = Some(2000)
+    // must NOT emit 2000.
+    let mut interior = DecodedTile::try_new(
+        2,
+        2,
+        PixelFormat::R16Uint,
+        u16_bytes(&[1999, 2001, 1999, 2001]),
+    )
+    .expect("interior");
+    generate_r16u_scientific_mipmaps(&mut interior, Some(2000));
+    let m1 = read_u16(interior.mip_data(1).expect("m1"), 0);
+    assert_ne!(
+        m1, 2000,
+        "valid average must never collide with interior nodata"
+    );
+    assert!((i32::from(m1) - 2000).abs() == 1);
+
+    // nodata = None treats 0 as valid data: avg(0, 65535, 0, 65535) = 32768.
+    let mut no_nd =
+        DecodedTile::try_new(2, 2, PixelFormat::R16Uint, u16_bytes(&[0, 65535, 0, 65535]))
+            .expect("no_nd");
+    generate_r16u_scientific_mipmaps(&mut no_nd, None);
+    assert_eq!(read_u16(no_nd.mip_data(1).expect("m1"), 0), 32768);
+
+    // NPOT 5x3 folds trailing row/column cleanly across 3 mip levels.
+    let mut npot =
+        DecodedTile::try_new(5, 3, PixelFormat::R16Uint, u16_bytes(&[4200; 15])).expect("npot");
+    generate_r16u_scientific_mipmaps(&mut npot, Some(0));
+    assert_eq!(npot.mip_level_count(), 3);
+    assert_eq!(read_u16(npot.mip_data(2).expect("m2"), 0), 4200);
+}

@@ -1,12 +1,15 @@
 //! Shared 2x box downsamplers and CPU mipmap generation across raster tracks:
 //! - Linear-light alpha-weighted downsampling & mipmaps for `Rgba8UnormSrgb`
 //! - NaN-skipping `f64`-accumulated downsampling & mipmaps for `R32Float`
-//! - 1-mip clearing for `R8Uint`/`R16Uint` categorical tiles.
+//! - Nodata-skipping `u16` box downsampling & mipmaps for lossless scientific `R16Uint`
+//! - 1-mip clearing for discrete `R8Uint`/`R16Uint` categorical tiles.
 //!
 //! Kept at crate root above [`crate::color`] so both `basemap/` and `pipeline/`
 //! depend unidirectionally on this pixel leaf without layering inversions.
 
-use veldmap_core::tile::{DecodedTile, PixelFormat, max_mip_levels, mip_dimensions};
+use veldmap_core::tile::{
+    DecodedTile, PixelFormat, TileStreamSpec, max_mip_levels, mip_dimensions,
+};
 
 use crate::color::{
     LINEAR_TO_SRGB_LUT_LEN, average_premul_srgb_rgba8_block, average_srgb_rgba8_block,
@@ -116,6 +119,82 @@ pub(crate) fn read_f32_ne(buf: &[u8], pixel_index: usize) -> f32 {
 pub(crate) fn write_f32_ne(buf: &mut [u8], pixel_index: usize, val: f32) {
     let off = pixel_index * 4;
     buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+}
+
+#[inline]
+pub(crate) fn read_u16_ne(buf: &[u8], pixel_index: usize) -> u16 {
+    let off = pixel_index * 2;
+    u16::from_ne_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+pub(crate) fn write_u16_ne(buf: &mut [u8], pixel_index: usize, val: u16) {
+    let off = pixel_index * 2;
+    buf[off..off + 2].copy_from_slice(&val.to_ne_bytes());
+}
+
+/// Prevent a valid rounded `u16` mean from accidentally colliding with an
+/// interior `nodata` sentinel (`1..=65534`), nudging by ±1 when needed.
+/// (For boundary sentinels `0` and `65535`, the rounded mean of valid values
+/// strictly outside the sentinel can never equal the sentinel.)
+#[inline]
+pub(crate) const fn avoid_nodata_collision_u16(val: u16, nodata: Option<u16>) -> u16 {
+    match nodata {
+        Some(nd) if val == nd => {
+            if nd < u16::MAX {
+                nd + 1
+            } else {
+                nd - 1
+            }
+        }
+        _ => val,
+    }
+}
+
+/// Nodata-skipping 2x box downsample for lossless scientific `R16Uint` under
+/// `rounding` (`Ceil` for `1..=2` pyramid cascades; `Floor` for `1..=3` GPU
+/// mipmap chains).
+///
+/// Valid samples (not equal to `nodata`) are averaged in `u64` and rounded to
+/// the nearest `u16`; all-nodata blocks emit `nodata.unwrap_or(0)`.
+pub(crate) fn downsample_r16u_2x(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    nodata: Option<u16>,
+    rounding: DownsampleRounding,
+) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(src.len(), (w as usize) * (h as usize) * 2);
+    let (dw, dh) = (rounding.target_dim(w), rounding.target_dim(h));
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 2];
+    let nodata_fill = nodata.unwrap_or(0);
+    for dy in 0..dh {
+        let (y0, y1) = rounding.span(dy, dh, h);
+        for dx in 0..dw {
+            let (x0, x1) = rounding.span(dx, dw, w);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = (y as usize) * (w as usize);
+                for x in x0..x1 {
+                    let v = read_u16_ne(src, row + (x as usize));
+                    if nodata != Some(v) {
+                        sum += u64::from(v);
+                        count += 1;
+                    }
+                }
+            }
+            let val = match (sum + (count / 2)).checked_div(count) {
+                Some(avg) => avoid_nodata_collision_u16(avg as u16, nodata),
+                None => nodata_fill,
+            };
+            write_u16_ne(&mut out, (dy as usize) * (dw as usize) + (dx as usize), val);
+        }
+    }
+    out
 }
 
 /// NaN-skipping 2x box downsample for `R32Float` under `rounding` (`Ceil` for
@@ -250,6 +329,36 @@ pub(crate) fn generate_premultiplied_linear_mipmaps(tile: &mut DecodedTile) {
     generate_mips_with(tile, PixelFormat::Rgba8UnormSrgb, |src, pw, ph| {
         downsample_premul_rgba8_2x(src, pw, ph, DownsampleRounding::Floor)
     });
+}
+
+/// Populate the complete CPU nodata-skipping mipmap chain on an unguttered,
+/// unpadded scientific `R16Uint` tile (`gutter == 0`, `valid_w == width`,
+/// `valid_h == height`, including NPOT clipped edge tiles).
+///
+/// Valid samples (not equal to `nodata`) inside each downsample footprint are
+/// averaged and rounded to nearest `u16`; an all-nodata footprint emits
+/// `nodata.unwrap_or(0)`.
+pub fn generate_r16u_scientific_mipmaps(tile: &mut DecodedTile, nodata: Option<u16>) {
+    generate_mips_with(tile, PixelFormat::R16Uint, |src, pw, ph| {
+        downsample_r16u_2x(src, pw, ph, nodata, DownsampleRounding::Floor)
+    });
+}
+
+/// Generate stream-appropriate CPU mipmaps on `tile`:
+/// - Scientific `R16Uint` (`spec.is_scientific_u16()`): nodata-skipping `u16`
+///   box-downsample mip chain using `scientific_u16_nodata`
+/// - `Rgba8UnormSrgb` / `R32Float` / categorical `R8Uint` & `R16Uint`:
+///   delegates to [`generate_tile_mipmaps`].
+pub fn generate_stream_tile_mipmaps(
+    tile: &mut DecodedTile,
+    spec: TileStreamSpec,
+    scientific_u16_nodata: Option<u16>,
+) {
+    if spec.is_scientific_u16() {
+        generate_r16u_scientific_mipmaps(tile, scientific_u16_nodata);
+    } else {
+        generate_tile_mipmaps(tile);
+    }
 }
 
 /// Generate format-appropriate CPU mipmaps on `tile`:

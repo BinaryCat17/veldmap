@@ -124,9 +124,10 @@ pub struct ReliefTrackParams {
 pub enum DrawOverlayTrack {
     /// Pre-stretched 8-bit `Rgba8UnormSrgb` display composite.
     Display,
-    /// Raw `R32Float` scientific data rendered with 8-tap nodata-aware
-    /// trilinear filtering, canonical `val * scale + offset` physical scaling,
-    /// live linear or `log10` dB stretch, and a 256-entry colormap LUT.
+    /// Raw `R32Float` or lossless `R16Uint` scientific data rendered with 8-tap
+    /// nodata-aware trilinear filtering, canonical `val * scale + offset`
+    /// physical scaling, live linear or `log10` dB stretch, and a 256-entry
+    /// colormap LUT.
     Scientific {
         scale: f32,
         offset: f32,
@@ -135,6 +136,9 @@ pub enum DrawOverlayTrack {
         log10_db: bool,
         colormap: ColormapId,
         invert_colormap: bool,
+        /// Active 16-bit unsigned nodata sentinel for lossless `R16Uint` tiles
+        /// (`None` for `R32Float` or `R16Uint` without declared nodata).
+        nodata_u16: Option<u16>,
     },
     /// Discrete `R8Uint` / `R16Uint` categorical class or QA bitmask layer
     /// rendered with exact nearest-neighbor sampling and a class palette LUT.
@@ -150,17 +154,22 @@ pub enum DrawOverlayTrack {
 }
 
 /// Warp-mesh geometry paired with linear physical `val * scale + offset`
-/// parameters, shared by multi-geocell [`DrawDemMosaicLayer`] and single- or
-/// multi-piece [`DrawScratchBand`] inputs.
+/// parameters (plus optional `u16` nodata sentinel for lossless `R16Uint`
+/// optical tiles), shared by multi-geocell [`DrawDemMosaicLayer`] and single-
+/// or multi-piece [`DrawScratchBand`] inputs.
 #[derive(Clone, Debug)]
 pub struct DrawScaledPatchSet {
     pub warp: WarpPatchSet,
     pub scale: f32,
     pub offset: f32,
+    /// Active 16-bit unsigned nodata sentinel for lossless `R16Uint` tiles
+    /// (`None` for `R32Float` or `R16Uint` without declared nodata).
+    pub nodata_u16: Option<u16>,
 }
 
-/// Single float input band rasterized into a viewport-sized `R32Float` scratch
-/// target for [`DrawBandEpoch`] / [`DrawBandMathLayer`].
+/// Single float or lossless `R16Uint` input band rasterized into a
+/// viewport-sized `R32Float` scratch target for [`DrawBandEpoch`] /
+/// [`DrawBandMathLayer`].
 ///
 /// Single-asset bands carry 1 piece (eligible for the co-grid MRT fast path);
 /// multi-geocell operands such as `COP-DEM GLO-30` in `CHM` carry `N` pieces
@@ -172,11 +181,21 @@ pub struct DrawScratchBand {
 
 impl DrawScratchBand {
     pub fn new(warp: WarpPatchSet, scale: f32, offset: f32) -> Self {
+        Self::new_with_nodata(warp, scale, offset, None)
+    }
+
+    pub fn new_with_nodata(
+        warp: WarpPatchSet,
+        scale: f32,
+        offset: f32,
+        nodata_u16: Option<u16>,
+    ) -> Self {
         Self {
             pieces: vec![DrawScaledPatchSet {
                 warp,
                 scale,
                 offset,
+                nodata_u16,
             }],
         }
     }
@@ -258,11 +277,11 @@ fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
         return false;
     };
     let first = &first_piece.warp;
-    if first.patches.is_empty()
-        || !first
-            .patches
-            .iter()
-            .all(|p| p.texture.format == PixelFormat::R32Float)
+    let Some(shared_fmt) = first.patches.first().map(|p| p.texture.format) else {
+        return false;
+    };
+    if !matches!(shared_fmt, PixelFormat::R32Float | PixelFormat::R16Uint)
+        || !first.patches.iter().all(|p| p.texture.format == shared_fmt)
     {
         return false;
     }
@@ -276,9 +295,11 @@ fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
             && first.segments == bw.segments
             && first.patches.len() == bw.patches.len()
             && frames_share_exact_grid(&first.frame, &bw.frame)
-            && first.patches.iter().zip(&bw.patches).all(|(p0, p1)| {
-                p0.cell_rect == p1.cell_rect && p1.texture.format == PixelFormat::R32Float
-            })
+            && first
+                .patches
+                .iter()
+                .zip(&bw.patches)
+                .all(|(p0, p1)| p0.cell_rect == p1.cell_rect && p1.texture.format == shared_fmt)
     })
 }
 

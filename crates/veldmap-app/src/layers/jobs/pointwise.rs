@@ -7,11 +7,11 @@ use veldmap_core::tile::{DecodedTile, NodataOverride, PixelFormat, RASTER_TILE_S
 use veldmap_net::NetContext;
 use veldmap_raster::{
     AdmittedTile, DecodeJob, DecodeJobKey, PrefetchPlan, RasterError, RasterSource,
-    TileFailureOutcome, generate_tile_mipmaps,
+    TileFailureOutcome, generate_stream_tile_mipmaps,
 };
 use veldmap_storage::DiskTileKey;
 
-use crate::gpu_tiles::tile_stream_bytes;
+use crate::gpu_tiles::tile_spec_bytes;
 
 use super::super::disk_cache::load_cached_tile;
 use super::super::live_remote::LiveRemoteHandle;
@@ -129,6 +129,20 @@ struct PointwiseRunArgs<'a> {
     guard: PointwiseFlightGuard,
 }
 
+fn scientific_u16_nodata_for_key(
+    source: &dyn RasterSource,
+    tile_key: &TileKey,
+    nodata_override: NodataOverride,
+) -> Option<u16> {
+    if !tile_key.is_scientific_u16() {
+        return None;
+    }
+    source
+        .description()
+        .scientific_r16u_nodata(tile_key.band, nodata_override)
+        .flatten()
+}
+
 fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
     let PointwiseRunArgs {
         rt,
@@ -145,10 +159,11 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
         guard.mark_cancelled();
         return;
     }
+    let sci_u16_nodata = scientific_u16_nodata_for_key(source, &tile_key, nodata_override);
     let disk_key = DiskTileKey::from_tile_key(fp, &tile_key);
     if check_disk
         && let Some(ref disk) = rt.disk_cache
-        && let Some(tile) = load_cached_tile(disk, &disk_key)
+        && let Some(tile) = load_cached_tile(disk, &disk_key, sci_u16_nodata)
     {
         let _ = deliver_pointwise_tile(rt, tile_key, tile, cancel, guard);
         return;
@@ -188,7 +203,7 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
             } else {
                 None
             };
-            generate_tile_mipmaps(&mut tile);
+            generate_stream_tile_mipmaps(&mut tile, spec, sci_u16_nodata);
             // Capture the source-scoped write token BEFORE GPU delivery so
             // reload/removal purges can still cancel queued disk writes under
             // SQLite's writer lock even after `guard.mark_arrived()` removes
@@ -278,8 +293,10 @@ fn spawn_remote_pointwise_job(
         // 1. Fast path: check SQLite disk cache off the async worker thread.
         if let Some(disk) = rt.disk_cache.clone() {
             let disk_key = DiskTileKey::from_tile_key(fp.clone(), &tile_key);
+            let sci_u16_nodata =
+                scientific_u16_nodata_for_key(live.source().as_ref(), &tile_key, nodata_override);
             let cached = disk_handle
-                .spawn_blocking(move || load_cached_tile(&disk, &disk_key))
+                .spawn_blocking(move || load_cached_tile(&disk, &disk_key, sci_u16_nodata))
                 .await
                 .ok()
                 .flatten();
@@ -377,7 +394,7 @@ fn spawn_remote_pointwise_job(
         let job = DecodeJob {
             key: DecodeJobKey::Tile(tile_key),
             priority: veldmap_core::tile::TilePriority::default(),
-            queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
+            queued_bytes: tile_spec_bytes(RASTER_TILE_SIZE, tile_key.stream_spec()),
             cancel,
             work: Box::new(move || {
                 run_pointwise_job(PointwiseRunArgs {
@@ -418,7 +435,7 @@ fn submit_direct_pointwise_job(
     let job = DecodeJob {
         key: DecodeJobKey::Tile(tile_key),
         priority: veldmap_core::tile::TilePriority::default(),
-        queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
+        queued_bytes: tile_spec_bytes(RASTER_TILE_SIZE, tile_key.stream_spec()),
         cancel: cancel.clone(),
         work: Box::new(move || {
             run_pointwise_job(PointwiseRunArgs {

@@ -8,7 +8,7 @@
 //! RGB+NIR (`ExtraSamples = 0`), `YCbCr`, `ZSTD`, `WebP`, `LZW`, `Deflate`,
 //! `PackBits`, `JPEG` (`JPEGTables`), `Predictor = 2 & 3`, sync byte-range
 //! planning for remote COG prefetch, and typed `Display`, `Scientific`
-//! (`R32Float`), and `Categorical` (`R8Uint`/`R16Uint`) streams.
+//! (`R32Float`/`R16Uint`), and `Categorical` (`R8Uint`/`R16Uint`) streams.
 
 mod bands;
 mod chunk_convert;
@@ -39,8 +39,9 @@ use crate::pipeline::{
     BandSample, BandStats, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_GAP_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC, DecodeContext, DirectRead,
     DisplayMapping, Grid, PixelRect, PrefetchPlan, PyramidMeta, RasterDescription, RasterSource,
-    RegionChunk, RegionChunkPlan, SampleType, TileEmit, coalesce_byte_ranges, direct, pass,
-    plan_direct, resolve_chunked_pyramid_plan, stream_spec_for_band,
+    RegionChunk, RegionChunkPlan, SampleType, TileEmit, UintResampleMode, coalesce_byte_ranges,
+    direct, lossless_r16u_nodata, pass, plan_direct, preferred_scientific_stream_spec,
+    resolve_chunked_pyramid_plan, stream_spec_for_band,
 };
 
 use chunk_reader::{ChunkReadMode, TiffChunkReader};
@@ -201,13 +202,26 @@ impl TiffSource {
             }
             (BandKey::Index(_), PixelFormat::R8Uint | PixelFormat::R16Uint, 0) => {
                 resolve_band_index(base, spec.band)?;
-                match (spec.format, base.sample_type) {
-                    (PixelFormat::R8Uint, SampleType::U8)
-                    | (PixelFormat::R16Uint, SampleType::U8 | SampleType::U16) => Ok(()),
-                    _ => Err(RasterError::Decode(format!(
-                        "categorical format {:?} requires U8/U16 source samples, got {:?}",
-                        spec.format, base.sample_type
-                    ))),
+                if spec.is_scientific_u16() {
+                    if base.sample_type == SampleType::U16
+                        && base.photometric != Photometric::Palette
+                    {
+                        Ok(())
+                    } else {
+                        Err(RasterError::Decode(format!(
+                            "scientific R16Uint stream requires non-palette U16 source samples, got {:?} ({:?})",
+                            base.sample_type, base.photometric
+                        )))
+                    }
+                } else {
+                    match (spec.format, base.sample_type) {
+                        (PixelFormat::R8Uint, SampleType::U8)
+                        | (PixelFormat::R16Uint, SampleType::U8 | SampleType::U16) => Ok(()),
+                        _ => Err(RasterError::Decode(format!(
+                            "categorical format {:?} requires U8/U16 source samples, got {:?}",
+                            spec.format, base.sample_type
+                        ))),
+                    }
                 }
             }
             _ => Err(RasterError::Decode(format!(
@@ -264,6 +278,26 @@ impl TiffSource {
             display_mapping,
             mode,
         )
+    }
+
+    fn uint_resample_mode(
+        &self,
+        spec: TileStreamSpec,
+        nodata_override: NodataOverride,
+    ) -> UintResampleMode {
+        if !spec.is_scientific_u16() {
+            return UintResampleMode::Nearest;
+        }
+        let nodata = match spec.band {
+            BandKey::Index(b) => {
+                let effective = self
+                    .source_view_with(nodata_override)
+                    .nodata_for_band(usize::from(b));
+                lossless_r16u_nodata(effective).flatten()
+            }
+            _ => None,
+        };
+        UintResampleMode::ScientificU16 { nodata }
     }
 }
 
@@ -357,12 +391,17 @@ impl RasterSource for TiffSource {
             return stream_spec_for_band(BandKey::Index(0), fmt);
         }
         // Single-band numeric >8-bit or float rasters default to the Scientific
-        // R32Float track for lossless live stretch, colormaps, and histograms.
+        // track: lossless `R16Uint` for eligible `U16` optical rasters, else
+        // `R32Float` for lossless live stretch, colormaps, and histograms.
         if base.data_bands == 1
             && base.alpha_channel().is_none()
             && !matches!(base.sample_type, SampleType::U8)
         {
-            return stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+            return preferred_scientific_stream_spec(
+                &self.description,
+                BandKey::Index(0),
+                NodataOverride::Source,
+            );
         }
         DISPLAY_STREAM_SPEC
     }
@@ -423,10 +462,12 @@ impl RasterSource for TiffSource {
             },
         );
         let wants = [(tx, ty)];
+        let uint_mode = self.uint_resample_mode(spec, ctx.nodata_override);
         let req = DirectRead {
             grid: &self.grid,
             base: (self.description.width, self.description.height),
             format: spec.format,
+            uint_mode,
             gutter: spec.gutter,
             level,
             wants: &wants,
@@ -499,11 +540,13 @@ impl RasterSource for TiffSource {
             ctx.nodata_override,
             ChunkReadMode::SequentialPass,
         );
+        let uint_mode = self.uint_resample_mode(spec, ctx.nodata_override);
         pass(
             &mut reader,
             &self.grid,
             (self.description.width, self.description.height),
             spec.format,
+            uint_mode,
             spec.gutter,
             ctx.cancel,
             emit,

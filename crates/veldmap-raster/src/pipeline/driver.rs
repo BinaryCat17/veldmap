@@ -15,8 +15,8 @@ use super::cascade::{Cascade, EmittedTile, TileEmit, bleed_display_emit};
 use super::chunk_cache::DecodedChunk;
 use super::grid::{Grid, Region, region_of};
 use super::resample::{
-    OobMargins, Window, bleed_alpha, resample_f32_window_with_oob, resample_rgba8_window,
-    resample_uint_nearest_window,
+    OobMargins, UintResampleMode, Window, bleed_alpha, resample_f32_window_with_oob,
+    resample_r16u_window, resample_rgba8_window, resample_uint_nearest_window,
 };
 
 /// Chunked raster backend driving [`direct`] and [`pass`].
@@ -35,6 +35,7 @@ pub(crate) struct DirectRead<'a> {
     pub(crate) grid: &'a Grid,
     pub(crate) base: (u32, u32),
     pub(crate) format: PixelFormat,
+    pub(crate) uint_mode: UintResampleMode,
     pub(crate) gutter: u8,
     pub(crate) level: u8,
     pub(crate) wants: &'a [(u32, u32)],
@@ -44,10 +45,18 @@ pub(crate) struct DirectRead<'a> {
 }
 
 pub(crate) fn alloc_empty_surface(pixels: usize, format: PixelFormat) -> Vec<u8> {
+    alloc_empty_surface_with_mode(pixels, format, UintResampleMode::Nearest)
+}
+
+fn alloc_empty_surface_with_mode(
+    pixels: usize,
+    format: PixelFormat,
+    uint_mode: UintResampleMode,
+) -> Vec<u8> {
     let bpp = format.bytes_per_pixel();
     let byte_len = pixels.saturating_mul(bpp);
-    match format {
-        PixelFormat::R32Float => {
+    match (format, uint_mode) {
+        (PixelFormat::R32Float, _) => {
             let nan = f32::NAN.to_ne_bytes();
             let mut buf = Vec::with_capacity(byte_len);
             for _ in 0..pixels {
@@ -55,7 +64,15 @@ pub(crate) fn alloc_empty_surface(pixels: usize, format: PixelFormat) -> Vec<u8>
             }
             buf
         }
-        PixelFormat::Rgba8UnormSrgb | PixelFormat::R8Uint | PixelFormat::R16Uint => {
+        (PixelFormat::R16Uint, UintResampleMode::ScientificU16 { nodata: Some(nd) }) if nd != 0 => {
+            let b = nd.to_ne_bytes();
+            let mut buf = Vec::with_capacity(byte_len);
+            for _ in 0..pixels {
+                buf.extend_from_slice(&b);
+            }
+            buf
+        }
+        (PixelFormat::Rgba8UnormSrgb | PixelFormat::R8Uint | PixelFormat::R16Uint, _) => {
             vec![0u8; byte_len]
         }
     }
@@ -323,7 +340,8 @@ pub(crate) fn direct<S: Chunked>(
             .budget_tracker
             .reserve_blocking(region_bytes.saturating_add(tile_bytes), req.cancel)?;
 
-        let mut region = alloc_empty_surface((rw as usize) * (rh as usize), format);
+        let mut region =
+            alloc_empty_surface_with_mode((rw as usize) * (rh as usize), format, req.uint_mode);
         for (chunk_x, chunk_y, chunk) in chunks {
             debug_assert_eq!(chunk.format, format);
             blit_chunk(
@@ -336,14 +354,17 @@ pub(crate) fn direct<S: Chunked>(
             );
         }
 
-        let mut tile = match format {
-            PixelFormat::Rgba8UnormSrgb => {
+        let mut tile = match (format, req.uint_mode) {
+            (PixelFormat::Rgba8UnormSrgb, _) => {
                 resample_rgba8_window(&region, rw, rh, window, out_w, out_h)
             }
-            PixelFormat::R32Float => {
+            (PixelFormat::R32Float, _) => {
                 resample_f32_window_with_oob(&region, rw, rh, window, out_w, out_h, oob)
             }
-            PixelFormat::R8Uint | PixelFormat::R16Uint => {
+            (PixelFormat::R16Uint, UintResampleMode::ScientificU16 { nodata }) => {
+                resample_r16u_window(&region, rw, rh, window, out_w, out_h, nodata)
+            }
+            (PixelFormat::R8Uint | PixelFormat::R16Uint, _) => {
                 resample_uint_nearest_window(&region, rw, rh, window, out_w, out_h, bpp)
             }
         };
@@ -373,11 +394,16 @@ pub(crate) fn direct<S: Chunked>(
 ///
 /// Callers must admit/reserve `grid.admit_pass_peak(base, format, gutter, limit)`
 /// before invoking `pass`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal raster pass driver keeps explicit format/uint_mode/gutter parameters"
+)]
 pub(crate) fn pass<S: Chunked>(
     source: &mut S,
     grid: &Grid,
     base: (u32, u32),
     format: PixelFormat,
+    uint_mode: UintResampleMode,
     gutter: u8,
     cancel: &CancelToken,
     emit: TileEmit<'_>,
@@ -391,7 +417,7 @@ pub(crate) fn pass<S: Chunked>(
     let across = width.div_ceil(cw);
     let down = height.div_ceil(ch);
 
-    let mut cascade = Cascade::new(0, width, height, format, gutter);
+    let mut cascade = Cascade::with_uint_mode(0, width, height, format, gutter, uint_mode);
     let mut bled_holder;
     let sink: TileEmit<'_> = if format == PixelFormat::Rgba8UnormSrgb {
         bled_holder = bleed_display_emit(emit);
@@ -404,7 +430,8 @@ pub(crate) fn pass<S: Chunked>(
             return Err(RasterError::Cancelled);
         }
         let rows = ch.min(height - cy * ch);
-        let mut band = alloc_empty_surface((width as usize) * (rows as usize), format);
+        let mut band =
+            alloc_empty_surface_with_mode((width as usize) * (rows as usize), format, uint_mode);
         for cx in 0..across {
             if cancel.is_cancelled() {
                 return Err(RasterError::Cancelled);

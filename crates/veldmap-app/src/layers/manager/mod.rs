@@ -472,7 +472,7 @@ impl OverlayManager {
                     .any(|s| s.meta().source == source_id && s.meta().spec == spec)
         });
         if !still_used {
-            let sk = StreamKey::new(source_id, spec.band, spec.format, spec.gutter);
+            let sk = StreamKey::from_spec(source_id, spec);
             self.runtime.cancel_stream_rev(sk, spec.decode_rev);
             if !prune_streams_out.contains(&(source_id, spec)) {
                 prune_streams_out.push((source_id, spec));

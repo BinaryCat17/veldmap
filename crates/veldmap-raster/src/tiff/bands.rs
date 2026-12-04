@@ -11,6 +11,7 @@ use super::view::{identity_display_mapping, needs_display_stretch, uniform_displ
 
 fn build_band_infos(
     base_ifd: &CachedIfd,
+    overview_ifds: &[CachedIfd],
     nodata_f64: Option<f64>,
     gdal_meta: &GdalMetadata,
 ) -> Vec<BandInfo> {
@@ -49,6 +50,10 @@ fn build_band_infos(
         } else {
             None
         };
+        let has_sparse_chunks = base_ifd.band_has_sparse_chunks(usize::from(b))
+            || overview_ifds
+                .iter()
+                .any(|ov| ov.band_has_sparse_chunks(usize::from(b)));
         bands.push(BandInfo {
             band_key: BandKey::Index(b),
             index: b,
@@ -62,6 +67,7 @@ fn build_band_infos(
             nodata: gmeta.nodata.or(nodata_f64),
             channels: 1,
             has_alpha: false,
+            has_sparse_chunks,
         });
     }
     bands
@@ -81,11 +87,12 @@ pub(super) struct BandsAndStretch {
 /// [`DisplayMapping`] for `base_ifd`.
 pub(super) fn build_bands_and_stretch(
     base_ifd: &CachedIfd,
+    overview_ifds: &[CachedIfd],
     file_nodata: Option<f64>,
     gdal_meta: &GdalMetadata,
     external_bands: &[ExternalBandMeta],
 ) -> BandsAndStretch {
-    let mut bands = build_band_infos(base_ifd, file_nodata, gdal_meta);
+    let mut bands = build_band_infos(base_ifd, overview_ifds, file_nodata, gdal_meta);
     if !external_bands.is_empty() {
         for band in &mut bands {
             let BandKey::Index(b) = band.band_key else {

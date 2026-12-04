@@ -9,7 +9,7 @@
 mod gpu_cache;
 mod upload_queue;
 
-use veldmap_core::tile::{PixelFormat, max_mip_levels, mip_chain_byte_size};
+use veldmap_core::tile::{PixelFormat, TileStreamSpec, max_mip_levels, mip_chain_byte_size};
 
 pub use gpu_cache::{GpuTile, GpuTileCache};
 pub(crate) use upload_queue::{DEFAULT_UPLOAD_BYTE_BUDGET, DEFAULT_UPLOAD_TIME_BUDGET};
@@ -48,4 +48,17 @@ pub(crate) fn tile_stream_bytes(valid_px: u32, format: PixelFormat, gutter: u8) 
         }
     };
     mip_chain_byte_size(side, side, format, mips).max(1)
+}
+
+/// Estimated GPU byte footprint of one square tile for a full [`TileStreamSpec`],
+/// accounting for the complete CPU mip chain on lossless scientific `R16Uint`
+/// optical streams (`2 B/px` + mips ≈ half of `R32Float`) while keeping
+/// discrete categorical/QA `R8Uint`/`R16Uint` streams at 1 mip.
+pub(crate) fn tile_spec_bytes(valid_px: u32, spec: TileStreamSpec) -> usize {
+    if spec.is_scientific_u16() && spec.gutter == 0 {
+        let mips = max_mip_levels(valid_px, valid_px);
+        mip_chain_byte_size(valid_px, valid_px, PixelFormat::R16Uint, mips).max(1)
+    } else {
+        tile_stream_bytes(valid_px, spec.format, spec.gutter)
+    }
 }

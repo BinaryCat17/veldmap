@@ -147,6 +147,11 @@ pub(super) fn mrt_tiles_for_bands(
     Some([t0, t1, t2, t3])
 }
 
+#[inline]
+pub(super) fn encode_nodata_u32(nodata_u16: Option<u16>) -> u32 {
+    nodata_u16.map_or(u32::MAX, u32::from)
+}
+
 fn push_mrt_uniforms(
     meshes: &OverlayMeshPool,
     arena: &mut DynamicUniformArena,
@@ -166,6 +171,7 @@ fn push_mrt_uniforms(
             let mut uv_rects = [[0.0f32; 4]; 4];
             let mut scale_offsets = [[1.0f32, 0.0, 0.0, 0.0]; 4];
             let mut mip_counts = [1u32; 4];
+            let mut nodata_values = [u32::MAX; 4];
             for (b_idx, band) in bands.iter().take(4).enumerate() {
                 if let Some(piece) = band.single_piece()
                     && let Some(bp) = piece.warp.patches.get(patch_idx)
@@ -174,6 +180,7 @@ fn push_mrt_uniforms(
                     let (sc, of) = sanitize_scale_offset(piece.scale, piece.offset);
                     scale_offsets[b_idx] = [sc, of, 0.0, 0.0];
                     mip_counts[b_idx] = bp.texture.mip_level_count.max(1);
+                    nodata_values[b_idx] = encode_nodata_u32(piece.nodata_u16);
                 }
             }
             ScratchMrtPatchUniform {
@@ -182,6 +189,7 @@ fn push_mrt_uniforms(
                 uv_rects,
                 scale_offsets,
                 mip_counts,
+                nodata_values,
             }
         },
     )
@@ -194,8 +202,10 @@ fn push_band_piece_uniforms(
     patches: &[DrawOverlayPatch],
     scale: f32,
     offset: f32,
+    nodata_u16: Option<u16>,
 ) -> Vec<Option<u32>> {
     let (sc, of) = sanitize_scale_offset(scale, offset);
+    let nodata_u32 = encode_nodata_u32(nodata_u16);
     stage_patch_uniforms(
         meshes,
         arena,
@@ -208,7 +218,7 @@ fn push_band_piece_uniforms(
             uv_rect: patch.uv_rect,
             offset: of,
             mip_count: patch.texture.mip_level_count.max(1),
-            _pad0: 0,
+            nodata_u32,
             _pad1: 0,
         },
     )
@@ -233,6 +243,7 @@ fn push_per_band_uniforms(
                         &piece.warp.patches,
                         piece.scale,
                         piece.offset,
+                        piece.nodata_u16,
                     )
                 })
                 .collect()
@@ -419,6 +430,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
 
     if let Some(mrt_offsets) = &prepared.mrt_patch_offsets
         && let Some(first_piece) = bands[0].single_piece()
+        && let Some(mrt_format) = first_piece.warp.patches.first().map(|p| p.texture.format)
     {
         let (attachments, n) = float_clear_attachments(float_views, band_count);
         let mut pass = begin_color_only_pass(
@@ -431,7 +443,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
         pass.set_bind_group(0, ctx.scratch.nan_clear_bind_group(), &[]);
         pass.draw(0..3, 0..1);
 
-        pass.set_pipeline(ctx.pipelines.mrt_for_count(n));
+        pass.set_pipeline(ctx.pipelines.mrt_for_format(mrt_format, n));
         pass.set_bind_group(0, ctx.camera_bg, &[]);
         let uniform_bg = ctx.arena.bind_group(UniformSlot::ScratchMrt);
         let first = &first_piece.warp;
@@ -449,7 +461,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
             let Some(tiles) = mrt_tiles_for_bands(bands, patch_idx) else {
                 continue;
             };
-            let Some(mrt_bg) = ctx.bind_groups.get_mrt(tiles) else {
+            let Some(mrt_bg) = ctx.bind_groups.get_mrt(tiles, mrt_format) else {
                 continue;
             };
             let mrt_ids = tiles.map(|t| t.tile_id);
@@ -460,6 +472,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
             meshes.draw_indexed_patch(&mut pass, mesh, &mut last_idx_key, uniform_bg, dyn_offset);
         }
     } else {
+        let uniform_bg = ctx.arena.bind_group(UniformSlot::ScratchBand);
         for ((band, piece_offsets), view) in bands
             .iter()
             .zip(prepared.per_band_offsets.iter())
@@ -468,7 +481,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
             let attachments = [color_clear_attachment(view, wgpu::Color::TRANSPARENT)];
             let mut pass = begin_color_only_pass(
                 encoder,
-                "band-math single-band NaN fill + R32Float scratch pass",
+                "band-math single-band NaN fill + scratch pass",
                 &attachments,
             );
             pass.set_scissor_rect(sx, sy, sw, sh);
@@ -477,21 +490,53 @@ pub(super) fn record_band_epoch_scratch<'a>(
             pass.draw(0..3, 0..1);
 
             if !band.pieces.is_empty() {
-                pass.set_pipeline(&ctx.pipelines.band_single);
-                pass.set_bind_group(0, ctx.camera_bg, &[]);
+                let mut active_fmt: Option<PixelFormat> = None;
+                let mut last_idx_key: Option<(u32, bool)> = None;
+                let mut last_tex_id: Option<u64> = None;
                 for (piece, offsets) in band.pieces.iter().zip(piece_offsets.iter()) {
                     if piece.warp.is_empty() {
                         continue;
                     }
-                    record_scratch_single_patches(
-                        meshes,
-                        &mut pass,
-                        &piece.warp.patches,
-                        offsets,
-                        ctx.arena,
-                        UniformSlot::ScratchBand,
-                        |t| ctx.bind_groups.get(t, PixelFormat::R32Float),
-                    );
+                    for (patch, &dyn_offset) in piece.warp.patches.iter().zip(offsets.iter()) {
+                        let Some(dyn_offset) = dyn_offset else {
+                            continue;
+                        };
+                        let Some(mesh) = meshes.peek(&patch.mesh_key) else {
+                            continue;
+                        };
+                        let fmt = patch.texture.format;
+                        let (pipeline, tex_bg) = match fmt {
+                            PixelFormat::R32Float => (
+                                &ctx.pipelines.band_single,
+                                ctx.bind_groups.get(&patch.texture, PixelFormat::R32Float),
+                            ),
+                            PixelFormat::R16Uint => (
+                                &ctx.pipelines.band_single_u16,
+                                ctx.bind_groups.get_uint(&patch.texture),
+                            ),
+                            _ => continue,
+                        };
+                        let Some(tex_bg) = tex_bg else {
+                            continue;
+                        };
+                        if active_fmt != Some(fmt) {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, ctx.camera_bg, &[]);
+                            active_fmt = Some(fmt);
+                            last_tex_id = None;
+                        }
+                        if last_tex_id != Some(patch.texture.tile_id) {
+                            pass.set_bind_group(2, tex_bg, &[]);
+                            last_tex_id = Some(patch.texture.tile_id);
+                        }
+                        meshes.draw_indexed_patch(
+                            &mut pass,
+                            mesh,
+                            &mut last_idx_key,
+                            uniform_bg,
+                            dyn_offset,
+                        );
+                    }
                 }
             }
         }

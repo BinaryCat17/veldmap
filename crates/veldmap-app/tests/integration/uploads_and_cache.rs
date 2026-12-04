@@ -9,10 +9,10 @@ use veldmap_app::basemap_policy::{bundled_tile_key, source_tile_key};
 use veldmap_app::gpu_tiles::{GpuTileCache, PendingUploads, UploadPassParams, WantedTileSet};
 use veldmap_core::geo::Camera;
 use veldmap_core::tile::{
-    DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, QuadtreeConfig, SourceId,
-    mip_chain_byte_size,
+    BandKey, DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, QuadtreeConfig,
+    SCIENTIFIC_U16_REV_BIT, SourceId, TileKey, TileScheme, mip_chain_byte_size,
 };
-use veldmap_raster::generate_tile_mipmaps;
+use veldmap_raster::{generate_r16u_scientific_mipmaps, generate_tile_mipmaps};
 
 use crate::common::{
     TestGlobe, build_snapshot, pixel_at, render_srgb, shared_bundled_basemap,
@@ -388,4 +388,88 @@ fn live_source_mipmaps_polar_fallback_and_active_frame_protection() {
     assert_eq!(cache.remove_where(|k| k.source == live_source), 1);
     assert!(!cache.contains(&live_root));
     assert!(cache.contains(&south_polar_root));
+}
+
+#[test]
+fn r16u_scientific_tiles_account_half_vram_and_double_gpu_cache_capacity_vs_r32f() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (w, h) = (512u32, 512u32);
+    let mut u16_tile =
+        DecodedTile::try_new(w, h, PixelFormat::R16Uint, vec![0u8; (w * h * 2) as usize])
+            .expect("u16 512");
+    generate_r16u_scientific_mipmaps(&mut u16_tile, Some(0));
+
+    let mut f32_tile =
+        DecodedTile::try_new(w, h, PixelFormat::R32Float, vec![0u8; (w * h * 4) as usize])
+            .expect("f32 512");
+    generate_tile_mipmaps(&mut f32_tile);
+
+    assert_eq!(u16_tile.data().len(), 512 * 1024, "R16Uint mip0 = 512 KiB");
+    assert_eq!(f32_tile.data().len(), 1024 * 1024, "R32Float mip0 = 1 MiB");
+    assert_eq!(u16_tile.mip_level_count(), f32_tile.mip_level_count());
+    assert_eq!(
+        u16_tile.byte_size() * 2,
+        f32_tile.byte_size(),
+        "R16Uint full mip chain ({}) must be exactly half of R32Float ({})",
+        u16_tile.byte_size(),
+        f32_tile.byte_size()
+    );
+
+    // Budget sized for exactly 2 R32Float tiles must hold 4 R16Uint tiles with 0 evictions.
+    let budget = f32_tile.byte_size() * 2;
+    let mut u16_cache = GpuTileCache::new(budget);
+    let src = SourceId::from_stable_key("r16u-vram-accounting");
+    let make_key = |fmt: PixelFormat, x: u32, rev: u32| TileKey {
+        source: src,
+        band: BandKey::Index(0),
+        scheme: TileScheme::RasterPyramid { max_level: 2 },
+        format: fmt,
+        gutter: 0,
+        decode_rev: rev,
+        level: 0,
+        x,
+        y: 0,
+    };
+
+    for x in 0..4u32 {
+        let (_, evicted) = u16_cache
+            .upload_and_insert(
+                device,
+                queue,
+                make_key(PixelFormat::R16Uint, x, 2 | SCIENTIFIC_U16_REV_BIT),
+                &u16_tile,
+            )
+            .expect("upload r16u");
+        assert_eq!(evicted, 0, "4 R16Uint tiles must fit in 2-R32Float budget");
+    }
+    assert_eq!(u16_cache.total_bytes(), budget);
+    for x in 0..4u32 {
+        assert!(u16_cache.contains(&make_key(
+            PixelFormat::R16Uint,
+            x,
+            2 | SCIENTIFIC_U16_REV_BIT
+        )));
+    }
+
+    // Same budget holds only 2 R32Float tiles (3rd triggers eviction).
+    let mut f32_cache = GpuTileCache::new(budget);
+    for x in 0..3u32 {
+        let (_, evicted) = f32_cache
+            .upload_and_insert(
+                device,
+                queue,
+                make_key(PixelFormat::R32Float, x, 2),
+                &f32_tile,
+            )
+            .expect("upload r32f");
+        if x < 2 {
+            assert_eq!(evicted, 0);
+        } else {
+            assert_eq!(evicted, 1, "3rd R32Float tile must evict in 2-tile budget");
+        }
+    }
+    assert_eq!(f32_cache.total_bytes(), budget);
 }

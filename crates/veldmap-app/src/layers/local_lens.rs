@@ -4,7 +4,7 @@
 //! `"rededge"`, `"swir1"`, `"swir2"`) from `RasterDescription::data_bands()`
 //! (`BandInfo::name`, which `TiffSource` merges from `GDAL_METADATA` +
 //! `Photometric::Rgb` defaults) plus explicit `▸ Raw Bands` overrides, and
-//! opens sibling `R32Float` [`RasterAsset`] views sharing the parent layer's
+//! opens sibling scientific (`R16Uint`/`R32Float`) [`RasterAsset`] views sharing the parent layer's
 //! single warm `Arc<dyn RasterSource>`, `SourceId`, `GeoBinding` (including
 //! `CRS Override`), and `NodataOverride`.
 
@@ -14,8 +14,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use veldmap_core::domain::{ProductRecipe, builtin_product_recipes_ref, find_product_recipe};
 use veldmap_core::geo::Frame;
-use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, SourceId, TileStreamSpec};
-use veldmap_raster::{RasterDescription, stream_spec_for_band};
+use veldmap_core::tile::{BandKey, NodataOverride, SourceId, TileStreamSpec};
+use veldmap_raster::{RasterDescription, preferred_scientific_stream_spec};
 
 use super::CrsOverride;
 use super::asset::RasterAsset;
@@ -170,8 +170,7 @@ impl LocalLensState {
                     recipe.short_label
                 ));
             };
-            let base_spec =
-                stream_spec_for_band(band_key, PixelFormat::R32Float).with_nodata_override(nodata);
+            let base_spec = preferred_scientific_stream_spec(desc, band_key, nodata);
             let label = desc
                 .band_info(band_key)
                 .and_then(|b| b.name.clone())
@@ -263,7 +262,7 @@ impl LocalLensState {
     ) -> Result<Vec<(SourceId, TileStreamSpec)>, String> {
         let mut superseded = Vec::new();
         for asset in &mut self.band_assets {
-            if let Some(old) = asset.set_nodata_override(nodata)? {
+            if let Some(old) = asset.set_nodata_override(nodata, false)? {
                 superseded.push(old);
             }
         }

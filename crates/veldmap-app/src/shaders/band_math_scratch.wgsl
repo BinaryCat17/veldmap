@@ -13,7 +13,7 @@ struct ScratchBandPatchUniform {
     uv_rect: vec4<f32>,
     offset: f32,
     mip_count: u32,
-    _pad0: u32,
+    nodata_u32: u32,
     _pad1: u32,
 };
 

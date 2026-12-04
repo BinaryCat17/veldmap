@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use veldmap_core::domain::find_product_recipe;
 use veldmap_core::geo::FootprintBounds;
-use veldmap_core::tile::{BandKey, PixelFormat};
-use veldmap_raster::{SampleType, stream_spec_for_band};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
+use veldmap_raster::{SampleType, preferred_scientific_stream_spec, stream_spec_for_band};
 
 use crate::clamp_opacity;
 
@@ -51,7 +51,11 @@ fn clone_loaded_input_band(
         .ok_or_else(|| "selected source layer no longer exists".to_owned())?;
     match layer.kind() {
         LayerKind::SingleRaster { asset, .. } => {
-            let stream_spec = stream_spec_for_band(input.band, PixelFormat::R32Float);
+            let stream_spec = preferred_scientific_stream_spec(
+                asset.description(),
+                input.band,
+                NodataOverride::Source,
+            );
             let cloned = asset.clone_for_stream(input.label.clone(), stream_spec)?;
             Ok(BandMathBand::from_asset(cloned, normalize_vertical_metres))
         }
@@ -90,12 +94,11 @@ fn clone_loaded_qa_asset(
     src_asset.clone_for_stream(input.label.clone(), stream_spec)
 }
 
-fn build_band_asset(
+fn build_band_asset_with_spec(
     opened: OpenedBandAsset,
-    format: PixelFormat,
+    spec: TileStreamSpec,
     relaid: u64,
 ) -> Result<RasterAsset, String> {
-    let spec = stream_spec_for_band(opened.band, format);
     let meta = opened
         .source
         .pyramid_meta(spec)
@@ -125,6 +128,24 @@ fn build_band_asset(
         geo,
         meta,
     ))
+}
+
+fn build_scientific_band_asset(
+    opened: OpenedBandAsset,
+    relaid: u64,
+) -> Result<RasterAsset, String> {
+    let spec = preferred_scientific_stream_spec(
+        opened.source.description(),
+        opened.band,
+        NodataOverride::Source,
+    );
+    build_band_asset_with_spec(opened, spec, relaid)
+}
+
+fn build_qa_band_asset(opened: OpenedBandAsset, relaid: u64) -> Result<RasterAsset, String> {
+    let format = qa_pixel_format_for_source(opened.source.as_ref(), opened.band);
+    let spec = stream_spec_for_band(opened.band, format);
+    build_band_asset_with_spec(opened, spec, relaid)
 }
 
 fn suggest_rgb_max_hint(asset: &RasterAsset) -> Option<f64> {
@@ -544,13 +565,12 @@ impl OverlayManager {
             .into_iter()
             .map(|b| {
                 let relaid = alloc_seq(&mut self.next_relaid);
-                build_band_asset(b, PixelFormat::R32Float, relaid)
+                build_scientific_band_asset(b, relaid)
             })
             .collect::<Result<_, _>>()?;
         let qa_asset = opened_qa.and_then(|s| {
             let relaid = alloc_seq(&mut self.next_relaid);
-            let format = qa_pixel_format_for_source(s.source.as_ref(), s.band);
-            match build_band_asset(s, format, relaid) {
+            match build_qa_band_asset(s, relaid) {
                 Ok(asset) => Some(asset),
                 Err(err) => {
                     tracing::warn!(
@@ -577,7 +597,7 @@ impl OverlayManager {
             match op {
                 OpenedBandOperand::Asset(asset) => {
                     let relaid = alloc_seq(&mut self.next_relaid);
-                    let built = build_band_asset(*asset, PixelFormat::R32Float, relaid)?;
+                    let built = build_scientific_band_asset(*asset, relaid)?;
                     bands.push(BandMathBand::from_asset(built, normalize_vertical_metres));
                 }
                 OpenedBandOperand::DemMosaic { preset, base_url } => {
@@ -602,8 +622,7 @@ impl OverlayManager {
         }
         let qa_asset = opened_qa.and_then(|s| {
             let relaid = alloc_seq(&mut self.next_relaid);
-            let format = qa_pixel_format_for_source(s.source.as_ref(), s.band);
-            match build_band_asset(s, format, relaid) {
+            match build_qa_band_asset(s, relaid) {
                 Ok(asset) => Some(asset),
                 Err(err) => {
                     tracing::warn!(

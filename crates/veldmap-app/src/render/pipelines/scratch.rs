@@ -3,13 +3,16 @@
 //! non-overlapping Epoch A scalar reduce, `BandMath` composite/bake, and
 //! `scratch_present.wgsl` pipelines.
 
+use veldmap_core::tile::PixelFormat;
+
 use super::super::bind_groups::TileBindGroupCache;
 use super::super::overlay::{OverlayVertex, ReliefVertex};
 use super::super::uniforms::{ScratchClearUniform, UniformSlot};
 use super::super::{
     BAND_MATH_COMPOSITE_WGSL, BAND_MATH_MASK_WGSL, BAND_MATH_REDUCE_WGSL,
-    BAND_MATH_SCRATCH_MRT_WGSL, BAND_MATH_SCRATCH_WGSL, OVERLAY_RELIEF_WGSL, OVERLAY_WGSL,
-    SCRATCH_NAN_FILL_WGSL, SCRATCH_PRESENT_WGSL,
+    BAND_MATH_SCRATCH_MRT_U16_WGSL, BAND_MATH_SCRATCH_MRT_WGSL, BAND_MATH_SCRATCH_U16_WGSL,
+    BAND_MATH_SCRATCH_WGSL, OVERLAY_RELIEF_WGSL, OVERLAY_WGSL, SCRATCH_NAN_FILL_WGSL,
+    SCRATCH_PRESENT_WGSL,
 };
 use super::{
     MeshPipelineSpec, SharedLayouts, color_target, create_fullscreen_pipeline,
@@ -24,7 +27,9 @@ pub(in crate::render) struct ScratchPipelines {
     pub(in crate::render) clear_layout: wgpu::BindGroupLayout,
     clear: [wgpu::RenderPipeline; 4],
     pub(in crate::render) band_single: wgpu::RenderPipeline,
-    band_mrt: [wgpu::RenderPipeline; 3], // 2, 3, 4 attachments
+    pub(in crate::render) band_single_u16: wgpu::RenderPipeline,
+    band_mrt: [wgpu::RenderPipeline; 3], // 2, 3, 4 attachments (R32Float)
+    band_mrt_u16: [wgpu::RenderPipeline; 3], // 2, 3, 4 attachments (R16Uint)
     pub(in crate::render) mask_u8: wgpu::RenderPipeline,
     /// `blend: None` Display pipeline targeting `Rgba8UnormSrgb` scratch slots
     /// for multi-scene `DisplayMosaic` and 0%-bleed-through Display RGB cross-fade.
@@ -54,8 +59,16 @@ impl ScratchPipelines {
         &self.clear[count.clamp(1, 4) - 1]
     }
 
-    pub(in crate::render) fn mrt_for_count(&self, count: usize) -> &wgpu::RenderPipeline {
-        &self.band_mrt[count.clamp(2, 4) - 2]
+    pub(in crate::render) fn mrt_for_format(
+        &self,
+        format: PixelFormat,
+        count: usize,
+    ) -> &wgpu::RenderPipeline {
+        let idx = count.clamp(2, 4) - 2;
+        match format {
+            PixelFormat::R16Uint => &self.band_mrt_u16[idx],
+            _ => &self.band_mrt[idx],
+        }
     }
 }
 
@@ -122,12 +135,19 @@ fn create_nan_clear_pipelines(
     (clear_layout, clear)
 }
 
+struct ScratchBandPipelineSet {
+    band_single: wgpu::RenderPipeline,
+    band_single_u16: wgpu::RenderPipeline,
+    band_mrt: [wgpu::RenderPipeline; 3],
+    band_mrt_u16: [wgpu::RenderPipeline; 3],
+}
+
 fn create_scratch_band_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
     r32f_target: &Option<wgpu::ColorTargetState>,
-) -> (wgpu::RenderPipeline, [wgpu::RenderPipeline; 3]) {
+) -> ScratchBandPipelineSet {
     let scratch_single_shader = wgsl_module(
         device,
         "band-math single scratch wgsl",
@@ -148,6 +168,29 @@ fn create_scratch_band_pipelines(
         &scratch_single_layout,
         &scratch_single_shader,
         "fs_band_single",
+        std::slice::from_ref(r32f_target),
+    );
+
+    let scratch_single_u16_shader = wgsl_module(
+        device,
+        "band-math single R16Uint scratch wgsl",
+        BAND_MATH_SCRATCH_U16_WGSL,
+    );
+    let scratch_single_u16_layout = pipeline_layout(
+        device,
+        "band-math single R16Uint scratch pipeline layout",
+        &[
+            Some(&layouts.camera_layout),
+            Some(layouts.dynamic_uniform_layout(UniformSlot::ScratchBand)),
+            Some(tile_bind_groups.uint_layout()),
+        ],
+    );
+    let band_single_u16 = create_scratch_warp_pipeline(
+        device,
+        "band-math single R16Uint scratch pipeline",
+        &scratch_single_u16_layout,
+        &scratch_single_u16_shader,
+        "fs_band_single_u16",
         std::slice::from_ref(r32f_target),
     );
 
@@ -192,7 +235,55 @@ fn create_scratch_band_pipelines(
             &targets,
         )
     });
-    (band_single, band_mrt)
+
+    let scratch_mrt_u16_shader = wgsl_module(
+        device,
+        "band-math MRT R16Uint scratch wgsl",
+        BAND_MATH_SCRATCH_MRT_U16_WGSL,
+    );
+    let scratch_mrt_u16_layout = pipeline_layout(
+        device,
+        "band-math MRT R16Uint scratch pipeline layout",
+        &[
+            Some(&layouts.camera_layout),
+            Some(layouts.dynamic_uniform_layout(UniformSlot::ScratchMrt)),
+            Some(tile_bind_groups.uint_mrt_layout()),
+        ],
+    );
+    let mrt_u16_specs = [
+        (
+            "band-math MRT R16Uint scratch pipeline (2x)",
+            "fs_band_mrt2_u16",
+        ),
+        (
+            "band-math MRT R16Uint scratch pipeline (3x)",
+            "fs_band_mrt3_u16",
+        ),
+        (
+            "band-math MRT R16Uint scratch pipeline (4x)",
+            "fs_band_mrt4_u16",
+        ),
+    ];
+    let band_mrt_u16 = std::array::from_fn(|idx| {
+        let (label, entry) = mrt_u16_specs[idx];
+        let targets: Vec<Option<wgpu::ColorTargetState>> =
+            (0..(idx + 2)).map(|_| r32f_target.clone()).collect();
+        create_scratch_warp_pipeline(
+            device,
+            label,
+            &scratch_mrt_u16_layout,
+            &scratch_mrt_u16_shader,
+            entry,
+            &targets,
+        )
+    });
+
+    ScratchBandPipelineSet {
+        band_single,
+        band_single_u16,
+        band_mrt,
+        band_mrt_u16,
+    }
 }
 
 fn create_mask_pipeline(
@@ -428,8 +519,7 @@ pub(super) fn create_scratch_pipelines(
 ) -> ScratchPipelines {
     let r32f_target = color_target(wgpu::TextureFormat::R32Float, None);
     let (clear_layout, clear) = create_nan_clear_pipelines(device, &r32f_target);
-    let (band_single, band_mrt) =
-        create_scratch_band_pipelines(device, layouts, tile_bind_groups, &r32f_target);
+    let bands = create_scratch_band_pipelines(device, layouts, tile_bind_groups, &r32f_target);
     let mask_u8 = create_mask_pipeline(device, layouts, tile_bind_groups);
     let (display_scratch, relief_scratch) =
         create_rgba_source_scratch_pipelines(device, layouts, tile_bind_groups);
@@ -439,8 +529,10 @@ pub(super) fn create_scratch_pipelines(
     ScratchPipelines {
         clear_layout,
         clear,
-        band_single,
-        band_mrt,
+        band_single: bands.band_single,
+        band_single_u16: bands.band_single_u16,
+        band_mrt: bands.band_mrt,
+        band_mrt_u16: bands.band_mrt_u16,
         mask_u8,
         display_scratch,
         relief_scratch,

@@ -18,6 +18,11 @@ const MAGIC: [u8; 4] = *b"VML4";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 24;
 const FLAG_BYTE_SHUFFLED: u8 = 1;
+/// Row-wise horizontal `u16` wrapping delta + zigzag pre-filter applied before
+/// 2-byte lane shuffling on `PixelFormat::R16Uint` tiles so smooth optical
+/// reflectance bands collapse their high-byte lane to near-all-zeroes for LZ4.
+const FLAG_DELTA_U16: u8 = 2;
+const KNOWN_FLAGS: u8 = FLAG_BYTE_SHUFFLED | FLAG_DELTA_U16;
 
 fn format_to_tag(format: PixelFormat) -> Result<u8, RasterError> {
     match format {
@@ -73,6 +78,79 @@ fn byte_unshuffle(src: &[u8], elem_size: usize) -> Vec<u8> {
     dst
 }
 
+#[inline]
+const fn zigzag_encode_i16(d: i16) -> u16 {
+    ((d as u16) << 1) ^ ((d >> 15) as u16)
+}
+
+#[inline]
+const fn zigzag_decode_u16(z: u16) -> i16 {
+    ((z >> 1) ^ 0u16.wrapping_sub(z & 1)) as i16
+}
+
+/// Fused row-wise horizontal delta (with col-0 vertical prediction from the
+/// prior row's col-0) + zigzag encoding + 2-byte lane shuffle for `R16Uint`.
+///
+/// Maps smooth signed deltas (`-k..+k`) into tiny unsigned values `0..2k`,
+/// collapsing the high-byte lane (`dst[count..]`) to mostly `0x00` for LZ4
+/// while staying 100% bijective across all `u16` values (`0..=65535`).
+fn delta_shuffle_u16(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let count = w * h;
+    debug_assert_eq!(src.len(), count * 2);
+    let mut dst = vec![0u8; src.len()];
+    let (lo_lane, hi_lane) = dst.split_at_mut(count);
+    let mut prev_row_first = 0u16;
+    for y in 0..h {
+        let row_start = y * w;
+        let mut prev = prev_row_first;
+        for x in 0..w {
+            let idx = row_start + x;
+            let off = idx * 2;
+            let val = u16::from_ne_bytes([src[off], src[off + 1]]);
+            let delta = val.wrapping_sub(prev) as i16;
+            let zz = zigzag_encode_i16(delta);
+            let [lo, hi] = zz.to_le_bytes();
+            lo_lane[idx] = lo;
+            hi_lane[idx] = hi;
+            if x == 0 {
+                prev_row_first = val;
+            }
+            prev = val;
+        }
+    }
+    dst
+}
+
+/// Inverse of [`delta_shuffle_u16`].
+fn undelta_unshuffle_u16(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let count = w * h;
+    debug_assert_eq!(src.len(), count * 2);
+    let (lo_lane, hi_lane) = src.split_at(count);
+    let mut dst = vec![0u8; src.len()];
+    let mut prev_row_first = 0u16;
+    for y in 0..h {
+        let row_start = y * w;
+        let mut prev = prev_row_first;
+        for x in 0..w {
+            let idx = row_start + x;
+            let zz = u16::from_le_bytes([lo_lane[idx], hi_lane[idx]]);
+            let delta = zigzag_decode_u16(zz) as u16;
+            let val = prev.wrapping_add(delta);
+            let off = idx * 2;
+            dst[off..off + 2].copy_from_slice(&val.to_ne_bytes());
+            if x == 0 {
+                prev_row_first = val;
+            }
+            prev = val;
+        }
+    }
+    dst
+}
+
 /// Encode mip-0 of a scientific or categorical [`DecodedTile`] into a
 /// self-describing byte-shuffled `Lz4Raw` blob.
 ///
@@ -97,7 +175,10 @@ pub fn encode_lz4_raw_tile(
         return Err(RasterError::InvalidDimensions { width, height });
     }
     let shuffled;
-    let (flags, src): (u8, &[u8]) = if bpp > 1 {
+    let (flags, src): (u8, &[u8]) = if format == PixelFormat::R16Uint {
+        shuffled = delta_shuffle_u16(raw, width, height);
+        (FLAG_BYTE_SHUFFLED | FLAG_DELTA_U16, &shuffled)
+    } else if bpp > 1 {
         shuffled = byte_shuffle(raw, bpp);
         (FLAG_BYTE_SHUFFLED, &shuffled)
     } else {
@@ -157,9 +238,16 @@ fn parse_lz4_header(
     }
     let gutter = payload[6];
     let flags = payload[7];
-    if flags & !FLAG_BYTE_SHUFFLED != 0 {
+    if flags & !KNOWN_FLAGS != 0 {
         return Err(RasterError::Decode(format!(
             "unknown Lz4Raw flags 0x{flags:02x}"
+        )));
+    }
+    if flags & FLAG_DELTA_U16 != 0
+        && (format != PixelFormat::R16Uint || flags & FLAG_BYTE_SHUFFLED == 0)
+    {
+        return Err(RasterError::Decode(format!(
+            "invalid Lz4Raw FLAG_DELTA_U16 combination 0x{flags:02x} for {format:?}"
         )));
     }
     let read_u32 = |off: usize| -> u32 {
@@ -210,7 +298,9 @@ pub fn decode_lz4_raw_tile(
         )));
     }
 
-    let data = if header.flags & FLAG_BYTE_SHUFFLED != 0 && bpp > 1 {
+    let data = if header.flags & FLAG_DELTA_U16 != 0 {
+        undelta_unshuffle_u16(&decompressed, header.width, header.height)
+    } else if header.flags & FLAG_BYTE_SHUFFLED != 0 && bpp > 1 {
         byte_unshuffle(&decompressed, bpp)
     } else {
         decompressed

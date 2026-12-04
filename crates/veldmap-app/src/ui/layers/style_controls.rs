@@ -580,6 +580,9 @@ pub(in crate::ui) fn show_single_raster_band_selector(
                 (veldmap_core::tile::BandKey::Index(i), TrackKind::Relief) => {
                     format!("Band {} · Terrain Relief (DEM)", i + 1)
                 }
+                (veldmap_core::tile::BandKey::Index(i), TrackKind::Scientific) => {
+                    format!("Band {} · Scientific", i + 1)
+                }
                 _ => "Display (RGB)".to_owned(),
             };
             fallback_label.as_str()

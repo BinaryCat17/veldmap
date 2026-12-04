@@ -18,9 +18,10 @@ use veldmap_app::render::{
 };
 use veldmap_core::geo::{Frame, Projection};
 use veldmap_core::tile::{
-    BandKey, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, SourceId, TileKey, TileScheme,
+    BandKey, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, SCIENTIFIC_U16_REV_BIT, SourceId,
+    TileKey, TileScheme,
 };
-use veldmap_raster::generate_tile_mipmaps;
+use veldmap_raster::{generate_r16u_scientific_mipmaps, generate_tile_mipmaps};
 
 pub(super) struct SinglePatchSpec<'a> {
     pub(super) layer_id: u64,
@@ -308,6 +309,89 @@ pub(super) fn upload_r16u_tile(
         .upload_and_insert(device, queue, key, &decoded)
         .expect("upload r16u");
     (key, gpu_tile)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Concise headless GPU test helper for uploading synthetic scientific R16Uint tiles."
+)]
+pub(super) fn upload_r16u_scientific_tile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut GpuTileCache,
+    source: SourceId,
+    band: BandKey,
+    w: u32,
+    h: u32,
+    nodata_u16: Option<u16>,
+    mut val_fn: impl FnMut(u32, u32) -> u16,
+) -> (TileKey, Arc<GpuTile>) {
+    let key = TileKey {
+        source,
+        band,
+        scheme: TileScheme::RasterPyramid { max_level: 0 },
+        format: PixelFormat::R16Uint,
+        gutter: 0,
+        decode_rev: 2 | SCIENTIFIC_U16_REV_BIT,
+        level: 0,
+        x: 0,
+        y: 0,
+    };
+    let mut bytes = Vec::with_capacity((w * h * 2) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            bytes.extend_from_slice(&val_fn(x, y).to_ne_bytes());
+        }
+    }
+    let mut decoded =
+        DecodedTile::try_new(w, h, PixelFormat::R16Uint, bytes).expect("r16u scientific tile");
+    generate_r16u_scientific_mipmaps(&mut decoded, nodata_u16);
+    let (gpu_tile, _) = cache
+        .upload_and_insert(device, queue, key, &decoded)
+        .expect("upload r16u scientific");
+    (key, gpu_tile)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Concise headless GPU test helper for building DrawScratchBand fixtures."
+)]
+pub(super) fn scratch_band_u16(
+    frame: &Arc<Frame>,
+    source: SourceId,
+    relaid: u64,
+    img_w: u32,
+    img_h: u32,
+    scale: f32,
+    offset: f32,
+    nodata_u16: Option<u16>,
+    texture: Arc<GpuTile>,
+) -> DrawScratchBand {
+    DrawScratchBand::new_with_nodata(
+        WarpPatchSet {
+            frame: Arc::clone(frame),
+            image_width: img_w,
+            image_height: img_h,
+            segments: MIN_WARP_SEGMENTS,
+            patches: vec![DrawOverlayPatch {
+                mesh_key: OverlayMeshKey {
+                    source,
+                    relaid,
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                    layout: OverlayVertexLayout::Standard,
+                },
+                cell_rect: [0.0, 0.0, f64::from(img_w), f64::from(img_h)],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                carrier_level: 0,
+                texture,
+            }],
+        },
+        scale,
+        offset,
+        nodata_u16,
+    )
 }
 
 #[expect(

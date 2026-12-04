@@ -9,7 +9,7 @@ use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{
     BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, SampleType,
-    relief_stream_spec_for_band, stream_spec_for_band,
+    preferred_scientific_stream_spec, relief_stream_spec_for_band, stream_spec_for_band,
 };
 use veldmap_storage::wire::deserialize_lossy_opt;
 
@@ -46,6 +46,8 @@ impl TrackKind {
     pub(super) const fn from_spec(spec: TileStreamSpec) -> Self {
         if spec.gutter > 0 && matches!(spec.format, PixelFormat::R32Float) {
             Self::Relief
+        } else if spec.is_scientific_u16() {
+            Self::Scientific
         } else {
             Self::from_format(spec.format)
         }
@@ -305,7 +307,7 @@ impl ScientificStyle {
     }
 
     pub(super) fn on_stream_switched(&mut self, spec: TileStreamSpec) {
-        if spec.format == PixelFormat::R32Float {
+        if spec.is_scientific() {
             if self.last_scientific_band != Some(spec.band) {
                 self.cancel_loading();
                 self.stats_state = BandStatsState::NotRequested;
@@ -609,8 +611,7 @@ impl LayerStyle {
             TrackKind::from_spec(active_spec)
         };
         let mut scientific = ScientificStyle {
-            last_scientific_band: (active_spec.format == PixelFormat::R32Float)
-                .then_some(active_spec.band),
+            last_scientific_band: active_spec.is_scientific().then_some(active_spec.band),
             ..ScientificStyle::default()
         };
         let mut categorical = CategoricalStyle {
@@ -753,7 +754,7 @@ impl LayerStyle {
             if self.active_track == TrackKind::Relief && spec.format == PixelFormat::R32Float {
                 TrackKind::Relief
             } else {
-                TrackKind::from_format(spec.format)
+                TrackKind::from_spec(spec)
             };
         let (band_index, band_name, track) = match (spec.band, track_kind) {
             (_, TrackKind::Display) => (None, None, Some(track_kind)),
@@ -822,11 +823,13 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
     let has_vertical_meta = desc.vertical_datum.is_some() || desc.vertical_units.is_some();
     for info in data_bands {
         let base_label = format_band_label(info);
+        let sci_spec =
+            preferred_scientific_stream_spec(desc, info.band_key, NodataOverride::Source);
         opts.push(LayerBandOption {
-            label: format!("{base_label} · Scientific (f32)"),
+            label: format!("{base_label} · Scientific"),
             short_label: base_label.clone(),
             track: TrackKind::Scientific,
-            spec: stream_spec_for_band(info.band_key, PixelFormat::R32Float),
+            spec: sci_spec,
         });
         let allow_relief = info.pixel_format == PixelFormat::R32Float
             && (band_count <= 2
@@ -954,26 +957,32 @@ impl LayerStyleSpec {
         }
     }
 
-    /// Resolve a target [`TileStreamSpec`] against `desc`, if valid.
+    /// Resolve a target [`TileStreamSpec`] against `desc`, if valid, with
+    /// sanitized `nodata_override` applied once across all tracks.
     pub(crate) fn resolve_stream_spec(&self, desc: &RasterDescription) -> Option<TileStreamSpec> {
         let track = self.track?;
+        let nodata_override = self.nodata_override.sanitized();
         match track {
-            TrackKind::Display => Some(DISPLAY_STREAM_SPEC),
+            TrackKind::Display => Some(DISPLAY_STREAM_SPEC.with_nodata_override(nodata_override)),
             TrackKind::Scientific => {
                 let band = self.resolve_band();
                 desc.band_info(band)?;
-                Some(stream_spec_for_band(band, PixelFormat::R32Float))
+                Some(preferred_scientific_stream_spec(
+                    desc,
+                    band,
+                    nodata_override,
+                ))
             }
             TrackKind::Relief => {
                 let band = self.resolve_band();
                 desc.band_info(band)?;
-                Some(relief_stream_spec_for_band(band))
+                Some(relief_stream_spec_for_band(band).with_nodata_override(nodata_override))
             }
             TrackKind::Categorical => {
                 let band = self.resolve_band();
                 let info = desc.band_info(band)?;
                 let fmt = info.sample_type.categorical_pixel_format()?;
-                Some(stream_spec_for_band(band, fmt))
+                Some(stream_spec_for_band(band, fmt).with_nodata_override(nodata_override))
             }
         }
     }

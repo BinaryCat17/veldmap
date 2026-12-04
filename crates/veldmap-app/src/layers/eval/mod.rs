@@ -1053,9 +1053,12 @@ impl BandInputSpec {
         } else {
             nodata_override.sanitized()
         };
-        let spec = veldmap_raster::stream_spec_for_band(band, format)
-            .with_nodata_override(nodata_override);
         let desc = source.description();
+        let spec = if !is_qa && format == PixelFormat::R32Float {
+            veldmap_raster::preferred_scientific_stream_spec(desc, band, nodata_override)
+        } else {
+            veldmap_raster::stream_spec_for_band(band, format).with_nodata_override(nodata_override)
+        };
         let qa_maskable_nodata = qa_mask
             .and_then(|(schema, bits)| qa_maskable_nodata_for_source(&*source, band, schema, bits));
         let units = resolve_eval_band_units(desc, band, is_qa);
