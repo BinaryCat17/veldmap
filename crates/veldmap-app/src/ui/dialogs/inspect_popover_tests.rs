@@ -86,6 +86,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_top_rect: None,
                     avoid_bottom_left_rect: None,
                     anchor_pos: Some(egui::pos2(viewport.x - 10.0, viewport.y - 10.0)),
                 },
@@ -118,6 +119,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_top_rect: None,
                     avoid_bottom_left_rect: None,
                     anchor_pos: None,
                 },
@@ -140,6 +142,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_top_rect: None,
                     avoid_bottom_left_rect: None,
                     anchor_pos: None,
                 },
@@ -167,6 +170,7 @@ fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
                 vectors: &[],
                 selected_feature: None,
                 safe_rect,
+                avoid_top_rect: None,
                 avoid_bottom_left_rect: None,
                 anchor_pos: None,
             },
@@ -209,6 +213,7 @@ fn inspect_popover_formats_timestamps_sampling_state_and_clears_bottom_left_colo
                 vectors: &[],
                 selected_feature: None,
                 safe_rect,
+                avoid_top_rect: None,
                 avoid_bottom_left_rect: Some(colorbar_rect),
                 anchor_pos: Some(egui::pos2(340.0, 660.0)),
             },
@@ -279,6 +284,7 @@ fn inspect_popover_renders_human_readable_scl_qa_mask_reason() {
                 vectors: &[],
                 selected_feature: None,
                 safe_rect,
+                avoid_top_rect: None,
                 avoid_bottom_left_rect: None,
                 anchor_pos: None,
             },
@@ -319,4 +325,162 @@ fn format_compact_utc_timestamp_handles_multibyte_utf8_without_panicking() {
         format_compact_utc_timestamp("2024-07-15T17:19:01.123456Z"),
         "2024-07-15 17:19 UTC"
     );
+}
+
+#[test]
+fn inspect_popover_stays_strictly_below_top_compare_bar() {
+    let pt = GeoPoint::new(42.036, -93.628);
+    let entry = sample_layer_entry(LayerId::from_raw_for_test(21), true);
+    let mut harness = HeadlessUiHarness::desktop();
+    let safe_rect = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
+    let compare_bar_rect =
+        egui::Rect::from_min_max(egui::pos2(440.0, 54.0), egui::pos2(1060.0, 92.0));
+
+    // Anchor right inside the Compare Bar area: popover must constrain strictly below it.
+    let settled = harness.run_two_frames(|ui| {
+        show_inspect_popover(
+            ui.ctx(),
+            InspectPopoverView {
+                point: pt,
+                layers: std::slice::from_ref(&entry),
+                vectors: &[],
+                selected_feature: None,
+                safe_rect,
+                avoid_top_rect: Some(compare_bar_rect),
+                avoid_bottom_left_rect: None,
+                anchor_pos: Some(egui::pos2(600.0, 62.0)),
+            },
+        )
+    });
+    let title_rect = find_text_rect(&settled.output.shapes, "Point Readout").expect("title rect");
+    assert!(
+        title_rect.top() >= compare_bar_rect.bottom(),
+        "Point Readout ({title_rect:?}) must stay strictly below Top Compare Bar ({compare_bar_rect:?})"
+    );
+}
+
+#[test]
+fn inspect_popover_flips_clear_of_near_right_and_bottom_edge_clicks() {
+    let pt = GeoPoint::new(42.036, -93.628);
+    let entry = sample_layer_entry(LayerId::from_raw_for_test(22), true);
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let safe_rect = egui::Rect::from_min_max(
+            egui::pos2(294.0, 54.0),
+            egui::pos2(viewport.x - 58.0, viewport.y - 24.0),
+        );
+
+        // 1. Near right edge: must flip horizontally to the left of `p` so the
+        //    spawned card never sits directly under the clicked point.
+        let near_right = egui::pos2(safe_rect.right() - 36.0, safe_rect.top() + 100.0);
+        let (origin_r, _, card_w, _) =
+            clamp_card_origin_and_bounds(safe_rect, None, None, Some(near_right));
+        assert!(
+            origin_r.x + card_w <= near_right.x - 10.0,
+            "viewport {viewport:?}: near-right origin ({origin_r:?}, w={card_w}) must flip left of {near_right:?}"
+        );
+        assert!(origin_r.x >= safe_rect.left());
+
+        let mut harness_r = HeadlessUiHarness::new(viewport);
+        let mut card_rect_r = egui::Rect::NOTHING;
+        let _ = harness_r.run_two_frames(|ui| {
+            let _ = show_inspect_popover(
+                ui.ctx(),
+                InspectPopoverView {
+                    point: pt,
+                    layers: std::slice::from_ref(&entry),
+                    vectors: &[],
+                    selected_feature: None,
+                    safe_rect,
+                    avoid_top_rect: None,
+                    avoid_bottom_left_rect: None,
+                    anchor_pos: Some(near_right),
+                },
+            );
+            if let Some(rect) = ui
+                .ctx()
+                .memory(|m| m.area_rect(egui::Id::unique("inspect_point_readout_card")))
+            {
+                card_rect_r = rect;
+            }
+        });
+        assert!(card_rect_r.is_positive());
+        assert!(
+            !card_rect_r.contains(near_right) && card_rect_r.right() < near_right.x,
+            "viewport {viewport:?}: rendered card ({card_rect_r:?}) must flip clear of near-right click {near_right:?}"
+        );
+
+        // 2. Near bottom edge: must flip vertically above `p`.
+        let near_bottom = egui::pos2(safe_rect.left() + 80.0, safe_rect.bottom() - 32.0);
+        let (origin_b, _, _, card_h) =
+            clamp_card_origin_and_bounds(safe_rect, None, None, Some(near_bottom));
+        assert!(
+            origin_b.y + card_h <= near_bottom.y - 10.0,
+            "viewport {viewport:?}: near-bottom origin ({origin_b:?}, h={card_h}) must flip above {near_bottom:?}"
+        );
+        assert!(origin_b.y >= safe_rect.top());
+
+        let mut harness_b = HeadlessUiHarness::new(viewport);
+        let mut card_rect_b = egui::Rect::NOTHING;
+        let _ = harness_b.run_two_frames(|ui| {
+            let _ = show_inspect_popover(
+                ui.ctx(),
+                InspectPopoverView {
+                    point: pt,
+                    layers: std::slice::from_ref(&entry),
+                    vectors: &[],
+                    selected_feature: None,
+                    safe_rect,
+                    avoid_top_rect: None,
+                    avoid_bottom_left_rect: None,
+                    anchor_pos: Some(near_bottom),
+                },
+            );
+            if let Some(rect) = ui
+                .ctx()
+                .memory(|m| m.area_rect(egui::Id::unique("inspect_point_readout_card")))
+            {
+                card_rect_b = rect;
+            }
+        });
+        assert!(card_rect_b.is_positive());
+        assert!(
+            !card_rect_b.contains(near_bottom) && card_rect_b.bottom() < near_bottom.y,
+            "viewport {viewport:?}: rendered card ({card_rect_b:?}) must flip clear of near-bottom click {near_bottom:?}"
+        );
+
+        // 3. Near bottom-right corner: flips BOTH axes clear of `p` so Click 2 of a
+        //    double-click is never swallowed by Point Readout.
+        let near_corner = egui::pos2(safe_rect.right() - 24.0, safe_rect.bottom() - 24.0);
+        let mut harness_c = HeadlessUiHarness::new(viewport);
+        let mut card_rect_c = egui::Rect::NOTHING;
+        let _ = harness_c.run_two_frames(|ui| {
+            let _ = show_inspect_popover(
+                ui.ctx(),
+                InspectPopoverView {
+                    point: pt,
+                    layers: std::slice::from_ref(&entry),
+                    vectors: &[],
+                    selected_feature: None,
+                    safe_rect,
+                    avoid_top_rect: None,
+                    avoid_bottom_left_rect: None,
+                    anchor_pos: Some(near_corner),
+                },
+            );
+            if let Some(rect) = ui
+                .ctx()
+                .memory(|m| m.area_rect(egui::Id::unique("inspect_point_readout_card")))
+            {
+                card_rect_c = rect;
+            }
+        });
+        assert!(card_rect_c.is_positive());
+        assert!(
+            !card_rect_c.contains(near_corner)
+                && card_rect_c.right() < near_corner.x
+                && card_rect_c.bottom() < near_corner.y,
+            "viewport {viewport:?}: rendered card ({card_rect_c:?}) must flip clear of corner click {near_corner:?}"
+        );
+    }
 }

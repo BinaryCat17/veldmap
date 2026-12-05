@@ -112,6 +112,7 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -155,6 +156,7 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -178,6 +180,7 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -229,6 +232,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
                 xyz_overlays: &[],
                 xyz_profile_names: &[],
                 unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
                 state: &mut state,
             },
         )
@@ -270,6 +274,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
                 xyz_overlays: &[],
                 xyz_profile_names: &[],
                 unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
                 state: &mut state,
             },
         )
@@ -300,6 +305,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
                 xyz_overlays: &[],
                 xyz_profile_names: &[],
                 unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
                 state: &mut state,
             },
         )
@@ -327,6 +333,7 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
                 xyz_overlays: &[],
                 xyz_profile_names: &[],
                 unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
                 state: &mut state,
             },
         )
@@ -450,6 +457,7 @@ fn layers_pinned_footer_never_overflows_with_many_layers_and_shimmer_tracks_real
                 xyz_overlays: &[],
                 xyz_profile_names: &[],
                 unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
                 state: &mut state,
             },
         )
@@ -533,6 +541,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             );
@@ -551,6 +560,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -583,6 +593,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             );
@@ -601,6 +612,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -633,6 +645,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             );
@@ -651,6 +664,7 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
                     xyz_overlays: &[],
                     xyz_profile_names: &[],
                     unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
                     state: &mut state,
                 },
             )
@@ -692,4 +706,323 @@ fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdow
         format_semantic_formula(&ndvi_bm).as_deref(),
         Some("(NIR − Red) / (NIR + Red)")
     );
+}
+
+#[test]
+fn empty_layers_welcome_card_map_base_strip_and_single_zoom_in_cta_suppression() {
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    // 1. 0-layer welcome card exposes 1-click Map Base strip options.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let settled = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &[],
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Offline Blue Marble"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "NASA Relief"));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "EOX Satellite (Non-Comm.)"
+        ));
+
+        let picked = harness.click_text("EOX Satellite (Non-Comm.)", |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &[],
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+            .0
+            .actions
+            .into_iter()
+            .find(|a| matches!(a, LayerUiAction::SelectBasemap(_)))
+        });
+        assert!(matches!(
+            picked,
+            Some(LayerUiAction::SelectBasemap(
+                BasemapSelection::EoxSentinel2Cloudless
+            ))
+        ));
+    }
+
+    // 2. When Timeline is displaying the `[Zoom in]` CTA for a `too_coarse`
+    //    CatalogMosaic (`timeline_zoom_cta_layer == Some(s2_id)`), the Layer card
+    //    suppresses its duplicate `[Zoom in]` button; when `None`, it shows it.
+    let s2_id = LayerId::from_raw_for_test(77);
+    let mut s2_coarse = sample_sentinel2_layer(s2_id);
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_coarse.kind {
+        cm.too_coarse = true;
+    }
+    let layers = vec![s2_coarse];
+
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let suppressed = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: Some(s2_id),
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(output_contains_text(
+            &suppressed.output.shapes,
+            "Zoom in closer to stream 10 m"
+        ));
+        assert!(
+            !output_contains_text(&suppressed.output.shapes, "Zoom in ↗")
+                && !suppressed.output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Zoom in")
+                }),
+            "Layer card must suppress duplicate [Zoom in] button when Timeline shows it"
+        );
+    }
+
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let shown = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(
+            shown.output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Zoom in")
+            }),
+            "Layer card must display [Zoom in] when Timeline does not show one"
+        );
+    }
+}
+
+#[test]
+fn at_most_one_zoom_in_cta_renders_across_timeline_dem_and_catalog_mosaics() {
+    fn count_exact_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> usize {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> usize {
+            match shape {
+                egui::epaint::Shape::Text(t) => usize::from(t.galley.text().trim() == needle),
+                egui::epaint::Shape::Vec(children) => {
+                    children.iter().map(|c| visit(c, needle)).sum()
+                }
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|s| visit(&s.shape, needle)).sum()
+    }
+
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let s2_id = LayerId::from_raw_for_test(91);
+    let dem_id = LayerId::from_raw_for_test(92);
+
+    let mut s2_coarse = sample_sentinel2_layer(s2_id);
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_coarse.kind {
+        cm.too_coarse = true;
+    }
+    let mut dem_coarse = sample_cop_dem_layer(dem_id);
+    if let LayerSummaryKind::DemMosaic(ref mut dm) = dem_coarse.kind {
+        dm.too_coarse = true;
+    }
+    // `dem_coarse` is topmost (last in stack, rendered first in Layers panel).
+    let layers = vec![s2_coarse, dem_coarse];
+
+    // 1. When Timeline displays `[Zoom in]` (`timeline_zoom_cta_layer == Some(s2_id)`),
+    //    BOTH `COP-DEM GLO-30` AND `Sentinel-2` must suppress `[Zoom in]` buttons in Layers.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let frame = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: Some(s2_id),
+                    state: &mut state,
+                },
+            )
+        });
+        assert_eq!(
+            count_exact_text(&frame.output.shapes, "Zoom in"),
+            0,
+            "zero [Zoom in] buttons may render in Layers when Timeline already displays one"
+        );
+        assert!(output_contains_text(
+            &frame.output.shapes,
+            "Zoom in closer to stream 10 m"
+        ));
+        assert!(output_contains_text(
+            &frame.output.shapes,
+            "Zoom in to stream 30 m"
+        ));
+    }
+
+    // 2. When Timeline does NOT display `[Zoom in]` (`None`), AT MOST ONE `[Zoom in]`
+    //    renders in Layers — exclusively on the topmost visible `too_coarse` card.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let frame = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+        });
+        assert_eq!(
+            count_exact_text(&frame.output.shapes, "Zoom in"),
+            1,
+            "exactly one [Zoom in] button must render on the topmost visible too_coarse card"
+        );
+        let clicked = harness.click_text("Zoom in", |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+            .0
+            .actions
+            .into_iter()
+            .find(|a| matches!(a, LayerUiAction::ZoomInToLayer(_)))
+        });
+        assert!(
+            matches!(clicked, Some(LayerUiAction::ZoomInToLayer(id)) if id == dem_id),
+            "single [Zoom in] CTA must target the topmost visible too_coarse card (COP-DEM)"
+        );
+    }
+
+    // 3. When the topmost `too_coarse` card is hidden, the single `[Zoom in]` moves
+    //    to the topmost *visible* `too_coarse` card below it.
+    {
+        let mut hidden_top = layers.clone();
+        hidden_top[1].visible = false;
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let frame = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &hidden_top,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+        });
+        assert_eq!(count_exact_text(&frame.output.shapes, "Zoom in"), 1);
+        let clicked = harness.click_text("Zoom in", |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: &hidden_top,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+            .0
+            .actions
+            .into_iter()
+            .find(|a| matches!(a, LayerUiAction::ZoomInToLayer(_)))
+        });
+        assert!(
+            matches!(clicked, Some(LayerUiAction::ZoomInToLayer(id)) if id == s2_id),
+            "hidden topmost too_coarse card must cede the single [Zoom in] CTA to the next visible card"
+        );
+    }
 }

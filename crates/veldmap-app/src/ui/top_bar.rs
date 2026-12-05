@@ -110,7 +110,7 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
         }
         ui.separator();
         if ui
-            .add(egui::Button::new("Open File(s)…").shortcut_text("Ctrl+O"))
+            .add(egui::Button::new("Open Local File(s)…").shortcut_text("Ctrl+O"))
             .on_hover_text(
                 "Open local GeoTIFF / world-file PNG or JPEG / GeoJSON / Shapefile / GeoPackage / .veldmap.json (Ctrl+O)",
             )
@@ -120,7 +120,7 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
             ui.close();
         }
         if ui
-            .button("Open Folder Timeline…")
+            .button("Open Dated Folder…")
             .on_hover_text("Open a local folder of dated rasters as a multi-epoch Timeline")
             .clicked()
         {

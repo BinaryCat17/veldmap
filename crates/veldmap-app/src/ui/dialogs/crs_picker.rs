@@ -304,7 +304,11 @@ pub(crate) fn show_crs_picker_window(
         return None;
     }
     let mut action: Option<CrsPickerAction> = None;
-    let mut open = state.open;
+    let mut close_requested = false;
+    let scrim = theme::modal_backdrop_scrim(ctx, "crs_picker");
+    if scrim.clicked || theme::modal_escape_pressed(ctx) {
+        close_requested = true;
+    }
     let title = match &state.target {
         Some(CrsPickerTarget::Layer { name, .. }) => format!("CRS Override — {name}"),
         Some(CrsPickerTarget::PendingPath(p)) => {
@@ -314,23 +318,22 @@ pub(crate) fn show_crs_picker_window(
         None => "CRS Picker".to_owned(),
     };
 
-    egui::Window::new(title)
+    let resp = egui::Window::new(&title)
         .id(egui::Id::unique("crs_picker_window"))
         .order(egui::Order::Middle)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(true)
         .default_width(440.0)
         .default_height(390.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(12)),
-        )
+        .frame(theme::modal_card_frame())
         .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            if theme::show_modal_header(ui, &title, "Close CRS Picker (Esc)", true) {
+                close_requested = true;
+            }
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut state.tab, CrsTab::Presets, "EPSG Presets");
                 ui.selectable_value(&mut state.tab, CrsTab::CustomTm, "Custom TM (MSK-xx)");
@@ -358,8 +361,13 @@ pub(crate) fn show_crs_picker_window(
                 }
             }
         });
+    if let Some(ref r) = resp {
+        theme::raise_modal_layer(ctx, scrim.layer_id, r.response.layer_id);
+    }
 
-    state.open = open && state.open;
+    if close_requested {
+        state.open = false;
+    }
     action
 }
 

@@ -64,6 +64,21 @@ pub(crate) fn format_lat_lon(lat_deg: f64, lon_deg: f64) -> String {
     )
 }
 
+/// Format a latitude/longitude pair as compact 2-decimal degrees with
+/// hemisphere indicators (e.g. `"47.24° N, 39.71° E"`) for narrow subtitles
+/// such as Omnibar place suggestions.
+pub(crate) fn format_lat_lon_compact(lat_deg: f64, lon_deg: f64) -> String {
+    let lat_hem = if lat_deg >= 0.0 { 'N' } else { 'S' };
+    let lon_hem = if lon_deg >= 0.0 { 'E' } else { 'W' };
+    format!(
+        "{:.2}° {}, {:.2}° {}",
+        lat_deg.abs(),
+        lat_hem,
+        lon_deg.abs(),
+        lon_hem
+    )
+}
+
 /// Format a latitude/longitude pair as signed decimal degrees (`lat, lon`)
 /// suitable for clipboard pasting into GIS tools and Go-To search boxes.
 pub(crate) fn format_signed_dd(lat_deg: f64, lon_deg: f64) -> String {

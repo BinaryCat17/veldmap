@@ -21,8 +21,6 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
-use crate::layers::default_true;
-
 use super::session::deserialize_v1_version;
 
 pub(crate) use basemap::{
@@ -285,7 +283,7 @@ pub(crate) struct AppSettings {
     /// Optional user GPU tile cache cap in MiB (`None` = host-RAM-scaled auto cap).
     #[serde(default)]
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub(crate) show_graticule: bool,
     /// Runtime Offline Mode preference (defers `NetContext` at startup or gates
     /// outgoing HTTP while continuing to serve warm SQLite caches).
@@ -309,7 +307,7 @@ impl Default for AppSettings {
             xyz: XyzSettings::default(),
             disk_cache_max_mb: DEFAULT_DISK_CACHE_MAX_MB,
             gpu_tile_cache_max_mb: None,
-            show_graticule: true,
+            show_graticule: false,
             offline_mode: false,
             stac: StacSettings::default(),
             geocoder: GeocoderSettings::default(),

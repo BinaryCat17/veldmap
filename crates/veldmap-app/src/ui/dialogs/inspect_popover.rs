@@ -50,6 +50,7 @@ pub(crate) struct InspectPopoverView<'a> {
     pub(crate) vectors: &'a [InspectedVectorHit],
     pub(crate) selected_feature: Option<FeatureRef>,
     pub(crate) safe_rect: egui::Rect,
+    pub(crate) avoid_top_rect: Option<egui::Rect>,
     pub(crate) avoid_bottom_left_rect: Option<egui::Rect>,
     pub(crate) anchor_pos: Option<egui::Pos2>,
 }
@@ -66,35 +67,58 @@ pub(crate) enum InspectPopoverAction {
 
 fn clamp_card_origin_and_bounds(
     safe_rect: egui::Rect,
+    avoid_top_rect: Option<egui::Rect>,
     avoid_bottom_left_rect: Option<egui::Rect>,
     anchor_pos: Option<egui::Pos2>,
 ) -> (egui::Pos2, egui::Rect, f32, f32) {
-    let card_w = INSPECT_CARD_MAX_WIDTH_PT.min((safe_rect.width() - 16.0).max(200.0));
-    let min_x = safe_rect.left() + 8.0;
-    let max_x = (safe_rect.right() - card_w - 8.0).max(min_x);
-    let desired = anchor_pos.map_or_else(
-        || egui::pos2(min_x, safe_rect.top() + 8.0),
-        |p| egui::pos2(p.x + 14.0, p.y + 14.0),
-    );
-    let origin_x = desired.x.clamp(min_x, max_x);
+    let mut constrain_rect = safe_rect;
+    if let Some(top_bar) = avoid_top_rect {
+        let cleared_top = top_bar.bottom() + 6.0;
+        if cleared_top > constrain_rect.top() && cleared_top + 140.0 < constrain_rect.bottom() {
+            constrain_rect.min.y = cleared_top;
+        }
+    }
+
+    const ANCHOR_OFFSET_PT: f32 = 14.0;
+    let resolve_axis = |p: f32, size: f32, min_v: f32, max_v: f32| -> f32 {
+        let after = p + ANCHOR_OFFSET_PT;
+        if after <= max_v {
+            after.max(min_v)
+        } else {
+            let clamped_after = after.clamp(min_v, max_v);
+            let clamped_before = (p - size - ANCHOR_OFFSET_PT).clamp(min_v, max_v);
+            let after_gap = clamped_after - p;
+            let before_gap = p - (clamped_before + size);
+            if before_gap >= after_gap {
+                clamped_before
+            } else {
+                clamped_after
+            }
+        }
+    };
+
+    let card_w = INSPECT_CARD_MAX_WIDTH_PT.min((constrain_rect.width() - 16.0).max(200.0));
+    let min_x = constrain_rect.left() + 8.0;
+    let max_x = (constrain_rect.right() - card_w - 8.0).max(min_x);
+    let origin_x = anchor_pos.map_or(min_x, |p| resolve_axis(p.x, card_w, min_x, max_x));
 
     // Clear bottom-left Colorbar / Scale Bar whenever the card's horizontal
     // span overlaps it, shrinking the effective constrain rect bottom upward.
-    let mut constrain_rect = safe_rect;
     if let Some(bl) = avoid_bottom_left_rect
         && origin_x < bl.right() + 8.0
         && origin_x + card_w > bl.left() - 8.0
     {
-        let cleared_bottom = (bl.top() - 8.0).max(safe_rect.top() + 176.0);
+        let cleared_bottom = (bl.top() - 8.0).max(constrain_rect.top() + 140.0);
         if cleared_bottom < constrain_rect.bottom() {
             constrain_rect.max.y = cleared_bottom;
         }
     }
 
-    let card_h = INSPECT_CARD_MAX_HEIGHT_PT.min((constrain_rect.height() - 16.0).max(160.0));
+    let card_h = INSPECT_CARD_MAX_HEIGHT_PT.min((constrain_rect.height() - 16.0).max(140.0));
     let min_y = constrain_rect.top() + 8.0;
     let max_y = (constrain_rect.bottom() - card_h - 8.0).max(min_y);
-    let origin = egui::pos2(origin_x, desired.y.clamp(min_y, max_y));
+    let origin_y = anchor_pos.map_or(min_y, |p| resolve_axis(p.y, card_h, min_y, max_y));
+    let origin = egui::pos2(origin_x, origin_y);
     (origin, constrain_rect, card_w, card_h)
 }
 
@@ -113,8 +137,12 @@ pub(crate) fn show_inspect_popover(
     } else {
         ctx.content_rect()
     };
-    let (default_pos, constrain_rect, card_w, card_h) =
-        clamp_card_origin_and_bounds(safe, view.avoid_bottom_left_rect, view.anchor_pos);
+    let (default_pos, constrain_rect, card_w, card_h) = clamp_card_origin_and_bounds(
+        safe,
+        view.avoid_top_rect,
+        view.avoid_bottom_left_rect,
+        view.anchor_pos,
+    );
 
     egui::Window::new("Point Readout")
         .id(egui::Id::unique("inspect_point_readout_card"))

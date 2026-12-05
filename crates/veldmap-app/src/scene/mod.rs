@@ -1182,6 +1182,28 @@ impl SceneState {
         }
     }
 
+    /// Trigger Click-to-Inspect at `pt`, opening the Point Readout popover
+    /// when at least one visible raster layer or vector feature hits at `pt`
+    /// OR when `open_if_empty` is `true` (explicit `Alt+Click` coordinate
+    /// inspect). On plain clicks over empty basemap (`open_if_empty == false`
+    /// with zero hits), dismisses any open Point Readout and returns `false`.
+    pub(crate) fn start_click_inspect_if_hit(
+        &mut self,
+        pt: veldmap_core::geo::GeoPoint,
+        tolerance_m: f64,
+        swipe_filter: Option<crate::layers::CursorSwipeFilter>,
+        open_if_empty: bool,
+    ) -> bool {
+        self.start_click_inspect(pt, tolerance_m, swipe_filter);
+        let has_hits =
+            !self.overlays.click_inspect_entries().is_empty() || !self.inspect_vectors.is_empty();
+        if !has_hits && !open_if_empty {
+            self.clear_click_inspect();
+            return false;
+        }
+        true
+    }
+
     /// Dismiss the active Click-to-Inspect popover, cancel any pending
     /// background remote probes, and clear the globe feature selection highlight.
     pub(crate) fn clear_click_inspect(&mut self) {

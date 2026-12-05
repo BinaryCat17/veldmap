@@ -142,6 +142,7 @@ struct UiPanels {
     vector_editor: VectorEditorUiState,
     top_bar: TopBarState,
     export_geotiff: ExportGeoTiffModalState,
+    low_alt_basemap_banner_dismissed: bool,
 }
 
 impl UiPanels {
@@ -162,6 +163,7 @@ impl UiPanels {
             vector_editor: VectorEditorUiState::default(),
             top_bar: TopBarState::default(),
             export_geotiff: ExportGeoTiffModalState::default(),
+            low_alt_basemap_banner_dismissed: false,
         }
     }
 }
@@ -826,6 +828,7 @@ impl VeldmapApp {
         radius_deg: f64,
         max_height_m: Option<f64>,
     ) {
+        self.viewport.cancel_smooth_zoom();
         let clamped_radius = radius_deg.max(0.000_2);
         if let Some((target_lat, target_lon, height_m)) = compute_safe_focus_pose(
             lat,
@@ -856,6 +859,7 @@ impl VeldmapApp {
     /// `~120 km` for 30 m COP-DEM `DemMosaic`, also bounded to yield
     /// `<= required_mpp * 0.5`).
     pub(super) fn zoom_in_to_streaming_altitude(&mut self, layer_id: Option<LayerId>) {
+        self.viewport.cancel_smooth_zoom();
         let summaries = self.scene.overlays().layer_summaries_arc();
         let target_layer = layer_id
             .and_then(|id| summaries.iter().find(|l| l.id == id))
@@ -992,6 +996,7 @@ impl VeldmapApp {
         let remote_immediate = false;
 
         if self.camera.is_flying()
+            || self.viewport.is_smooth_zooming()
             || self.camera != camera_before
             || self.viewport.viewport_rect() != rect_before
             || needs_repaint
@@ -1124,6 +1129,14 @@ impl eframe::App for VeldmapApp {
         #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
         let dev_remote_endpoint: Option<String> = None;
 
+        let active_basemap = self.effective_basemap();
+        let custom_xyz_configured = self
+            .storage
+            .settings()
+            .xyz
+            .active_profile()
+            .is_some_and(crate::storage::settings::XyzProfile::is_configured);
+
         if let Some(status_action) = status_bar::show_status_bar(
             ui,
             StatusBarInputs {
@@ -1138,7 +1151,10 @@ impl eframe::App for VeldmapApp {
                 auto_stream_paused: self.scene.scene_clock().auto_stream_paused(),
                 received_bytes: self.scene.received_bytes(),
                 network_activity,
-                active_basemap_live: self.effective_basemap().is_live(),
+                layers_open: self.panels.layers_open,
+                active_basemap,
+                custom_xyz_configured,
+                active_basemap_live: active_basemap.is_live(),
                 basemap_status: &basemap_status,
                 basemap_attribution: basemap_attribution.as_deref(),
                 dev_remote_endpoint: dev_remote_endpoint.as_deref(),
@@ -1180,7 +1196,7 @@ impl eframe::App for VeldmapApp {
             needs_repaint |= self.sync_analytics_choropleth();
         }
 
-        // Floating `Order::Middle` dialogs & `Order::Foreground` blocking modals.
+        // Floating `Order::Middle` dialogs & blocking modals.
         needs_repaint |= self.show_floating_windows(&ctx, frame);
 
         let scene_hint = self.scene.end_frame();

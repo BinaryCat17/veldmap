@@ -98,3 +98,60 @@ fn export_png_modal_closed_returns_none_rect_and_switches_layout_mode() {
     });
     assert_eq!(options.layout, ExportMapLayout::PrintableTemplate);
 }
+
+#[test]
+fn export_png_modal_guards_backdrop_and_escape_while_busy() {
+    use eframe::egui;
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut open = true;
+    let mut options = CartographicExportOptions::default();
+    let busy_inputs = ExportPngWindowInputs {
+        viewport_px: Some((1280, 800)),
+        has_colorbar: false,
+        has_legend: false,
+        has_kpi_table: false,
+        kpi_table_title: None,
+        provenance_preview: None,
+        crs_preview: None,
+        busy: true,
+        last_notice: None,
+    };
+
+    let settled = harness.run_two_frames(|ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, busy_inputs)
+    });
+    assert!(open);
+    let modal_rect = settled.value.1.expect("busy Export PNG modal rect");
+
+    // Backdrop click outside modal must NOT close while busy.
+    let outside = egui::pos2(24.0, 24.0);
+    assert!(!modal_rect.contains(outside));
+    let _ = harness.click_at(outside, |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, busy_inputs)
+    });
+    assert!(open, "backdrop click must not close busy Export PNG modal");
+
+    // Pressing Escape must NOT close while busy.
+    let esc_event = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = harness.run_frame(vec![esc_event.clone()], |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, busy_inputs)
+    });
+    assert!(open, "Escape must not close busy Export PNG modal");
+
+    // Once idle (`busy: false`), Escape closes the modal cleanly.
+    let idle_inputs = ExportPngWindowInputs {
+        busy: false,
+        ..busy_inputs
+    };
+    let _ = harness.run_frame(vec![esc_event], |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, idle_inputs)
+    });
+    assert!(!open, "Escape must close idle Export PNG modal");
+}

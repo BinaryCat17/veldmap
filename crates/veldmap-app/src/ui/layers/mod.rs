@@ -218,6 +218,10 @@ pub(crate) struct LayersPanelInputs<'a> {
     pub(crate) xyz_overlays: &'a [XyzOverlaySummary],
     pub(crate) xyz_profile_names: &'a [String],
     pub(crate) unavailable_notices: &'a [UnavailableLayerNotice],
+    /// Layer ID currently showing a `[Zoom in]` CTA in the bottom Timeline so
+    /// this panel suppresses `[Zoom in]` buttons on all `too_coarse` cards
+    /// (enforcing at most one `[Zoom in]` CTA across Timeline + Layers).
+    pub(crate) timeline_zoom_cta_layer: Option<LayerId>,
     pub(crate) state: &'a mut LayersPanelState,
 }
 
@@ -360,7 +364,11 @@ fn show_unavailable_session_banner(
     ui.add_space(4.0);
 }
 
-fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) {
+fn show_empty_layers_state(
+    ui: &mut egui::Ui,
+    active_basemap: BasemapSelection,
+    actions: &mut Vec<LayerUiAction>,
+) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("No layers loaded")
@@ -411,6 +419,52 @@ fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) 
             WorkspaceCommand::AttachCopDemGlo30,
         ));
     }
+
+    // Compact 1-click Map Base preset strip for cold-start onboarding.
+    ui.add_space(10.0);
+    elevated_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_header(ui, "Map Base");
+        ui.add_space(3.0);
+        let btn_w = ui.available_width();
+        for (selection, label) in [
+            (BasemapSelection::BundledBlueMarble, "Offline Blue Marble"),
+            (BasemapSelection::NasaGibsBlueMarble, "NASA Relief"),
+            (
+                BasemapSelection::EoxSentinel2Cloudless,
+                "EOX Satellite (Non-Comm.)",
+            ),
+        ] {
+            let active = active_basemap == selection;
+            let fill = if active {
+                theme::ACCENT_FILL_SUBTLE
+            } else {
+                theme::CONTROL_WEAK_FILL
+            };
+            let stroke = if active {
+                egui::Stroke::new(1.0, theme::ACTIVE_BORDER)
+            } else {
+                egui::Stroke::new(1.0, theme::HAIRLINE_BORDER)
+            };
+            let text_color = if active {
+                egui::Color32::WHITE
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            let btn = egui::Button::new(egui::RichText::new(label).small().color(text_color))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(theme::RADIUS_CONTROL);
+            if ui
+                .add_sized([btn_w, 22.0], btn)
+                .on_hover_text(selection.tooltip())
+                .clicked()
+                && !active
+            {
+                actions.push(LayerUiAction::SelectBasemap(selection));
+            }
+        }
+    });
 }
 
 fn show_pinned_map_base_footer(
@@ -535,7 +589,7 @@ fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> Layers
                 + inputs.xyz_overlays.len();
 
             if total == 0 {
-                show_empty_layers_state(ui, &mut actions);
+                show_empty_layers_state(ui, inputs.active_basemap, &mut actions);
                 return;
             }
 
@@ -553,11 +607,32 @@ fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> Layers
                 }
                 section_header(ui, "IMAGERY & TERRAIN");
                 ui.add_space(2.0);
+                let mut zoom_in_cta_shown = inputs.timeline_zoom_cta_layer.is_some();
                 for (idx, layer) in inputs.layer_summaries.iter().enumerate().rev() {
                     let has_non_drape_above = inputs.layer_summaries[idx + 1..]
                         .iter()
                         .any(|above| !above.is_terrain_drape());
-                    show_raster_card(ui, layer, has_non_drape_above, &mut actions);
+                    let is_visible_too_coarse_mosaic = layer.visible
+                        && matches!(
+                            &layer.kind,
+                            crate::layers::LayerSummaryKind::CatalogMosaic(cm) if cm.too_coarse
+                        )
+                        || layer.visible
+                            && matches!(
+                                &layer.kind,
+                                crate::layers::LayerSummaryKind::DemMosaic(dm) if dm.too_coarse
+                            );
+                    let suppress_zoom_in_cta = zoom_in_cta_shown || !layer.visible;
+                    if is_visible_too_coarse_mosaic && !zoom_in_cta_shown {
+                        zoom_in_cta_shown = true;
+                    }
+                    show_raster_card(
+                        ui,
+                        layer,
+                        has_non_drape_above,
+                        suppress_zoom_in_cta,
+                        &mut actions,
+                    );
                 }
             }
 

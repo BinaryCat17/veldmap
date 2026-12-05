@@ -40,28 +40,9 @@ pub(super) fn mosaic_lenses_for_profile(sensor_profile_id: Option<&str>) -> Vec<
     lenses
 }
 
-/// Return a plain-English, contradiction-free message stating the actual
-/// reason a `CatalogMosaic` layer is currently `too_coarse`.
-pub(in crate::ui) fn catalog_too_coarse_reason(
-    viewport_mpp: f64,
-    required_mpp: f64,
-    visible_mgrs_count: usize,
-    max_tiles: usize,
-) -> &'static str {
-    if viewport_mpp.is_finite()
-        && viewport_mpp > 0.0
-        && viewport_mpp <= required_mpp
-        && visible_mgrs_count > max_tiles
-    {
-        "Zoom in closer to load 10 m Sentinel-2 (too many tiles in view)"
-    } else {
-        "Zoom in closer to stream 10 m Sentinel-2"
-    }
-}
-
 /// Return a detailed tooltip explaining the active zoom/tile-count streaming
 /// threshold without contradicting the current viewport GSD.
-pub(in crate::ui) fn catalog_too_coarse_tooltip(
+fn catalog_too_coarse_tooltip(
     viewport_mpp: f64,
     required_mpp: f64,
     visible_mgrs_count: usize,

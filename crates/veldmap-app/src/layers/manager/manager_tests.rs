@@ -1392,6 +1392,39 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    // Invariant 5b: Orbital zoom (`too_coarse == true`) suppresses DemMosaic click
+    // probes completely so plain clicks neither pop Point Readout nor fire COG requests.
+    let orbital_cam = veldmap_core::geo::Camera::at(47.5, 10.5, 14_000_000.0);
+    let total_w = mgr.total_appetite_weight_bytes().max(1);
+    let _ = mgr.build_and_schedule(&mut OverlayFrameCtx {
+        camera: &orbital_cam,
+        width_px: 1024,
+        height_px: 1024,
+        gpu_cache: &mut gpu_cache,
+        pending,
+        total_appetite_weight: total_w,
+        carrier_keys: &mut carriers,
+    });
+    if let LayerKind::DemMosaic(dm) = mgr.stack.layers()[0].kind() {
+        assert!(
+            dm.too_coarse(),
+            "14,000 km camera must mark DemMosaic too_coarse"
+        );
+    }
+    let nf_before_orbital_click = not_found_hits.load(Ordering::Relaxed);
+    mgr.start_click_inspect(veldmap_core::geo::GeoPoint::new(47.5, 10.5), None);
+    assert!(
+        mgr.click_inspect_entries().is_empty(),
+        "orbital too_coarse DemMosaic must not produce click-inspect entries"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = mgr.poll_io_events();
+    assert_eq!(
+        not_found_hits.load(Ordering::Relaxed),
+        nf_before_orbital_click,
+        "orbital too_coarse DemMosaic click must not issue HTTP requests"
+    );
+
     // Invariant 6: Layer removal purges ALL historically seen geocell SourceIds.
     let remove_mut = mgr.edit_layer(layer_id, OverlayEdit::Remove);
     assert!(remove_mut.purge_sources.len() >= 2);

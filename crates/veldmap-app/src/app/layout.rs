@@ -29,9 +29,10 @@ use crate::ui::inspector::{InspectorInputs, InspectorTab, show_inspector_floatin
 use crate::ui::layers::{LayersPanelInputs, count_visible_and_total_layers, show_layers_floating};
 use crate::ui::omnibar::OmnibarInputs;
 use crate::ui::shell::{
-    ActiveModePill, ModePillAction, RightColumnAction, RightColumnInputs, SafeViewportInsets,
-    TOP_CHROME_OFFSET_PT, ToolRailMode, paint_file_drop_overlay, show_mode_pill,
-    show_right_control_column,
+    ActiveModePill, LowAltBasemapBannerAction, ModePillAction, RightColumnAction,
+    RightColumnInputs, SafeViewportInsets, TOP_CHROME_OFFSET_PT, ToolRailMode,
+    any_imagery_layer_covers_viewport, paint_file_drop_overlay, should_show_low_alt_basemap_banner,
+    show_low_alt_basemap_banner, show_mode_pill, show_right_control_column,
 };
 use crate::ui::timeline::{
     CompareDateFocus, TimelineInputs, TimelineSourceKind, archive_bounds_for_context,
@@ -236,7 +237,8 @@ impl VeldmapApp {
             band_math_dialog_open: self.panels.band_math_builder.open,
             feature_properties_open: self.scene.vector_edit().is_active()
                 && self.panels.vector_editor.attributes_open,
-            omnibar_popup_open: self.panels.top_bar.omnibar.popup_open,
+            omnibar_popup_open: self.panels.top_bar.omnibar.popup_open
+                || self.panels.top_bar.omnibar.has_focus,
             viewport_tool_active: self.active_tool() != ActiveTool::Navigate
                 || self.is_compare_mode_active(),
             click_inspect_open: self.scene.click_inspect_state().is_some(),
@@ -255,7 +257,9 @@ impl VeldmapApp {
                 self.panels.crs_picker.close();
             }
             EscapeDismissTarget::ExportPng => {
-                self.png_export.close_modal();
+                if !self.png_export.is_busy() {
+                    self.png_export.close_modal();
+                }
             }
             EscapeDismissTarget::ExportGeoTiff => {
                 let in_flight = self.scene.geotiff_export().progress().is_some();
@@ -280,7 +284,11 @@ impl VeldmapApp {
                 self.panels.vector_editor.attributes_open = false;
             }
             EscapeDismissTarget::OmnibarPopup => {
-                self.panels.top_bar.omnibar.close_popup();
+                self.panels.top_bar.omnibar.clear();
+                self.panels.top_bar.omnibar.has_focus = false;
+                self.panels.top_bar.omnibar.request_focus = false;
+                self.scene.clear_online_geocode();
+                self.omnibar_anchor = None;
             }
             EscapeDismissTarget::ViewportTool => {
                 if self.active_tool() == ActiveTool::PickPixel {
@@ -608,6 +616,7 @@ impl VeldmapApp {
                     vectors,
                     selected_feature,
                     safe_rect,
+                    avoid_top_rect: self.viewport.mode_pill_rect(),
                     avoid_bottom_left_rect: self.viewport.bottom_left_hud_rect(),
                     anchor_pos: self.click_inspect_anchor,
                 },
@@ -656,6 +665,21 @@ impl VeldmapApp {
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
         let xyz_profile_names = settings.xyz.configured_profile_names();
         let visible_notices = self.restore_tracker.visible_notices();
+        let timeline_zoom_cta_layer = if should_show_timeline(&layer_summaries, active_basemap) {
+            let tl_ctx = project_timeline_context(&layer_summaries);
+            match tl_ctx.active_temporal_layer {
+                Some((id, true))
+                    if tl_ctx.source_kind == TimelineSourceKind::CatalogMosaic
+                        && tl_ctx.too_coarse
+                        && tl_ctx.ticks.is_empty() =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (out, panel_rect) = show_layers_floating(
             ctx,
             viewport_rect,
@@ -668,6 +692,7 @@ impl VeldmapApp {
                 xyz_overlays: &xyz_overlays,
                 xyz_profile_names: &xyz_profile_names,
                 unavailable_notices: &visible_notices,
+                timeline_zoom_cta_layer,
                 state: &mut self.panels.layers,
             },
         );
@@ -953,6 +978,7 @@ impl VeldmapApp {
         for act in col_actions {
             match act {
                 RightColumnAction::ResetNorth => {
+                    self.viewport.cancel_smooth_zoom();
                     self.camera.reset_north();
                     needs_repaint = true;
                 }
@@ -970,6 +996,16 @@ impl VeldmapApp {
                 }
                 RightColumnAction::SelectTool(ToolRailMode::Swipe) => {
                     self.toggle_swipe_tool();
+                    needs_repaint = true;
+                }
+                RightColumnAction::ZoomIn | RightColumnAction::ZoomOut => {
+                    let zoom_in = matches!(act, RightColumnAction::ZoomIn);
+                    let safe_center = self.viewport.safe_rect().unwrap_or(viewport_rect).center();
+                    let height_pt = f64::from(viewport_rect.height()).max(1.0);
+                    let hold_x = f64::from(safe_center.x - viewport_rect.center().x) / height_pt;
+                    let hold_y = f64::from(safe_center.y - viewport_rect.center().y) / height_pt;
+                    self.viewport
+                        .trigger_smooth_zoom_2x(&mut self.camera, zoom_in, hold_x, hold_y);
                     needs_repaint = true;
                 }
             }
@@ -1108,7 +1144,62 @@ impl VeldmapApp {
             }
         };
 
-        if self.viewport.record_mode_pill_rect(mode_pill_rect) && swipe_hud_mode.is_some() {
+        // 5b. Contextual Low-Altitude Blue Marble Onboarding Banner (ONLY when
+        //     zoomed < 400 km over bare bundled Blue Marble while online with
+        //     zero imagery layers covering the viewport, no active Mode Pill,
+        //     and not dismissed).
+        let active_basemap = self.effective_basemap();
+        let has_visible_xyz_overlay = self
+            .scene
+            .basemap()
+            .xyz_overlay_summaries()
+            .iter()
+            .any(|x| x.visible);
+        let half_span_deg =
+            (m_per_pt * f64::from(viewport_rect.height().max(viewport_rect.width())) * 0.5)
+                / 111_320.0;
+        let has_visible_imagery = any_imagery_layer_covers_viewport(
+            &layer_summaries,
+            has_visible_xyz_overlay,
+            self.camera.center(),
+            half_span_deg,
+        );
+        let mut banner_rect: Option<egui::Rect> = None;
+        if mode_pill_rect.is_none()
+            && should_show_low_alt_basemap_banner(
+                active_basemap,
+                self.camera.height_m(),
+                has_visible_imagery,
+                self.scene.is_offline(),
+                self.panels.low_alt_basemap_banner_dismissed,
+            )
+        {
+            let (banner_action, rect) =
+                show_low_alt_basemap_banner(ctx, viewport_rect, upper_safe_rect, mode_pill_rect);
+            if let Some(rect) = rect {
+                self.viewport.push_hud_rect(rect);
+                banner_rect = Some(rect);
+            }
+            if let Some(act) = banner_action {
+                match act {
+                    LowAltBasemapBannerAction::StreamLiveSentinel2 => {
+                        if self.add_live_sentinel2() {
+                            self.persist_session_snapshot(&[]);
+                        }
+                    }
+                    LowAltBasemapBannerAction::SelectBasemap(selection) => {
+                        let _ = self.apply_active_basemap(selection);
+                    }
+                    LowAltBasemapBannerAction::Dismiss => {
+                        self.panels.low_alt_basemap_banner_dismissed = true;
+                    }
+                }
+                needs_repaint = true;
+            }
+        }
+
+        let effective_top_rect = mode_pill_rect.or(banner_rect);
+        if self.viewport.record_mode_pill_rect(effective_top_rect) && swipe_hud_mode.is_some() {
             needs_repaint = true;
         }
 
@@ -1123,26 +1214,18 @@ impl VeldmapApp {
                 ctx,
                 viewport_rect,
                 upper_safe_rect,
-                mode_pill_rect,
+                effective_top_rect,
                 viewport_mpp,
                 &layer_summaries,
             );
             if let Some(rect) = prov_rect {
                 self.viewport.push_hud_rect(rect);
             }
-            if let Some(action) = prov_action {
-                match action {
-                    hud::ProvenancePillAction::ZoomInToLayer(id) => {
-                        self.zoom_in_to_streaming_altitude(Some(id));
-                        needs_repaint = true;
-                    }
-                    hud::ProvenancePillAction::JumpToDate(date) => {
-                        if self.apply_ribbon_active_date(date) {
-                            self.persist_session_snapshot(&[]);
-                            needs_repaint = true;
-                        }
-                    }
-                }
+            if let Some(hud::ProvenancePillAction::JumpToDate(date)) = prov_action
+                && self.apply_ribbon_active_date(date)
+            {
+                self.persist_session_snapshot(&[]);
+                needs_repaint = true;
             }
         }
 
@@ -1627,34 +1710,42 @@ impl VeldmapApp {
         ctx: &egui::Context,
         frame: &eframe::Frame,
     ) -> bool {
-        // Advance active quaternion camera flights (cap dt to 50 ms so a
-        // frame hitch never jumps abruptly through a 0.6 s flight).
+        // Advance active quaternion camera flights and smooth exponential zoom
+        // easing (cap dt to 50 ms so a frame hitch never jumps abruptly).
         let dt_s = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.05);
         self.camera.advance(dt_s);
+        let smooth_zoom_moved = self.viewport.advance_smooth_zoom(&mut self.camera, dt_s);
 
         let close_guard_open = self.close_guard.pending().is_some();
+        let other_blocking_modal_open = close_guard_open
+            || self.panels.crs_picker.is_open()
+            || self.png_export.is_modal_open()
+            || self.panels.export_geotiff.open
+            || self.panels.settings.is_open();
+        let any_blocking_modal_open = other_blocking_modal_open || self.panels.quick_help_open;
 
         // Keyboard pan (`WASD`/Arrows), zoom (`+`/`-`), heading (`Q`/`E`), and
         // North reset (`N`) when no text field holds focus and no blocking
-        // CloseGuard modal is open.
-        let mut active = if close_guard_open {
-            false
-        } else {
-            self.viewport
-                .handle_keyboard_navigation(ctx, &mut self.camera, dt_s)
-        };
+        // modal is open.
+        let mut active = smooth_zoom_moved
+            || if any_blocking_modal_open {
+                false
+            } else {
+                self.viewport
+                    .handle_keyboard_navigation(ctx, &mut self.camera, dt_s)
+            };
 
         // Global Escape dismissal runs ABOVE `!ctx.egui_wants_keyboard_input()`
-        // and above `close_guard_open` so Escape cancels CloseGuard or dismisses
-        // modals/popups/omnibar even while a TextEdit has focus, while yielding
-        // first to any active egui ComboBox/menu popup.
+        // and above `any_blocking_modal_open` so Escape cancels CloseGuard or
+        // dismisses modals/popups/omnibar even while a TextEdit has focus,
+        // while yielding first to any active egui ComboBox/menu popup.
         if self.handle_global_escape(ctx) {
             active = true;
         }
 
         // `Ctrl+K` / `Cmd+K` focuses the Omnibar search well from anywhere
-        // unless a blocking CloseGuard modal is open.
-        if !close_guard_open
+        // unless a blocking modal is open.
+        if !any_blocking_modal_open
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
                     || i.consume_key(egui::Modifiers::CTRL, egui::Key::K)
@@ -1663,13 +1754,6 @@ impl VeldmapApp {
             self.panels.top_bar.omnibar.request_focus = true;
             active = true;
         }
-
-        let any_blocking_modal_open = close_guard_open
-            || self.panels.crs_picker.is_open()
-            || self.png_export.is_modal_open()
-            || self.panels.export_geotiff.open
-            || self.panels.settings.is_open()
-            || self.panels.quick_help_open;
 
         // Standard desktop file/window shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Q`)
         // when no text input, popup menu, or blocking modal owns focus.
@@ -1723,125 +1807,122 @@ impl VeldmapApp {
             active = true;
         }
 
-        if !close_guard_open && !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+        if !ctx.egui_wants_keyboard_input() {
+            if !other_blocking_modal_open && ctx.input(|i| i.key_pressed(egui::Key::F1)) {
                 self.panels.quick_help_open = !self.panels.quick_help_open;
                 active = true;
             }
-            // Non-conflicting workstation shell shortcuts (preserving WASD/Q/E/N camera nav):
-            // 1 Select, 2 Measure, 3 Draw/Edit, 4 Swipe, L Layers, I Inspector, / Omnibar.
-            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num1)) {
-                self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                active = true;
-            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num2)) {
-                self.toggle_measure_tool();
-                active = true;
-            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num3)) {
-                self.toggle_vector_editor();
-                active = true;
-            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num4)) {
-                if self.scene.overlays().layer_count() > 0 || self.is_compare_mode_active() {
-                    self.toggle_swipe_tool();
+            if !any_blocking_modal_open {
+                // Non-conflicting workstation shell shortcuts (preserving WASD/Q/E/N camera nav):
+                // 1 Select, 2 Measure, 3 Draw/Edit, 4 Swipe, L Layers, I Inspector, / Omnibar.
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num1)) {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
                     active = true;
-                }
-            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
-                self.toggle_layers_panel();
-                active = true;
-            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::I)) {
-                if self.panels.inspector.open {
-                    self.close_inspector();
+                } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num2)) {
+                    self.toggle_measure_tool();
+                    active = true;
+                } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num3)) {
+                    self.toggle_vector_editor();
+                    active = true;
+                } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num4)) {
+                    if self.scene.overlays().layer_count() > 0 || self.is_compare_mode_active() {
+                        self.toggle_swipe_tool();
+                        active = true;
+                    }
+                } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
+                    self.toggle_layers_panel();
+                    active = true;
+                } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::I)) {
+                    if self.panels.inspector.open {
+                        self.close_inspector();
+                    } else {
+                        self.open_inspector();
+                    }
+                    active = true;
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash))
+                {
+                    self.panels.top_bar.omnibar.request_focus = true;
+                    active = true;
                 } else {
-                    self.open_inspector();
-                }
-                active = true;
-            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
-                self.panels.top_bar.omnibar.request_focus = true;
-                active = true;
-            } else {
-                let any_blocking_modal_open = self.panels.crs_picker.is_open()
-                    || self.png_export.is_modal_open()
-                    || self.panels.export_geotiff.open
-                    || self.panels.settings.is_open()
-                    || self.panels.quick_help_open;
-                let timeline_active = !any_blocking_modal_open
-                    && should_show_timeline(
+                    let timeline_active = should_show_timeline(
                         &self.scene.overlays().layer_summaries_arc(),
                         self.effective_basemap(),
                     );
-                let editing_pre_a = self.scene.scene_clock().comparison().is_some()
-                    && self.panels.timeline.compare_focus == CompareDateFocus::PreA;
-                if let Some(step_action) =
-                    timeline_step_action_from_input(ctx, timeline_active, editing_pre_a)
-                {
-                    active |= self.apply_timeline_actions(vec![step_action]);
-                }
-            }
-            if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
-                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Ok(Some(_)) = self
-                        .scene
-                        .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs))
+                    let editing_pre_a = self.scene.scene_clock().comparison().is_some()
+                        && self.panels.timeline.compare_focus == CompareDateFocus::PreA;
+                    if let Some(step_action) =
+                        timeline_step_action_from_input(ctx, timeline_active, editing_pre_a)
                     {
-                        self.on_vector_draft_finished();
-                    } else {
-                        self.panels.vector_editor.invalidate_drafts();
+                        active |= self.apply_timeline_actions(vec![step_action]);
                     }
-                    active = true;
-                } else if ctx.input(|i| {
-                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
-                }) {
-                    let summary = self.scene.vector_editor_summary();
-                    let mut mutated = false;
-                    if summary.can_delete_selected_vertex {
-                        mutated = matches!(
-                            self.scene
-                                .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs)),
-                            Ok(true)
-                        );
-                    } else if summary.selected_row.is_some() {
-                        mutated = self
+                }
+                if self.scene.vector_edit().is_active() {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Ok(Some(_)) = self
                             .scene
-                            .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
+                            .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs))
+                        {
+                            self.on_vector_draft_finished();
+                        } else {
+                            self.panels.vector_editor.invalidate_drafts();
+                        }
+                        active = true;
+                    } else if ctx.input(|i| {
+                        i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+                    }) {
+                        let summary = self.scene.vector_editor_summary();
+                        let mut mutated = false;
+                        if summary.can_delete_selected_vertex {
+                            mutated = matches!(
+                                self.scene
+                                    .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs)),
+                                Ok(true)
+                            );
+                        } else if summary.selected_row.is_some() {
+                            mutated = self
+                                .scene
+                                .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
+                            self.panels.vector_editor.invalidate_drafts();
+                        }
+                        if mutated {
+                            self.persist_if_inline_draft_target();
+                        }
+                        active = true;
+                    } else if ctx.input(|i| {
+                        (i.modifiers.ctrl || i.modifiers.command)
+                            && !i.modifiers.shift
+                            && i.key_pressed(egui::Key::Z)
+                    }) {
+                        if self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs)) {
+                            self.persist_if_inline_draft_target();
+                        }
                         self.panels.vector_editor.invalidate_drafts();
+                        active = true;
+                    } else if ctx.input(|i| {
+                        (i.modifiers.ctrl || i.modifiers.command)
+                            && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                                || i.key_pressed(egui::Key::Y))
+                    }) {
+                        if self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs)) {
+                            self.persist_if_inline_draft_target();
+                        }
+                        self.panels.vector_editor.invalidate_drafts();
+                        active = true;
                     }
-                    if mutated {
-                        self.persist_if_inline_draft_target();
-                    }
-                    active = true;
-                } else if ctx.input(|i| {
+                }
+                // `Ctrl+Shift+C` / `Cmd+Shift+C`: quick copy cursor (or center) DD coordinates.
+                if ctx.input(|i| {
                     (i.modifiers.ctrl || i.modifiers.command)
-                        && !i.modifiers.shift
-                        && i.key_pressed(egui::Key::Z)
+                        && i.modifiers.shift
+                        && i.key_pressed(egui::Key::C)
                 }) {
-                    if self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs)) {
-                        self.persist_if_inline_draft_target();
-                    }
-                    self.panels.vector_editor.invalidate_drafts();
-                    active = true;
-                } else if ctx.input(|i| {
-                    (i.modifiers.ctrl || i.modifiers.command)
-                        && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
-                            || i.key_pressed(egui::Key::Y))
-                }) {
-                    if self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs)) {
-                        self.persist_if_inline_draft_target();
-                    }
-                    self.panels.vector_editor.invalidate_drafts();
+                    let (label, (lat, lon)) = match self.viewport.cursor_geo() {
+                        Some(pt) => ("Cursor DD", pt),
+                        None => ("Center DD", self.camera.center()),
+                    };
+                    self.copy_coord_to_clipboard(ctx, label, format::format_signed_dd(lat, lon));
                     active = true;
                 }
-            }
-            // `Ctrl+Shift+C` / `Cmd+Shift+C`: quick copy cursor (or center) DD coordinates.
-            if ctx.input(|i| {
-                (i.modifiers.ctrl || i.modifiers.command)
-                    && i.modifiers.shift
-                    && i.key_pressed(egui::Key::C)
-            }) {
-                let (label, (lat, lon)) = match self.viewport.cursor_geo() {
-                    Some(pt) => ("Cursor DD", pt),
-                    None => ("Center DD", self.camera.center()),
-                };
-                self.copy_coord_to_clipboard(ctx, label, format::format_signed_dd(lat, lon));
-                active = true;
             }
         }
 
@@ -2092,6 +2173,75 @@ mod escape_stack_tests {
         assert!(
             omnibar.popup_open,
             "Omnibar popup must NOT double-dismiss on the same frame as Settings modal"
+        );
+    }
+
+    #[test]
+    fn escape_on_focused_empty_omnibar_surrenders_focus_without_exiting_viewport_tool() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut omnibar = OmnibarUiState::default();
+        omnibar.request_focus = true;
+        let status = OnlineGeocodeStatus::Idle;
+
+        // Frame 1: focus the empty Omnibar so `omnibar.has_focus == true`, `popup_open == false`.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("test_omnibar_focus").show(ui, |ui| {
+                    let mut actions = Vec::new();
+                    let _ = show_omnibar(
+                        ui,
+                        OmnibarInputs {
+                            suggestions: &[],
+                            gazetteer_count: 100,
+                            online_enabled: false,
+                            offline_mode: true,
+                            online_status: &status,
+                            geocoder_attribution: None,
+                        },
+                        300.0,
+                        &mut omnibar,
+                        &mut actions,
+                    );
+                });
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(omnibar.has_focus);
+        assert!(!omnibar.popup_open);
+        assert!(omnibar.query.is_empty());
+
+        // Frame 2: press Escape while Compare/Measure (`viewport_tool_active == true`) is active.
+        // Focused empty Omnibar must intercept Escape as `OmnibarPopup` instead of falling through
+        // to `ViewportTool`.
+        let mut dismissed: Option<EscapeDismissTarget> = None;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.016),
+                events: vec![escape_event()],
+                ..Default::default()
+            },
+            |ui| {
+                let stack = EscapeStackSnapshot {
+                    omnibar_popup_open: omnibar.popup_open || omnibar.has_focus,
+                    viewport_tool_active: true,
+                    ..EscapeStackSnapshot::default()
+                };
+                dismissed = take_global_escape_target(ui.ctx(), stack);
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(dismissed, Some(EscapeDismissTarget::OmnibarPopup));
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "Escape on focused Omnibar must surrender egui focus"
         );
     }
 

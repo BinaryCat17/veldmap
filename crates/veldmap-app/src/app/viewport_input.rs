@@ -17,6 +17,23 @@ use super::viewport_geo::{aoi_drag_bbox, compute_viewport_bbox};
 /// Logical scroll points mapped to one discrete globe zoom notch.
 const SCROLL_PT_PER_STEP: f64 = 48.0;
 
+/// Maximum discrete zoom steps accepted from a single frame's scroll/pinch
+/// burst (`1.25^2.8 ≈ 1.87×` max altitude ratio per frame so rapid multi-tick
+/// wheel flicks never teleport across orders of magnitude in one frame).
+const MAX_SCROLL_STEPS_PER_FRAME: f64 = 2.8;
+
+/// Maximum accumulated smooth-zoom backlog in discrete steps (large enough to
+/// accommodate rapid `2×` double-click or `+`/`−` button taps without lag).
+const MAX_SMOOTH_ZOOM_QUEUE_STEPS: f64 = 6.5;
+
+/// Exponential easing time constant for smooth scroll / double-click / rail
+/// zoom (`3 * τ ≈ 135 ms` to settle 95% of target altitude).
+const SMOOTH_ZOOM_TAU_S: f64 = 0.045;
+
+/// Snap threshold in discrete zoom steps below which remaining easing finishes
+/// cleanly so the app returns to zero idle repaints.
+const SMOOTH_ZOOM_SNAP_STEPS: f64 = 0.004;
+
 /// Radians of clockwise heading rotation per logical drag point.
 const ROTATE_RAD_PER_PT: f64 = 0.006;
 
@@ -29,17 +46,28 @@ const KEY_ZOOM_STEPS_PER_S: f64 = 4.5;
 /// Keyboard heading rotation speed in radians per second (`Q` / `E`).
 const KEY_ROTATE_RAD_PER_S: f64 = 1.4;
 
+/// Convert a multiplicative zoom factor (e.g. `2.0` for 2× zoom) into discrete
+/// [`ZOOM_PER_CLICK`] camera steps.
+pub(super) fn zoom_steps_for_factor(factor: f64) -> f64 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return 0.0;
+    }
+    factor.ln() / ZOOM_PER_CLICK.ln()
+}
+
 /// Compute discrete zoom notches from `egui` scroll and pinch/`Ctrl+scroll`
-/// deltas. When an active pinch/zoom gesture is present, it takes precedence
-/// over decaying `smooth_scroll_delta` momentum so the two do not double-count.
+/// deltas, clamped per frame to `±MAX_SCROLL_STEPS_PER_FRAME` (`~1.87×`).
+/// When an active pinch/zoom gesture is present, it takes precedence over
+/// decaying `smooth_scroll_delta` momentum so the two do not double-count.
 fn zoom_steps_from_input(scroll_y: f32, zoom_delta: f32) -> f64 {
-    if zoom_delta.is_finite() && zoom_delta > 0.0 && (zoom_delta - 1.0).abs() > 1e-6 {
+    let raw = if zoom_delta.is_finite() && zoom_delta > 0.0 && (zoom_delta - 1.0).abs() > 1e-6 {
         f64::from(zoom_delta).ln() / ZOOM_PER_CLICK.ln()
     } else if scroll_y.is_finite() {
         f64::from(scroll_y) / SCROLL_PT_PER_STEP
     } else {
         0.0
-    }
+    };
+    raw.clamp(-MAX_SCROLL_STEPS_PER_FRAME, MAX_SCROLL_STEPS_PER_FRAME)
 }
 
 /// Consume Timeline pass-stepping keyboard shortcuts (`[` / `]` or
@@ -175,7 +203,13 @@ pub(crate) enum ViewportEvent {
     MapClick {
         point: GeoPoint,
         screen_pos: egui::Pos2,
+        /// `true` when the user held `Alt+Click` to explicitly inspect
+        /// coordinates even over bare basemap.
+        explicit_inspect: bool,
     },
+    /// User double-clicked the globe in `Navigate` mode to smoothly zoom 2×,
+    /// so any transient Click-1 `Point Readout` / probe should be cleared.
+    DoubleClickZoom,
     EditVectorClick {
         point: GeoPoint,
         screen_pos: egui::Pos2,
@@ -257,6 +291,15 @@ impl HudBounds {
     }
 }
 
+/// Exponentially-eased cursor-anchored zoom animation (~110–140 ms settle)
+/// preserving heading and cursor lock across frames with zero idle CPU.
+#[derive(Clone, Copy, Debug)]
+struct SmoothZoomState {
+    remaining_steps: f64,
+    hold_x: f64,
+    hold_y: f64,
+}
+
 /// Tracks globe viewport geometry, floating HUD/card bounds, safe unobstructed
 /// globe rect, hovered geodetic cursor coordinates, and pointer/keyboard
 /// navigation gestures.
@@ -268,6 +311,7 @@ pub(crate) struct ViewportInteraction {
     edit_handle_dragging: Option<usize>,
     edit_orbit_dragging: bool,
     last_edit_click: Option<(egui::Pos2, f64)>,
+    smooth_zoom: Option<SmoothZoomState>,
     last_viewport_rect: Option<egui::Rect>,
     last_safe_rect: Option<egui::Rect>,
     last_mode_pill_rect: Option<egui::Rect>,
@@ -288,6 +332,7 @@ impl Default for ViewportInteraction {
             edit_handle_dragging: None,
             edit_orbit_dragging: false,
             last_edit_click: None,
+            smooth_zoom: None,
             last_viewport_rect: None,
             last_safe_rect: None,
             last_mode_pill_rect: None,
@@ -364,6 +409,97 @@ impl ViewportInteraction {
         self.edit_handle_dragging = None;
         self.edit_orbit_dragging = false;
         self.last_edit_click = None;
+        self.smooth_zoom = None;
+    }
+
+    pub(super) fn is_smooth_zooming(&self) -> bool {
+        self.smooth_zoom.is_some()
+    }
+
+    pub(super) fn cancel_smooth_zoom(&mut self) {
+        self.smooth_zoom = None;
+    }
+
+    /// Enqueue smooth cursor-anchored zoom `steps` and apply the immediate
+    /// first-frame easing slice so input feels crisp with zero 1-frame latency.
+    pub(super) fn enqueue_smooth_zoom(
+        &mut self,
+        camera: &mut Camera,
+        steps: f64,
+        hold_x: f64,
+        hold_y: f64,
+        immediate_dt_s: f64,
+    ) {
+        if !(steps.is_finite() && hold_x.is_finite() && hold_y.is_finite()) || steps.abs() < 1e-6 {
+            return;
+        }
+        let next_remaining = match self.smooth_zoom {
+            Some(prev) if prev.remaining_steps.signum() == steps.signum() => (prev.remaining_steps
+                + steps)
+                .clamp(-MAX_SMOOTH_ZOOM_QUEUE_STEPS, MAX_SMOOTH_ZOOM_QUEUE_STEPS),
+            _ => steps.clamp(-MAX_SMOOTH_ZOOM_QUEUE_STEPS, MAX_SMOOTH_ZOOM_QUEUE_STEPS),
+        };
+        self.smooth_zoom = Some(SmoothZoomState {
+            remaining_steps: next_remaining,
+            hold_x,
+            hold_y,
+        });
+        let _ = self.advance_smooth_zoom(camera, immediate_dt_s.clamp(1.0 / 120.0, 0.05));
+    }
+
+    /// Trigger a smooth `2×` zoom in (`zoom_in == true`) or `2×` zoom out
+    /// anchored at `(hold_x, hold_y)` (normalized viewport-height offsets).
+    pub(super) fn trigger_smooth_zoom_2x(
+        &mut self,
+        camera: &mut Camera,
+        zoom_in: bool,
+        hold_x: f64,
+        hold_y: f64,
+    ) {
+        let dir = if zoom_in { 1.0 } else { -1.0 };
+        self.enqueue_smooth_zoom(
+            camera,
+            dir * zoom_steps_for_factor(2.0),
+            hold_x,
+            hold_y,
+            1.0 / 60.0,
+        );
+    }
+
+    /// Advance any active smooth exponential zoom animation by `dt_s` seconds,
+    /// cancelling cleanly if a camera flight takes over or altitude hits bounds.
+    /// Returns `true` if the camera moved on this tick.
+    pub(super) fn advance_smooth_zoom(&mut self, camera: &mut Camera, dt_s: f64) -> bool {
+        if camera.is_flying() {
+            self.smooth_zoom = None;
+            return false;
+        }
+        let Some(mut state) = self.smooth_zoom else {
+            return false;
+        };
+        let dt = dt_s.clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return false;
+        }
+        let height_before = camera.height_m();
+        let alpha = 1.0 - (-dt / SMOOTH_ZOOM_TAU_S).exp();
+        let step = if state.remaining_steps.abs() <= SMOOTH_ZOOM_SNAP_STEPS {
+            state.remaining_steps
+        } else {
+            state.remaining_steps * alpha
+        };
+        camera.zoom_at(step, state.hold_x, state.hold_y);
+        if (camera.height_m() - height_before).abs() <= 1e-12 {
+            self.smooth_zoom = None;
+            return false;
+        }
+        state.remaining_steps -= step;
+        if state.remaining_steps.abs() <= 1e-6 {
+            self.smooth_zoom = None;
+        } else {
+            self.smooth_zoom = Some(state);
+        }
+        true
     }
 
     pub(crate) fn clear_hud_rects(&mut self) {
@@ -386,6 +522,7 @@ impl ViewportInteraction {
         self.edit_handle_dragging = None;
         self.edit_orbit_dragging = false;
         self.last_edit_click = None;
+        self.smooth_zoom = None;
     }
 
     pub(super) fn is_over_hud(&self, pos: egui::Pos2) -> bool {
@@ -451,7 +588,7 @@ impl ViewportInteraction {
     /// Returns `true` if any continuous navigation key is held so the app can
     /// schedule another frame.
     pub(super) fn handle_keyboard_navigation(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         camera: &mut Camera,
         dt_s: f64,
@@ -460,6 +597,7 @@ impl ViewportInteraction {
             return false;
         }
         let mut active = false;
+        let mut cancel_zoom = false;
         ctx.input(|i| {
             let any_modified_key_event = i.events.iter().any(|ev| {
                 matches!(
@@ -477,6 +615,7 @@ impl ViewportInteraction {
             }
             if i.key_pressed(egui::Key::N) && i.modifiers.is_none() {
                 camera.reset_north();
+                cancel_zoom = true;
             }
 
             let mut pan_x = 0.0_f64;
@@ -498,6 +637,7 @@ impl ViewportInteraction {
                 let step = KEY_PAN_FRAC_PER_S * dt_s;
                 camera.orbit((pan_x / norm) * step, (pan_y / norm) * step);
                 active = true;
+                cancel_zoom = true;
             }
 
             let mut zoom_dir = 0.0_f64;
@@ -510,6 +650,7 @@ impl ViewportInteraction {
             if zoom_dir != 0.0 {
                 camera.zoom_at(zoom_dir * KEY_ZOOM_STEPS_PER_S * dt_s, 0.0, 0.0);
                 active = true;
+                cancel_zoom = true;
             }
 
             let mut rot_dir = 0.0_f64;
@@ -522,8 +663,12 @@ impl ViewportInteraction {
             if rot_dir != 0.0 {
                 camera.rotate_heading(rot_dir * KEY_ROTATE_RAD_PER_S * dt_s);
                 active = true;
+                cancel_zoom = true;
             }
         });
+        if cancel_zoom {
+            self.cancel_smooth_zoom();
+        }
         active
     }
 
@@ -746,6 +891,7 @@ impl ViewportInteraction {
                 .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             let delta = input.response.drag_delta();
             if delta.x != 0.0 {
+                self.cancel_smooth_zoom();
                 camera.rotate_heading(f64::from(delta.x) * ROTATE_RAD_PER_PT);
             }
         } else if input.tool_mode != ViewportToolMode::DrawAoiBox
@@ -772,6 +918,7 @@ impl ViewportInteraction {
                 input.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 let delta = input.response.drag_delta();
                 if delta != egui::Vec2::ZERO {
+                    self.cancel_smooth_zoom();
                     camera.orbit(
                         f64::from(delta.x) / height_pt,
                         f64::from(delta.y) / height_pt,
@@ -811,7 +958,12 @@ impl ViewportInteraction {
         }
     }
 
-    fn handle_scroll_zoom(&self, camera: &mut Camera, input: ViewportInputCtx<'_>, height_pt: f64) {
+    fn handle_scroll_zoom(
+        &mut self,
+        camera: &mut Camera,
+        input: ViewportInputCtx<'_>,
+        height_pt: f64,
+    ) {
         if !input.response.hovered() {
             return;
         }
@@ -825,14 +977,18 @@ impl ViewportInteraction {
         if !self.is_unobstructed_globe_pos(input.ctx, pos) {
             return;
         }
-        let (scroll_y, zoom_delta) = input
-            .ctx
-            .input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let (scroll_y, zoom_delta, dt_s) = input.ctx.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
+                f64::from(i.stable_dt),
+            )
+        });
         let steps = zoom_steps_from_input(scroll_y, zoom_delta);
         if steps.abs() > 0.0 {
             let hold_x = f64::from(pos.x - input.rect.center().x) / height_pt;
             let hold_y = f64::from(pos.y - input.rect.center().y) / height_pt;
-            camera.zoom_at(steps, hold_x, hold_y);
+            self.enqueue_smooth_zoom(camera, steps, hold_x, hold_y, dt_s);
         }
     }
 
@@ -845,7 +1001,15 @@ impl ViewportInteraction {
         camera: &mut Camera,
         input: ViewportInputCtx<'_>,
     ) -> Option<ViewportEvent> {
-        let shift_held = input.ctx.input(|i| i.modifiers.shift);
+        let shift_held = input.ctx.input(|i| {
+            i.modifiers.shift
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::PointerButton { modifiers, .. } if modifiers.shift
+                    )
+                })
+        });
         let height_pt = f64::from(input.rect.height()).max(1.0);
 
         // Split-screen swipe curtain drag capture (within ±SWIPE_HIT_HALF_PT of
@@ -950,6 +1114,36 @@ impl ViewportInteraction {
             }
         }
 
+        // Double-click in `Navigate` mode smoothly zooms in 2× (or out 2× with
+        // `Shift+double-click`) anchored at the clicked globe point.
+        if input.tool_mode == ViewportToolMode::Navigate
+            && !input.edit_draw_crosshair
+            && !self.swipe_dragging
+            && input
+                .response
+                .double_clicked_by(egui::PointerButton::Primary)
+            && let Some(pos) = input
+                .response
+                .interact_pointer_pos()
+                .or_else(|| input.ctx.input(|i| i.pointer.latest_pos()))
+            && input.rect.contains(pos)
+            && self.is_unobstructed_globe_pos(input.ctx, pos)
+        {
+            let hold_x = f64::from(pos.x - input.rect.center().x) / height_pt;
+            let hold_y = f64::from(pos.y - input.rect.center().y) / height_pt;
+            self.trigger_smooth_zoom_2x(camera, !shift_held, hold_x, hold_y);
+            return Some(ViewportEvent::DoubleClickZoom);
+        }
+
+        let alt_held = input.ctx.input(|i| {
+            i.modifiers.alt
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::PointerButton { modifiers, .. } if modifiers.alt
+                    )
+                })
+        });
         if input.response.clicked_by(egui::PointerButton::Primary)
             && !shift_held
             && let Some(pos) = input.response.interact_pointer_pos()
@@ -979,6 +1173,7 @@ impl ViewportInteraction {
                     return Some(ViewportEvent::MapClick {
                         point: GeoPoint::new(lat, lon),
                         screen_pos: pos,
+                        explicit_inspect: alt_held,
                     });
                 }
                 ViewportToolMode::Swipe => {
@@ -989,6 +1184,7 @@ impl ViewportInteraction {
                         return Some(ViewportEvent::MapClick {
                             point: GeoPoint::new(lat, lon),
                             screen_pos: pos,
+                            explicit_inspect: alt_held,
                         });
                     }
                 }

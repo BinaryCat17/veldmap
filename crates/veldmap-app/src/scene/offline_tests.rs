@@ -1698,3 +1698,79 @@ fn warm_restart_catalog_mosaic_opens_and_renders_air_gapped_with_no_net_context(
         storage.finish_shutdown();
     }
 }
+
+#[test]
+fn bare_basemap_click_does_not_open_point_readout_while_alt_click_and_vector_hit_do() {
+    use veldmap_core::geo::{GeoPoint, Polygon, Ring};
+
+    let dir = TestTempDir::new("scene-bare-basemap-click-inspect");
+    let paths = StoragePaths::with_root(dir.path());
+    let wakeup: Wakeup = Arc::new(|| {});
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+    let budget = MemoryBudget::default();
+    let mut scene = SceneState::new(
+        storage.settings().basemap_config(),
+        None,
+        storage.disk_cache(),
+        storage.catalog_cache(),
+        wakeup,
+        &budget,
+        OfflinePolicy::AirGapped,
+    )
+    .expect("scene init");
+
+    let pt = GeoPoint::new(47.235, 39.715);
+
+    // 1. Plain click on bare basemap (zero raster/vector hits) must NOT spawn Point Readout.
+    assert!(
+        !scene.start_click_inspect_if_hit(pt, 500.0, None, false),
+        "plain click on bare basemap must return false"
+    );
+    assert!(
+        scene.click_inspect_state().is_none(),
+        "bare basemap click must not populate click_inspect_state"
+    );
+
+    // 2. Explicit Alt+Click (`open_if_empty == true`) DOES open Point Readout on bare basemap.
+    assert!(
+        scene.start_click_inspect_if_hit(pt, 500.0, None, true),
+        "Alt+Click must explicitly open Point Readout"
+    );
+    assert!(scene.click_inspect_state().is_some());
+
+    // 3. Subsequent plain click on bare basemap dismisses the open Point Readout cleanly.
+    assert!(!scene.start_click_inspect_if_hit(pt, 500.0, None, false));
+    assert!(
+        scene.click_inspect_state().is_none(),
+        "plain bare-basemap click must dismiss any open Point Readout"
+    );
+
+    // 4. Plain click hitting a visible vector polygon DOES open Point Readout with the hit!
+    let poly = Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(47.20, 39.68),
+                GeoPoint::new(47.20, 39.76),
+                GeoPoint::new(47.28, 39.76),
+                GeoPoint::new(47.28, 39.68),
+                GeoPoint::new(47.20, 39.68),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let _ = scene.add_drawn_polygon_aoi(veldmap_core::geo::GeoJsonGeometry::Polygon(poly));
+    assert!(
+        scene.start_click_inspect_if_hit(pt, 500.0, None, false),
+        "plain click hitting a vector polygon must open Point Readout"
+    );
+    let (_, _, vectors) = scene
+        .click_inspect_state()
+        .expect("Point Readout must be open on vector hit");
+    assert_eq!(vectors.len(), 1);
+
+    scene.begin_shutdown();
+    storage.begin_shutdown();
+    scene.close_uploads();
+    scene.finish_shutdown();
+    storage.finish_shutdown();
+}

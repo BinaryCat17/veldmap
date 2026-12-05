@@ -574,6 +574,9 @@ fn resolve_layer_probe(
             })
         }
         LayerKind::DemMosaic(dm) => {
+            if dm.too_coarse() {
+                return None;
+            }
             let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg)?;
             let display_name = format!("{} [{}]", layer.name(), coord.short_label());
             if let Some(asset) = dm.open_asset(coord) {

@@ -1349,6 +1349,7 @@ fn apply_camera_snap(
     radius_deg: Option<f64>,
     heading_deg: Option<f64>,
 ) {
+    app.viewport.cancel_smooth_zoom();
     let target_heading_deg = heading_deg.unwrap_or_else(|| app.camera.heading_deg());
     if let Some(radius) = radius_deg {
         app.camera.focus(lat, lon, radius.max(0.000_2));

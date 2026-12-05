@@ -73,7 +73,7 @@ fn corrupt_json_backs_up_file_and_rejects_invalid_schema() {
     assert_eq!(clamped.version, SETTINGS_SCHEMA_VERSION);
     assert_eq!(clamped.active_basemap, BasemapSelection::BundledBlueMarble);
     assert_eq!(clamped.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
-    assert!(clamped.show_graticule);
+    assert!(!clamped.show_graticule);
 
     // Missing "version", "version": 0, unknown enum variant, and non-string enum JSON all trigger `.corrupt` backup.
     for (case, bad_json) in [
@@ -105,7 +105,7 @@ fn corrupt_json_backs_up_file_and_rejects_invalid_schema() {
 #[test]
 fn basemap_draft_preserves_unrelated_app_settings_and_validates_partial_edits() {
     let mut settings = AppSettings {
-        show_graticule: false,
+        show_graticule: true,
         ..AppSettings::default()
     };
     let mut draft = AppSettingsDraft::from_settings(&settings);
@@ -114,7 +114,7 @@ fn basemap_draft_preserves_unrelated_app_settings_and_validates_partial_edits() 
 
     // Applying basemap draft must leave unrelated `show_graticule` intact.
     draft.apply_into(&mut settings);
-    assert!(!settings.show_graticule);
+    assert!(settings.show_graticule);
     assert_eq!(
         settings.active_basemap,
         BasemapSelection::EoxSentinel2Cloudless
@@ -198,7 +198,7 @@ fn gpu_tile_cache_cap_clamps_persists_and_defaults_when_omitted() {
     let loaded = AppSettings::load_or_default(&paths);
     assert_eq!(loaded.gpu_tile_cache_max_mb, None);
     assert_eq!(loaded.stac, StacSettings::default());
-    assert!(loaded.show_graticule);
+    assert!(!loaded.show_graticule);
     assert_eq!(loaded.disk_cache_max_mb, DEFAULT_DISK_CACHE_MAX_MB);
     assert_eq!(loaded.disk_cache_max_mb, 2048);
 }

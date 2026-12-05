@@ -11,6 +11,7 @@ use veldmap_core::geo::Camera;
 use crate::basemap::BasemapStatusSnapshot;
 use crate::format::{self, format_bytes};
 use crate::layers::{BandChannelSample, BandMathReadout, CursorReadout, CursorReadoutValue};
+use crate::storage::settings::BasemapSelection;
 
 use super::theme;
 use super::widgets::{compact_button, section_header, small_mono};
@@ -19,13 +20,17 @@ use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 const STATUS_MONO_PT: f32 = 10.5;
 const NETWORK_POPOVER_WIDTH_PT: f32 = 248.0;
 const CREDITS_POPOVER_WIDTH_PT: f32 = 320.0;
+const BASEMAP_POPOVER_WIDTH_PT: f32 = 276.0;
 
-/// User intent emitted by the bottom GIS status bar (unified Network pill).
+/// User intent emitted by the bottom GIS status bar (unified Network pill and
+/// collapsed-Layers basemap switcher).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusBarAction {
     SetOfflineMode(bool),
     SetAutoStreamPaused(bool),
     RetryLive,
+    SelectBasemap(BasemapSelection),
+    ConfigureCustomXyz,
 }
 
 /// Unified breakdown of all active remote/HTTP operations across VeldMap for
@@ -61,6 +66,9 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) auto_stream_paused: bool,
     pub(crate) received_bytes: u64,
     pub(crate) network_activity: NetworkActivityBreakdown,
+    pub(crate) layers_open: bool,
+    pub(crate) active_basemap: BasemapSelection,
+    pub(crate) custom_xyz_configured: bool,
     pub(crate) active_basemap_live: bool,
     pub(crate) basemap_status: &'a BasemapStatusSnapshot,
     pub(crate) basemap_attribution: Option<&'a str>,
@@ -572,6 +580,71 @@ fn upward_bottom_right_anchor(
     egui::pos2(right_x, anchor_bottom_y)
 }
 
+fn show_collapsed_basemap_popover(
+    ui: &mut egui::Ui,
+    inputs: StatusBarInputs<'_>,
+) -> Option<StatusBarAction> {
+    if inputs.layers_open {
+        return None;
+    }
+    let mut emitted = None;
+    let trigger_label = format!("Base: {} ▾", inputs.active_basemap.status_bar_label());
+    let btn_resp = ui
+        .add(
+            egui::Button::new(
+                egui::RichText::new(trigger_label)
+                    .small()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .small()
+            .frame_when_inactive(false),
+        )
+        .on_hover_text(format!(
+            "Active basemap: {}\nClick to switch basemap",
+            inputs.active_basemap.tooltip()
+        ));
+    let content_rect = ui.ctx().content_rect();
+    let popup_w = BASEMAP_POPOVER_WIDTH_PT.min((content_rect.width() - 16.0).max(200.0));
+    let anchor =
+        upward_bottom_right_anchor(content_rect, btn_resp.rect, popup_w, inputs.timeline_rect);
+
+    egui::Popup::from_toggle_button_response(&btn_resp)
+        .id(egui::Id::unique("status_bar_basemap_popover"))
+        .anchor(egui::PopupAnchor::Position(anchor))
+        .align(egui::RectAlign::TOP_END)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::POPUP_MENU_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .width(popup_w)
+        .show(|ui| {
+            section_header(ui, "MAP BASE");
+            ui.separator();
+            for option in BasemapSelection::ALL {
+                let active = option == inputs.active_basemap;
+                if ui
+                    .selectable_label(active, option.label())
+                    .on_hover_text(option.tooltip())
+                    .clicked()
+                    && !active
+                {
+                    emitted = Some(
+                        if option == BasemapSelection::CustomXyz && !inputs.custom_xyz_configured {
+                            StatusBarAction::ConfigureCustomXyz
+                        } else {
+                            StatusBarAction::SelectBasemap(option)
+                        },
+                    );
+                    ui.close();
+                }
+            }
+        });
+    emitted
+}
+
 fn show_credits_popover(
     ui: &mut egui::Ui,
     attribution: Option<&str>,
@@ -654,14 +727,28 @@ fn show_unified_network_pill(
     };
 
     if inputs.offline_locked {
-        ui.add_enabled(
-            false,
-            egui::Button::selectable(true, egui::RichText::new(pill_label).small().color(pill_color))
-                .small(),
-        )
-        .on_disabled_hover_text(
-            "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
-        );
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied_const(
+                240, 185, 85, 42,
+            ))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied_const(248, 200, 102, 180),
+            ))
+            .corner_radius(theme::RADIUS_CONTROL)
+            .inner_margin(egui::Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(pill_label)
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 228, 156)),
+                );
+            })
+            .response
+            .on_hover_text(
+                "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
+            );
         return None;
     }
 
@@ -806,10 +893,17 @@ pub(crate) fn show_status_bar(
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let emitted = show_unified_network_pill(ui, inputs);
+                        let mut emitted = show_unified_network_pill(ui, inputs);
 
                         ui.separator();
                         show_credits_popover(ui, inputs.basemap_attribution, inputs.timeline_rect);
+
+                        if !inputs.layers_open {
+                            ui.separator();
+                            if let Some(base_act) = show_collapsed_basemap_popover(ui, inputs) {
+                                emitted = Some(base_act);
+                            }
+                        }
 
                         if let Some(endpoint) = inputs.dev_remote_endpoint {
                             ui.separator();
@@ -821,8 +915,9 @@ pub(crate) fn show_status_bar(
 
                         if let Some(notice) = inputs.status_notice {
                             ui.separator();
+                            let max_w = (ui.ctx().content_rect().width() * 0.22).clamp(120.0, 260.0);
                             ui.scope(|ui| {
-                                ui.set_max_width(260.0);
+                                ui.set_max_width(max_w);
                                 ui.add(
                                     egui::Label::new(small_mono(notice).color(BADGE_RECIPE_COLOR))
                                         .truncate(),

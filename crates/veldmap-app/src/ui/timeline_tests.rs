@@ -169,7 +169,8 @@ fn provenance_pill_handles_coarse_tile_limit_cloud_free_no_clear_and_submetre() 
 
     let cm_id = LayerId::from_raw_for_test(1);
 
-    // 1. GSD-limited too_coarse emits accurate message + [Zoom in] CTA.
+    // 1. GSD-limited `too_coarse` hides the top-left Provenance Pill cleanly so
+    //    it never duplicates the Timeline / Layer `[Zoom in]` prompt.
     let coarse = vec![sample_catalog_layer(
         cm_id,
         CatalogMosaicLens::analytical("ndvi"),
@@ -178,40 +179,31 @@ fn provenance_pill_handles_coarse_tile_limit_cloud_free_no_clear_and_submetre() 
         false,
         CatalogMosaicCompareMode::Single,
     )];
-    let msg_coarse = format_provenance_pill(400.0, &coarse).expect("coarse pill");
-    assert_eq!(
-        msg_coarse.primary,
-        "Zoom in closer to stream 10 m Sentinel-2"
-    );
-    assert!(msg_coarse.is_warn);
-    assert_eq!(
-        msg_coarse.inline_action,
-        Some((
-            "Zoom in".to_owned(),
-            ProvenancePillAction::ZoomInToLayer(cm_id)
-        ))
+    assert!(
+        format_provenance_pill(400.0, &coarse).is_none(),
+        "top-left Provenance Pill must stay hidden while CatalogMosaic is too_coarse"
     );
 
-    // 2. Tile-count-limited too_coarse (viewport_mpp already <= required_mpp!)
-    //    must state "(too many tiles in view)" without contradicting GSD.
+    // 2. Tile-count-limited `too_coarse` and `DemMosaic` `too_coarse` also stay
+    //    hidden on the top-left Provenance Pill to keep at most one `[Zoom in]` CTA.
     let mut tile_limited = coarse.clone();
     if let LayerSummaryKind::CatalogMosaic(cm) = &mut tile_limited[0].kind {
         cm.viewport_mpp = 34.0;
         cm.visible_mgrs_count = 12;
         cm.max_tiles = 9;
     }
-    let msg_tiles = format_provenance_pill(34.0, &tile_limited).expect("tile-limited pill");
-    assert_eq!(
-        msg_tiles.primary,
-        "Zoom in closer to load 10 m Sentinel-2 (too many tiles in view)"
+    assert!(
+        format_provenance_pill(34.0, &tile_limited).is_none(),
+        "tile-limited too_coarse CatalogMosaic must not emit a duplicate top-left Provenance Pill"
     );
-    assert!(!msg_tiles.tooltip.contains("Zoom in to ≤150"));
-    assert_eq!(
-        msg_tiles.inline_action,
-        Some((
-            "Zoom in".to_owned(),
-            ProvenancePillAction::ZoomInToLayer(cm_id)
-        ))
+    let mut coarse_dem =
+        crate::ui::test_harness::sample_cop_dem_layer(LayerId::from_raw_for_test(9));
+    if let LayerSummaryKind::DemMosaic(dm) = &mut coarse_dem.kind {
+        dm.too_coarse = true;
+    }
+    assert!(
+        format_provenance_pill(400.0, std::slice::from_ref(&coarse_dem)).is_none(),
+        "too_coarse DemMosaic must not emit a duplicate top-left Provenance Pill"
     );
 
     // 3. Normal SinglePass & CloudFreeComposite formatting.

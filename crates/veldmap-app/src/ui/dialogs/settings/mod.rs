@@ -16,8 +16,7 @@ use eframe::egui;
 
 use crate::storage::DiskCacheStatus;
 use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection, XyzProfile};
-use crate::ui::icons::IconKind;
-use crate::ui::widgets::{icon_button_sized, primary_button};
+use crate::ui::widgets::primary_button;
 use crate::ui::{ERROR_TEXT_COLOR, theme};
 
 use basemap_tab::show_basemap_tab;
@@ -259,8 +258,12 @@ pub(crate) fn show_settings_window(
 
     let mut actions = Vec::new();
     let mut cancel_clicked = false;
+    let scrim = theme::modal_backdrop_scrim(ctx, "settings");
+    if scrim.clicked || theme::modal_escape_pressed(ctx) {
+        cancel_clicked = true;
+    }
 
-    egui::Window::new("Settings")
+    let resp = egui::Window::new("Settings")
         .id(egui::Id::unique("veldmap_settings_modal"))
         .order(egui::Order::Middle)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
@@ -268,39 +271,12 @@ pub(crate) fn show_settings_window(
         .collapsible(false)
         .resizable(false)
         .fixed_size(egui::vec2(win_w, est_total_h))
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(12)),
-        )
+        .frame(theme::modal_card_frame())
         .show(ctx, |ui| {
             ui.set_width(win_w);
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    ui.label(
-                        egui::RichText::new("Settings")
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                },
-                |ui| {
-                    if icon_button_sized(
-                        ui,
-                        IconKind::Close,
-                        22.0,
-                        false,
-                        true,
-                        "Close Settings (Esc)",
-                    )
-                    .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                },
-            );
+            if theme::show_modal_header(ui, "Settings", "Close Settings (Esc)", true) {
+                cancel_clicked = true;
+            }
             ui.add_space(4.0);
 
             let prev_tab = state.active_tab;
@@ -421,6 +397,9 @@ pub(crate) fn show_settings_window(
                 },
             );
         });
+    if let Some(ref r) = resp {
+        theme::raise_modal_layer(ctx, scrim.layer_id, r.response.layer_id);
+    }
 
     if cancel_clicked {
         state.sync_from_settings(settings);
@@ -663,5 +642,145 @@ mod tests {
                 save_rect.right()
             );
         }
+    }
+
+    #[test]
+    fn settings_combobox_reopen_clicks_overlapping_option_and_backdrop_dims_sibling_window() {
+        let settings = AppSettings::default();
+        let disk_status = DiskCacheStatus::default();
+        let mut state = SettingsWindowState::new(&settings);
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut sibling_clicked = false;
+        let mut modal_rect = egui::Rect::NOTHING;
+
+        let render_scene = |ui: &mut egui::Ui,
+                            state: &mut SettingsWindowState,
+                            sibling_clicked: &mut bool,
+                            modal_rect: &mut egui::Rect| {
+            // Sibling floating `Order::Middle` window positioned outside the
+            // centered Settings card (like Point Readout / Band Math Builder).
+            egui::Window::new("Sibling Floating Card")
+                .id(egui::Id::unique("test_sibling_middle_window"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::pos2(36.0, 90.0))
+                .show(ui.ctx(), |ui| {
+                    if ui.button("Sibling Target").clicked() {
+                        *sibling_clicked = true;
+                    }
+                });
+
+            let _ = show_settings_window(ui.ctx(), &settings, &disk_status, false, state);
+            if state.is_open() {
+                let id = egui::Id::unique("veldmap_settings_modal");
+                if let Some(rect) = ui.ctx().memory(|m| m.area_rect(id)) {
+                    *modal_rect = rect;
+                }
+            }
+        };
+
+        // Frame warmup: open sibling window first so it already exists in `Order::Middle`.
+        let _ = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+
+        // 1. Open Settings on Basemaps & Tiles.
+        state.open_tab(&settings, SettingsTab::BasemapsTiles);
+        let settled1 = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        assert!(modal_rect.is_positive(), "Settings modal rect must settle");
+
+        // Open Default Basemap ComboBox and click an option overlapping the modal rect.
+        let initial_label = settings.active_basemap.label();
+        let nasa_label = BasemapSelection::NasaGibsBlueMarble.label();
+        let eox_label = BasemapSelection::EoxSentinel2Cloudless.label();
+
+        let combo_rect1 =
+            crate::ui::test_harness::find_text_rect(&settled1.output.shapes, initial_label)
+                .expect("Default Basemap ComboBox must render");
+        let _ = harness.click_at(combo_rect1.center(), |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let popup1 = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let nasa_rect = crate::ui::test_harness::find_text_rect(&popup1.output.shapes, nasa_label)
+            .expect("NASA Relief option must render in open ComboBox popup");
+        assert!(
+            modal_rect.intersects(nasa_rect),
+            "ComboBox option ({nasa_rect:?}) should overlap Settings modal ({modal_rect:?}) to exercise z-order hit-testing"
+        );
+        let _ = harness.click_at(nasa_rect.center(), |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        assert_eq!(
+            state.draft.active_basemap,
+            BasemapSelection::NasaGibsBlueMarble,
+            "first open ComboBox click must update draft active_basemap"
+        );
+
+        // 2. Close Settings via Cancel.
+        let _ = harness.click_text("Cancel", |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+            Option::<()>::None
+        });
+        assert!(!state.is_open(), "Cancel must close Settings");
+
+        // 3. Reopen Settings on Basemaps & Tiles (triggers egui#8914 if modal is Order::Foreground!).
+        state.open_tab(&settings, SettingsTab::BasemapsTiles);
+        let settled2 = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let combo_rect2 =
+            crate::ui::test_harness::find_text_rect(&settled2.output.shapes, initial_label)
+                .expect("Default Basemap ComboBox must render after reopen");
+        let _ = harness.click_at(combo_rect2.center(), |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let popup2 = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let eox_rect = crate::ui::test_harness::find_text_rect(&popup2.output.shapes, eox_label)
+            .expect("EOX option must render in reopened ComboBox popup");
+        assert!(
+            modal_rect.intersects(eox_rect),
+            "reopened ComboBox option ({eox_rect:?}) should overlap Settings modal ({modal_rect:?})"
+        );
+        let _ = harness.click_at(eox_rect.center(), |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        assert_eq!(
+            state.draft.active_basemap,
+            BasemapSelection::EoxSentinel2Cloudless,
+            "reopened Settings ComboBox click must update draft active_basemap"
+        );
+
+        // 4. Clicking over the sibling `Order::Middle` window outside Settings must hit
+        //    the raised backdrop scrim (closing Settings and NEVER activating the sibling).
+        let after_select = harness.run_two_frames(|ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        let sibling_btn_rect =
+            crate::ui::test_harness::find_text_rect(&after_select.output.shapes, "Sibling Target")
+                .expect("sibling window still painted beneath scrim");
+        assert!(
+            !modal_rect.intersects(sibling_btn_rect),
+            "sibling button must sit outside Settings modal rect"
+        );
+        let _ = harness.click_at(sibling_btn_rect.center(), |ui| {
+            render_scene(ui, &mut state, &mut sibling_clicked, &mut modal_rect);
+        });
+        assert!(
+            !sibling_clicked,
+            "raised Order::Middle backdrop scrim must block clicks to sibling Order::Middle windows"
+        );
+        assert!(
+            !state.is_open(),
+            "clicking the backdrop scrim outside Settings must cancel and close Settings"
+        );
+        assert_eq!(
+            state.draft.active_basemap, settings.active_basemap,
+            "backdrop click cancel must discard unsaved draft changes"
+        );
     }
 }

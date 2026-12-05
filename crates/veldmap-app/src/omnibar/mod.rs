@@ -252,14 +252,18 @@ pub(crate) fn compute_local_suggestions(
         }
         let e = gm.entry;
         let mut sub_parts = Vec::with_capacity(4);
-        if let Some(formatted_alt) = format_gazetteer_alt_names(&e.alt_name, &e.name, trimmed) {
-            sub_parts.push(formatted_alt);
+        let formatted_alt = format_gazetteer_alt_names(&e.alt_name, &e.name, trimmed);
+        let has_alt = formatted_alt.is_some();
+        if let Some(alt) = formatted_alt {
+            sub_parts.push(alt);
         }
         if let Some(cc) = e.country_code_str() {
             sub_parts.push(cc.to_owned());
         }
-        sub_parts.push(e.kind.label().to_owned());
-        sub_parts.push(format::format_lat_lon(e.lat_deg, e.lon_deg));
+        if !has_alt || e.kind != GazetteerKind::City {
+            sub_parts.push(e.kind.label().to_owned());
+        }
+        sub_parts.push(format::format_lat_lon_compact(e.lat_deg, e.lon_deg));
         let max_height_m = match e.kind {
             GazetteerKind::Country | GazetteerKind::Region => None,
             GazetteerKind::City
@@ -302,8 +306,25 @@ fn is_latin_text(s: &str) -> bool {
     has_alpha
 }
 
+fn is_redundant_prefix_alias(alias_lower: &str, primary_lower: &str) -> bool {
+    if alias_lower == primary_lower {
+        return true;
+    }
+    if let Some(rest) = primary_lower.strip_prefix(alias_lower) {
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, ' ' | '-' | '–' | '—' | ',' | '/'));
+    }
+    false
+}
+
 /// Format offline gazetteer alternate names for the Omnibar subtitle:
-/// - Deduplicates aliases and suppresses redundant copies of `primary_name`.
+/// - Deduplicates aliases and suppresses redundant copies or word-prefixes of
+///   `primary_name` (so `"Rostov-on-Don"` shows `"Rostov-na-Donu"` rather than
+///   `"Rostov, Rostov-na-Donu"`).
+/// - Emits at most one concise alias so coordinates (`E`/`W`) stay visible on
+///   standard Omnibar widths.
 /// - When `query` is Latin-script (e.g. `"Zurich"`), suppresses non-Latin
 ///   aliases (such as Cyrillic) and ranks query-matching Latin aliases first.
 /// - When `query` uses a non-Latin script, ranks query-matching aliases first.
@@ -328,7 +349,7 @@ pub(crate) fn format_gazetteer_alt_names(
             continue;
         }
         let lower = trimmed.to_lowercase();
-        if lower == primary_lower || seen.iter().any(|s| s == &lower) {
+        if is_redundant_prefix_alias(&lower, &primary_lower) || seen.iter().any(|s| s == &lower) {
             continue;
         }
         let alias_is_latin = is_latin_text(trimmed);
@@ -350,8 +371,7 @@ pub(crate) fn format_gazetteer_alt_names(
         return None;
     }
     candidates.sort_by_key(|&(rank, idx, _)| (rank, idx));
-    let selected: Vec<&str> = candidates.into_iter().take(2).map(|(_, _, s)| s).collect();
-    Some(selected.join(", "))
+    candidates.into_iter().next().map(|(_, _, s)| s.to_owned())
 }
 
 fn match_text_rank(candidate: &str, needle_lower: &str) -> Option<u8> {

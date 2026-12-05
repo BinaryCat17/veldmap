@@ -41,6 +41,40 @@ fn title_from_remote_url(url: &str) -> String {
 }
 
 impl VeldmapApp {
+    /// Add a seamless worldwide 10 m Sentinel-2 L2A catalog mosaic layer,
+    /// flying to streaming altitude when currently zoomed too far out.
+    /// Returns `true` when session state became dirty and should be persisted.
+    pub(in crate::app) fn add_live_sentinel2(&mut self) -> bool {
+        if !self.scene_clock_user_set && !self.has_temporal_context() {
+            self.scene
+                .restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
+        }
+        match self
+            .scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest::default())
+        {
+            Ok(layer_id) => {
+                let vh = self.viewport.viewport_height_px().max(240.0);
+                let viewport_mpp = self.camera.metres_per_pixel(vh);
+                if self.camera.height_m() > 120_000.0 || viewport_mpp > 150.0 {
+                    self.zoom_in_to_streaming_altitude(Some(layer_id));
+                    self.set_status_notice(
+                        "Added Live Sentinel-2 (10 m) — flying to streaming altitude.".to_owned(),
+                    );
+                } else {
+                    self.set_status_notice(
+                        "Added Live Sentinel-2 (10 m) — streaming imagery.".to_owned(),
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                self.panels.layers.push_error(err);
+                false
+            }
+        }
+    }
+
     pub(in crate::app) fn apply_layer_actions(
         &mut self,
         actions: Vec<LayerUiAction>,
@@ -58,34 +92,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::AddLiveSentinel2 => {
-                    if !self.scene_clock_user_set && !self.has_temporal_context() {
-                        self.scene
-                            .restore_scene_clock(veldmap_core::clock::SceneClock::recent_live());
-                    }
-                    match self
-                        .scene
-                        .open_catalog_mosaic(CatalogMosaicOpenRequest::default())
-                    {
-                        Ok(layer_id) => {
-                            session_dirty = true;
-                            let vh = self.viewport.viewport_height_px().max(240.0);
-                            let viewport_mpp = self.camera.metres_per_pixel(vh);
-                            if self.camera.height_m() > 120_000.0 || viewport_mpp > 150.0 {
-                                self.zoom_in_to_streaming_altitude(Some(layer_id));
-                                self.set_status_notice(
-                                    "Added Live Sentinel-2 (10 m) — flying to streaming altitude."
-                                        .to_owned(),
-                                );
-                            } else {
-                                self.set_status_notice(
-                                    "Added Live Sentinel-2 (10 m) — streaming imagery.".to_owned(),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            self.panels.layers.push_error(err);
-                        }
-                    }
+                    session_dirty |= self.add_live_sentinel2();
                     needs_repaint = true;
                 }
                 LayerUiAction::SetGraticule(show_graticule) => {

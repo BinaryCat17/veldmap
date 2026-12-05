@@ -264,6 +264,7 @@ impl VeldmapApp {
             ViewportEvent::MapClick {
                 point: clicked_pt,
                 screen_pos,
+                explicit_inspect,
             } => {
                 if self.is_pixel_pick_armed() {
                     self.set_pixel_pick_armed(false);
@@ -272,19 +273,27 @@ impl VeldmapApp {
                     }
                     return true;
                 }
-                // Unified non-hijacking click routing: highlights any hit
-                // vector feature (`FeatureRef`) on `VectorManager` (syncing
-                // automatically with Inspector rows) and opens
-                // Click-to-Inspect with pixel + attribute + acquisition-date
-                // provenance and a gated "Plot 1D Time-Series" button.
+                // Plain single-click on bare basemap with zero raster/vector hits
+                // dismisses any open Point Readout without spawning an empty
+                // popover; clicking any visible raster/vector layer OR holding
+                // `Alt+Click` (`explicit_inspect`) opens Point Readout cleanly.
                 let tol_m = self.click_hit_tolerance_m(ctx);
                 let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
-                self.click_inspect_anchor = Some(screen_pos);
-                self.scene
-                    .start_click_inspect(clicked_pt, tol_m, swipe_filter);
-                if let Some(sel) = self.scene.selected_feature() {
+                let opened = self.scene.start_click_inspect_if_hit(
+                    clicked_pt,
+                    tol_m,
+                    swipe_filter,
+                    explicit_inspect,
+                );
+                self.click_inspect_anchor = opened.then_some(screen_pos);
+                if opened && let Some(sel) = self.scene.selected_feature() {
                     self.panels.inspector.table_vector_id = Some(sel.layer_id);
                 }
+                true
+            }
+            ViewportEvent::DoubleClickZoom => {
+                self.scene.clear_click_inspect();
+                self.click_inspect_anchor = None;
                 true
             }
             ViewportEvent::AoiBox { bbox, finished } => {

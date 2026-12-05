@@ -42,23 +42,36 @@ pub(crate) fn show_export_png_window(
         return (None, None);
     }
     let mut action = None;
-    let mut window_open = *open;
+    let mut close_requested = false;
+    let scrim = theme::modal_backdrop_scrim(ctx, "export_png");
+    if scrim.clicked && !inputs.busy {
+        close_requested = true;
+    }
+    if !inputs.busy && theme::modal_escape_pressed(ctx) {
+        close_requested = true;
+    }
+
     let resp = egui::Window::new("Export Cartographic PNG")
         .id(egui::Id::unique("export_png_modal"))
         .order(egui::Order::Middle)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut window_open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .default_width(356.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(12)),
-        )
+        .default_width(368.0)
+        .frame(theme::modal_card_frame())
         .show(ctx, |ui| {
+            ui.set_width(356.0);
+            if theme::show_modal_header(
+                ui,
+                "Export Cartographic PNG",
+                "Close Export PNG (Esc)",
+                !inputs.busy,
+            ) {
+                close_requested = true;
+            }
+            ui.separator();
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label("Layout:");
                 ui.selectable_value(
@@ -174,7 +187,12 @@ pub(crate) fn show_export_png_window(
                 ui.weak(note);
             }
         });
-    *open = window_open;
+    if let Some(ref r) = resp {
+        theme::raise_modal_layer(ctx, scrim.layer_id, r.response.layer_id);
+    }
+    if close_requested && !inputs.busy {
+        *open = false;
+    }
     let rect = resp.map(|r| r.response.rect);
     (action, rect)
 }

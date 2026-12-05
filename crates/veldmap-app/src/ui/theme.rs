@@ -88,6 +88,115 @@ pub(crate) const RADIUS_CARD: f32 = 8.0;
 /// Corner radius (pt) for nested cards & interactive controls.
 pub(crate) const RADIUS_CONTROL: f32 = 5.0;
 
+/// Canonical dimmed backdrop scrim color for blocking modal dialogs.
+pub(crate) const MODAL_BACKDROP_COLOR: egui::Color32 = egui::Color32::from_black_alpha(132);
+
+/// Canonical opaque dark-glass card frame shared by all blocking modal dialogs.
+pub(crate) fn modal_card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(POPUP_MENU_BG)
+        .stroke(egui::Stroke::new(1.0, HAIRLINE_BORDER_STRONG))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::same(14))
+}
+
+/// Result of painting a full-viewport blocking modal backdrop scrim on
+/// `Order::Middle`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModalScrim {
+    /// `true` if the user clicked the dimmed backdrop outside the modal while
+    /// no `ComboBox` / menu popup was open.
+    pub(crate) clicked: bool,
+    /// `Order::Middle` layer ID of the scrim, passed to [`raise_modal_layer`].
+    pub(crate) layer_id: egui::LayerId,
+}
+
+/// Paint a full-viewport dimmed backdrop scrim on `Order::Middle` behind a
+/// blocking `Order::Middle` modal dialog so globe and sibling-window
+/// interactions behind the modal are cleanly blocked.
+///
+/// Always pair with [`raise_modal_layer`] right after rendering the modal
+/// `Window` so the scrim stays strictly above sibling `Order::Middle` windows
+/// (`Point Readout`, `Band Math Builder`, `Feature Properties`), the active
+/// modal stays directly above its scrim, and `Order::Foreground` popups
+/// (`ComboBox` / `Popup`) always render and hit-test strictly above the modal.
+pub(crate) fn modal_backdrop_scrim(ctx: &egui::Context, id_salt: &str) -> ModalScrim {
+    let screen = ctx.content_rect();
+    let resp = egui::Area::new(egui::Id::unique(("modal_backdrop_scrim", id_salt)))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0.0, MODAL_BACKDROP_COLOR);
+            response
+        });
+    let scrim_layer_id = resp.response.layer_id;
+    ctx.move_to_top(scrim_layer_id);
+    ModalScrim {
+        clicked: resp.inner.clicked() && !egui::Popup::is_any_open(ctx),
+        layer_id: scrim_layer_id,
+    }
+}
+
+/// Raise an `Order::Middle` blocking modal strictly above its `Order::Middle`
+/// dimmed backdrop scrim (and both strictly above sibling `Order::Middle`
+/// windows) while leaving `Order::Foreground` popups (`ComboBox`, menus)
+/// architecturally above the modal.
+pub(crate) fn raise_modal_layer(
+    ctx: &egui::Context,
+    scrim_layer_id: egui::LayerId,
+    modal_layer_id: egui::LayerId,
+) {
+    ctx.move_to_top(scrim_layer_id);
+    ctx.move_to_top(modal_layer_id);
+    ctx.set_sublayer(scrim_layer_id, modal_layer_id);
+}
+
+/// Render a uniform blocking-modal header row with bold title on the left and
+/// a flush-right `22 pt` `×` icon close button (omitted when `closable == false`,
+/// e.g. while a background GeoTIFF export is running).
+///
+/// Returns `true` when the `×` close button was clicked.
+pub(crate) fn show_modal_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    close_tooltip: &str,
+    closable: bool,
+) -> bool {
+    let mut close_clicked = false;
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.label(egui::RichText::new(title).strong().color(TEXT_PRIMARY));
+        },
+        |ui| {
+            if closable
+                && crate::ui::widgets::icon_button_sized(
+                    ui,
+                    crate::ui::icons::IconKind::Close,
+                    22.0,
+                    false,
+                    true,
+                    close_tooltip,
+                )
+                .clicked()
+            {
+                close_clicked = true;
+            }
+        },
+    );
+    close_clicked
+}
+
+/// Check whether unmodified `Escape` should dismiss a standalone blocking modal
+/// (yielding to any open `ComboBox` / menu popup).
+pub(crate) fn modal_escape_pressed(ctx: &egui::Context) -> bool {
+    !egui::Popup::is_any_open(ctx)
+        && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Escape))
+}
+
 /// Paint a translucent dark-glass card with an inside-stroked hairline border.
 pub(crate) fn paint_glass_card(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
     painter.rect_filled(rect, radius, GLASS_PANEL_BG);

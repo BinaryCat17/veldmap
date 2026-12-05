@@ -10,10 +10,8 @@ use veldmap_core::clock::{SceneTemporalMode, UtcDate};
 
 use crate::format::{format_resolution, format_source_pixel_size};
 use crate::layers::{
-    CatalogMosaicCompareMode, DiscoveredTick, LayerId, LayerSummary, LayerSummaryKind,
-    TimelineCompareMode,
+    CatalogMosaicCompareMode, DiscoveredTick, LayerSummary, LayerSummaryKind, TimelineCompareMode,
 };
-use crate::ui::layers::catalog_mosaic::{catalog_too_coarse_reason, catalog_too_coarse_tooltip};
 use crate::ui::theme;
 use crate::ui::widgets::{compact_button, floating_pill_frame};
 use crate::ui::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
@@ -21,8 +19,6 @@ use crate::ui::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
 /// Interactive action emitted by the Top-Left **Provenance Pill**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProvenancePillAction {
-    /// Smoothly fly camera down to streaming altitude for a `too_coarse` layer.
-    ZoomInToLayer(LayerId),
     /// Jump `SceneClock` to the nearest discovered clear acquisition pass.
     JumpToDate(UtcDate),
 }
@@ -119,36 +115,12 @@ pub(crate) fn format_provenance_pill(
 
     match &topmost_imagery.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {
-            let lens_label = cm.lens.label();
-            let effective_mpp = if cm.viewport_mpp.is_finite() && cm.viewport_mpp > 0.0 {
-                cm.viewport_mpp
-            } else {
-                viewport_mpp
-            };
             if cm.too_coarse {
-                return Some(ProvenancePillMessage {
-                    primary: catalog_too_coarse_reason(
-                        effective_mpp,
-                        cm.required_mpp,
-                        cm.visible_mgrs_count,
-                        cm.max_tiles,
-                    )
-                    .to_owned(),
-                    lens_badge: None,
-                    scale_hint: None,
-                    is_warn: true,
-                    tooltip: catalog_too_coarse_tooltip(
-                        effective_mpp,
-                        cm.required_mpp,
-                        cm.visible_mgrs_count,
-                        cm.max_tiles,
-                    ),
-                    inline_action: Some((
-                        "Zoom in".to_owned(),
-                        ProvenancePillAction::ZoomInToLayer(topmost_imagery.id),
-                    )),
-                });
+                // Hide the top-left Provenance Pill while `too_coarse` so it
+                // never duplicates the Timeline / Layer card `[Zoom in]` CTA.
+                return None;
             }
+            let lens_label = cm.lens.label();
             let is_comparing =
                 cm.has_clock_comparison && !matches!(cm.compare, CatalogMosaicCompareMode::Single);
             if is_comparing {
@@ -300,27 +272,21 @@ pub(crate) fn format_provenance_pill(
             })
         }
         LayerSummaryKind::DemMosaic(dm) => {
-            let primary = if dm.too_coarse {
-                "Zoom in closer to stream 30 m COP-DEM".to_owned()
-            } else {
-                "30 m COP-DEM GLO-30".to_owned()
-            };
-            let inline_action = dm.too_coarse.then(|| {
-                (
-                    "Zoom in".to_owned(),
-                    ProvenancePillAction::ZoomInToLayer(topmost_imagery.id),
-                )
-            });
+            if dm.too_coarse {
+                // Hide the top-left Provenance Pill while `too_coarse` so it
+                // never duplicates the Layer card `[Zoom in]` prompt.
+                return None;
+            }
             Some(ProvenancePillMessage {
-                primary,
-                lens_badge: (!dm.too_coarse).then(|| dm.relief.mode.label().to_owned()),
+                primary: "30 m COP-DEM GLO-30".to_owned(),
+                lens_badge: Some(dm.relief.mode.label().to_owned()),
                 scale_hint: None,
-                is_warn: dm.too_coarse,
+                is_warn: false,
                 tooltip: format!(
                     "COP-DEM GLO-30 global terrain mosaic ({} open geocells).",
                     dm.open_geocells
                 ),
-                inline_action,
+                inline_action: None,
             })
         }
     }

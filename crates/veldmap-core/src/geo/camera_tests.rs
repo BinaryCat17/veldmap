@@ -622,3 +622,159 @@ fn geodetic_nadir_aim_matches_center_with_zero_mid_latitude_offset() {
         "orbit-to-2m center zoom drifted by {drift_m} m"
     );
 }
+
+#[test]
+fn off_center_zoom_at_preserves_heading_and_cursor_anchor_at_mid_latitude() {
+    for initial_heading in [0.0, 27.5, -132.0] {
+        let mut cam = at(45.0, 39.7, 3_000_000.0);
+        cam.set_heading_deg(initial_heading);
+        let heading_before = cam.heading_deg();
+        assert!((heading_before - initial_heading).abs() < 1e-9);
+
+        let (hold_x, hold_y) = (0.32, -0.18);
+        let aspect = 16.0 / 9.0;
+        let nx = 0.5 + hold_x / aspect;
+        let ny = 0.5 + hold_y;
+        let anchor_before = cam.probe(nx, ny, aspect).expect("anchor hits globe");
+
+        for _ in 0..16 {
+            cam.zoom_at(1.0, hold_x, hold_y);
+            let hdg_err = (cam.heading_deg() - heading_before).abs();
+            assert!(
+                hdg_err < 1e-4,
+                "heading drifted by {hdg_err}° (from {heading_before}° to {}°) during off-center zoom_at",
+                cam.heading_deg()
+            );
+        }
+
+        let anchor_after = cam.probe(nx, ny, aspect).expect("anchor hits after zoom");
+        let slip_m =
+            geodesy::separation(anchor_before, anchor_after).to_radians() * geodesy::SEMI_MAJOR_M;
+        assert!(
+            slip_m < 50.0,
+            "off-center cursor anchor drifted by {slip_m:.2} m over 16 zoom steps"
+        );
+    }
+}
+
+#[test]
+fn off_center_zoom_handles_poles_antimeridian_horizon_limb_and_full_altitude_sweep() {
+    let assert_orthonormal = |cam: &Camera, ctx: &str| {
+        assert!(cam.eye_ecef().is_finite(), "{ctx}: eye must be finite");
+        assert!(
+            cam.at.is_finite() && cam.up.is_finite(),
+            "{ctx}: frame must be finite"
+        );
+        assert!(
+            (cam.at.dot(cam.at) - 1.0).abs() < 1e-9,
+            "{ctx}: |at|^2 != 1"
+        );
+        assert!(
+            (cam.up.dot(cam.up) - 1.0).abs() < 1e-9,
+            "{ctx}: |up|^2 != 1"
+        );
+        assert!(
+            cam.at.dot(cam.up).abs() < 1e-9,
+            "{ctx}: at.dot(up) = {}",
+            cam.at.dot(cam.up)
+        );
+        assert!(
+            cam.heading_deg().is_finite(),
+            "{ctx}: heading must be finite"
+        );
+    };
+
+    // 1. Polar latitudes (`±89.99°`, `±90.0°`): finite-difference Jacobian never crosses
+    //    the pole and keeps the frame strictly finite and orthonormal across zoom in/out.
+    for lat_deg in [89.99, -89.99, 90.0, -90.0] {
+        for height_m in [10_000.0, 2_000_000.0] {
+            let mut cam = at(lat_deg, 25.0, height_m);
+            if lat_deg.abs() < 90.0 {
+                cam.set_heading_deg(35.0);
+            }
+            for step in [1.0, 1.0, 1.0, -1.0, -1.0, -1.0] {
+                cam.zoom_at(step, 0.25, -0.15);
+                assert_orthonormal(
+                    &cam,
+                    &format!("pole lat={lat_deg} h={height_m} step={step}"),
+                );
+            }
+        }
+    }
+
+    // 2. Antimeridian (`±180°`): off-center zoom across the date line preserves heading
+    //    and holds the cursor anchor accurately.
+    let aspect = 16.0 / 9.0;
+    for (lat_deg, lon_deg, hold_x) in [(0.0, 179.95, 0.28), (45.0, -179.95, -0.28)] {
+        let mut cam = at(lat_deg, lon_deg, 2_000_000.0);
+        cam.set_heading_deg(-42.0);
+        let hdg0 = cam.heading_deg();
+        let hold_y = 0.14;
+        let nx = 0.5 + hold_x / aspect;
+        let ny = 0.5 + hold_y;
+        let anchor_before = cam.probe(nx, ny, aspect).expect("antimeridian anchor hit");
+        for _ in 0..12 {
+            cam.zoom_at(1.0, hold_x, hold_y);
+            assert_orthonormal(&cam, "antimeridian zoom");
+            let hdg_err = (cam.heading_deg() - hdg0).abs();
+            assert!(
+                hdg_err < 1e-4,
+                "antimeridian heading drifted {hdg_err}° at ({lat_deg}, {lon_deg})"
+            );
+        }
+        let anchor_after = cam
+            .probe(nx, ny, aspect)
+            .expect("antimeridian anchor after");
+        let slip_m =
+            geodesy::separation(anchor_before, anchor_after).to_radians() * geodesy::SEMI_MAJOR_M;
+        assert!(
+            slip_m < 50.0,
+            "antimeridian cursor anchor drifted {slip_m:.2} m"
+        );
+    }
+
+    // 3. Horizon limb at orbital altitude: cursor right near / past the visible limb.
+    for hold_x in [0.30, 0.34, 0.35, 0.45] {
+        let mut cam = at(45.0, 60.0, 14_000_000.0);
+        cam.set_heading_deg(19.0);
+        let hdg0 = cam.heading_deg();
+        for step in [1.0, 1.0, -1.0, -1.0] {
+            cam.zoom_at(step, hold_x, -0.05);
+            assert_orthonormal(&cam, &format!("horizon limb hold_x={hold_x}"));
+            let hdg_err = (cam.heading_deg() - hdg0).abs();
+            assert!(
+                hdg_err < 1e-4,
+                "horizon limb heading drifted {hdg_err}° at hold_x={hold_x}"
+            );
+        }
+    }
+
+    // 4. Full `14,000 km -> 2 m -> 80,000 km` off-center zoom sweep with non-zero heading.
+    let mut cam = at(45.0, 39.7, 14_000_000.0);
+    cam.set_heading_deg(33.0);
+    let hdg0 = cam.heading_deg();
+    let (hold_x, hold_y) = (0.22, -0.14);
+    for _ in 0..85 {
+        cam.zoom_at(1.0, hold_x, hold_y);
+        assert_orthonormal(&cam, "sweep in");
+        let hdg_err = (cam.heading_deg() - hdg0).abs();
+        assert!(
+            hdg_err < 1e-3,
+            "full sweep in heading drifted {hdg_err}° at h={} m",
+            cam.height_m()
+        );
+    }
+    assert_eq!(cam.height_m(), MIN_HEIGHT_M);
+
+    for _ in 0..95 {
+        cam.zoom_at(-1.0, hold_x, hold_y);
+        assert_orthonormal(&cam, "sweep out");
+        let hdg_err = (cam.heading_deg() - hdg0).abs();
+        assert!(
+            hdg_err < 1e-3,
+            "full sweep out heading drifted {hdg_err}° at h={} m",
+            cam.height_m()
+        );
+    }
+    assert_eq!(cam.height_m(), MAX_HEIGHT_M);
+}

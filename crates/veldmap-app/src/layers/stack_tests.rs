@@ -577,6 +577,25 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
         hover_probe.layer_id, optical_id,
         "hover must fall through Hillshade Multiply drape to optical layer"
     );
+    let all_probes_coarse = resolve_all_layer_probes(&stack, fp.lat, fp.lon, None);
+    let coarse_ids: Vec<LayerId> = all_probes_coarse.iter().map(|p| p.layer_id).collect();
+    assert_eq!(
+        coarse_ids,
+        vec![optical_id],
+        "orbital too_coarse DemMosaic must be skipped by Click-to-Inspect"
+    );
+
+    // Once zoomed in (`too_coarse == false`), Click-to-Inspect reports Terrain Drape
+    // followed by the underlying optical layer.
+    if let crate::layers::layer::LayerKind::DemMosaic(dm) =
+        stack.get_mut(drape_id).unwrap().kind_mut()
+    {
+        let coord =
+            crate::layers::dem_mosaic::GeocellCoord::from_lat_lon(fp.lat, fp.lon).expect("geocell");
+        dm.update_visible_geocells(crate::layers::dem_mosaic::VisibleGeocellQuery::Geocells(
+            vec![coord],
+        ));
+    }
     let all_probes = resolve_all_layer_probes(&stack, fp.lat, fp.lon, None);
     let all_ids: Vec<LayerId> = all_probes.iter().map(|p| p.layer_id).collect();
     assert_eq!(

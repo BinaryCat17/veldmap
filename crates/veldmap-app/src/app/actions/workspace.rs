@@ -339,6 +339,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 TopBarAction::GoToBookmark(bm) => {
+                    self.viewport.cancel_smooth_zoom();
                     self.camera.fly_to_pose(
                         bm.pose.lat_deg,
                         bm.pose.lon_deg,
@@ -386,6 +387,7 @@ impl VeldmapApp {
                         self.omnibar_anchor = Some((loc.lat_deg, loc.lon_deg));
                     }
                     OmnibarTarget::Bookmark(bm) => {
+                        self.viewport.cancel_smooth_zoom();
                         self.camera.fly_to_pose(
                             bm.pose.lat_deg,
                             bm.pose.lon_deg,
@@ -511,6 +513,14 @@ impl VeldmapApp {
             }
             StatusBarAction::RetryLive => {
                 self.scene.retry_live_and_reconcile();
+                true
+            }
+            StatusBarAction::SelectBasemap(selection) => self.apply_active_basemap(selection),
+            StatusBarAction::ConfigureCustomXyz => {
+                self.open_settings_tab(crate::ui::dialogs::settings::SettingsTab::BasemapsTiles);
+                self.panels
+                    .settings
+                    .stage_basemap_selection(crate::storage::settings::BasemapSelection::CustomXyz);
                 true
             }
         }

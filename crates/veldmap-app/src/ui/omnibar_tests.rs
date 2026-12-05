@@ -184,8 +184,9 @@ fn omnibar_one_click_enable_online_search_and_enter_submit_gate_offline() {
     let empty: [OmnibarSuggestion; 0] = [];
     let status = OnlineGeocodeStatus::Idle;
 
-    // 1. Online disabled: popup offers 1-click "Enable Online Search (OSM)" which
-    //    emits EnableOnlineSearchAndSubmit(query) directly!
+    // 1. Online disabled: popup renders a crisp single-line action row
+    //    ("Search worldwide with OpenStreetMap ↗") instead of a multi-line
+    //    gazetteer wall of text, emitting EnableOnlineSearchAndSubmit(query).
     {
         let mut harness = HeadlessUiHarness::desktop();
         let mut state = TopBarState::default();
@@ -201,11 +202,18 @@ fn omnibar_one_click_enable_online_search_and_enter_submit_gate_offline() {
             )
         });
         assert!(
-            output_contains_text(&settled.output.shapes, "7,342 world places"),
-            "empty local match must disclose dynamic offline gazetteer count"
+            output_contains_text(
+                &settled.output.shapes,
+                "Search worldwide with OpenStreetMap ↗"
+            ),
+            "empty local match with geocoder disabled must render crisp single-line OSM search row"
+        );
+        assert!(
+            !output_contains_text(&settled.output.shapes, "Offline gazetteer covers"),
+            "verbose multi-line offline gazetteer wall of text must be replaced"
         );
 
-        let enable_action = harness.click_text("Enable Online Search (OSM)", |ui| {
+        let enable_action = harness.click_text("Search worldwide with OpenStreetMap ↗", |ui| {
             render_top_bar_with_omnibar(
                 ui,
                 VIEWPORT_DESKTOP,
@@ -382,7 +390,7 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                 test_omnibar_inputs(&dup_suggestions, true, false, &status, None),
             )
         });
-        let _ = harness.run_frame(
+        let escape_frame = harness.run_frame(
             vec![egui::Event::Key {
                 key: egui::Key::Escape,
                 physical_key: None,
@@ -400,6 +408,18 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
             },
         );
         assert!(!state.omnibar.popup_open);
+        assert!(
+            state.omnibar.query.is_empty(),
+            "Escape dismissal must clear stale Omnibar query text, got {:?}",
+            state.omnibar.query
+        );
+        assert!(
+            escape_frame
+                .value
+                .iter()
+                .any(|a| matches!(a, TopBarAction::Omnibar(OmnibarAction::Clear))),
+            "Escape dismissal must emit OmnibarAction::Clear"
+        );
     }
 
     // Long 16-row dropdown stays bounded inside narrow 900x700 viewport.
@@ -719,4 +739,135 @@ fn file_menu_displays_new_workspace_shortcut_hints_and_emits_actions() {
         run(ui, &mut state).0.into_iter().next()
     });
     assert!(matches!(clicked, Some(TopBarAction::NewWorkspace)));
+}
+
+#[test]
+fn omnibar_dropdown_expands_cleanly_from_empty_frame1_to_five_rows_on_frame2() {
+    let status = OnlineGeocodeStatus::Idle;
+    let empty: [OmnibarSuggestion; 0] = [];
+    let five_items = vec![
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Rostov-on-Don".to_owned(),
+            subtitle: "Rostov-na-Donu · RU · 47.24° N, 39.71° E".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 47.2357,
+                lon_deg: 39.7015,
+                radius_deg: 0.18,
+                max_height_m: Some(22_000.0),
+                label: "Rostov-on-Don".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Rostov".to_owned(),
+            subtitle: "Rostov Veliky · RU · 57.19° N, 39.41° E".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 57.1914,
+                lon_deg: 39.4139,
+                radius_deg: 0.12,
+                max_height_m: Some(22_000.0),
+                label: "Rostov".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Rostock".to_owned(),
+            subtitle: "DE · City · 54.09° N, 12.14° E".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 54.0924,
+                lon_deg: 12.1400,
+                radius_deg: 0.12,
+                max_height_m: Some(22_000.0),
+                label: "Rostock".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Rosthern".to_owned(),
+            subtitle: "CA · Town · 52.67° N, 106.33° W".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 52.6667,
+                lon_deg: -106.3333,
+                radius_deg: 0.1,
+                max_height_m: Some(22_000.0),
+                label: "Rosthern".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Roscommon".to_owned(),
+            subtitle: "IE · Town · 53.63° N, 8.19° W".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 53.6333,
+                lon_deg: -8.1833,
+                radius_deg: 0.1,
+                max_height_m: Some(22_000.0),
+                label: "Roscommon".to_owned(),
+            },
+        },
+    ];
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = TopBarState::default();
+    state.omnibar.query = "Rostov".to_owned();
+    state.omnibar.popup_open = true;
+
+    // Frame 1: popup opens with 0 suggestions (compact empty height).
+    let _ = harness.run_frame(Vec::new(), |ui| {
+        render_top_bar_with_omnibar(
+            ui,
+            VIEWPORT_DESKTOP,
+            &mut state,
+            test_omnibar_inputs(&empty, false, false, &status, None),
+        )
+    });
+    let frame1_rect = state
+        .omnibar
+        .last_popup_rect
+        .expect("Frame 1 popup rect must exist");
+    assert!(
+        frame1_rect.height() < 120.0,
+        "Frame 1 empty popup should start compact, got {:?}",
+        frame1_rect.size()
+    );
+
+    // Frame 2: 5 suggestions arrive immediately -> dropdown must expand to full
+    // 5-row height (>= 200 pt), NEVER ratcheting down to egui's 64 pt floor,
+    // and both full 2-line "Rostov" rows (including E hemisphere) stay visible!
+    let frame2 = harness.run_frame(Vec::new(), |ui| {
+        render_top_bar_with_omnibar(
+            ui,
+            VIEWPORT_DESKTOP,
+            &mut state,
+            test_omnibar_inputs(&five_items, false, false, &status, None),
+        )
+    });
+    let dropdown_rect = state
+        .omnibar
+        .last_popup_rect
+        .expect("Frame 2 popup rect must exist");
+    assert!(
+        dropdown_rect.height() >= 200.0,
+        "Frame 2 dropdown must expand cleanly for 5 two-line rows (>= 200 pt), got {:.1} pt ({dropdown_rect:?})",
+        dropdown_rect.height()
+    );
+    let sub1 = find_text_rect(
+        &frame2.output.shapes,
+        "Rostov-na-Donu · RU · 47.24° N, 39.71° E",
+    )
+    .expect("first Rostov full subtitle with E must be visible");
+    let sub2 = find_text_rect(
+        &frame2.output.shapes,
+        "Rostov Veliky · RU · 57.19° N, 39.41° E",
+    )
+    .expect("second Rostov full subtitle with E must be visible");
+    assert!(
+        sub1.bottom() <= dropdown_rect.bottom() && sub2.bottom() <= dropdown_rect.bottom(),
+        "both Rostov subtitles ({sub1:?}, {sub2:?}) must fit inside dropdown ({dropdown_rect:?})"
+    );
+    assert!(
+        output_contains_text(&frame2.output.shapes, "Roscommon"),
+        "5th suggestion row must also be visible without premature vertical clipping"
+    );
 }

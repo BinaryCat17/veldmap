@@ -11,8 +11,9 @@ use veldmap_core::expr::DiffSign;
 
 use crate::colormap::ColormapId;
 use crate::format;
-use crate::layers::{LayerId, LayerListEntry};
+use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
 use crate::measure::{MeasureMode, MeasureSummary};
+use crate::storage::settings::BasemapSelection;
 use crate::vectors::{EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerSummary};
 
 use super::hud::swipe::{
@@ -178,11 +179,13 @@ pub(crate) enum ToolRailMode {
     Swipe,
 }
 
-/// Action emitted by the Right-Edge Control Column (Compass + Tool Rail).
+/// Action emitted by the Right-Edge Control Column (Compass + Tool Rail + Zoom).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RightColumnAction {
     ResetNorth,
     SelectTool(ToolRailMode),
+    ZoomIn,
+    ZoomOut,
 }
 
 /// Read-only inputs for [`show_right_control_column`].
@@ -209,13 +212,16 @@ pub(crate) fn show_right_control_column(
     inputs: RightColumnInputs,
 ) -> (Vec<RightColumnAction>, Vec<egui::Rect>) {
     let mut actions = Vec::new();
-    let mut rects = Vec::with_capacity(2);
+    let mut rects = Vec::with_capacity(3);
 
     let col_x = (right_edge_x - SHELL_MARGIN_PT - RIGHT_CONTROL_COLUMN_WIDTH_PT)
         .max(viewport_rect.left() + SHELL_MARGIN_PT);
 
     // 1. North Compass (`40×40`, `y = viewport.top() + 54..94`).
+    //    Gently dim when North-up (`|heading_deg| < 0.5°`) and light up bright
+    //    whenever rotated so click-to-reset-North is immediately obvious.
     let compass_pos = egui::pos2(col_x, viewport_rect.top() + TOP_CHROME_OFFSET_PT);
+    let is_rotated = inputs.heading_deg.abs() >= 0.5;
     let compass_area = egui::Area::new(egui::Id::unique("north_compass_overlay"))
         .order(egui::Order::Background)
         .fixed_pos(compass_pos)
@@ -229,12 +235,15 @@ pub(crate) fn show_right_control_column(
             let painter = ui.painter();
             let center = rect.center();
             let radius = size * 0.5;
+            let bright = is_rotated || response.hovered();
             let bg = if response.hovered() {
                 theme::SURFACE_HOVER
             } else {
                 theme::GLASS_PANEL_BG
             };
-            let border = if response.hovered() {
+            let border = if is_rotated {
+                theme::ACTIVE_BORDER
+            } else if response.hovered() {
                 theme::HAIRLINE_BORDER_STRONG
             } else {
                 theme::HAIRLINE_BORDER
@@ -256,14 +265,30 @@ pub(crate) fn show_right_control_column(
             let left = rot(-3.5, 0.0);
             let right = rot(3.5, 0.0);
 
+            let north_color = if bright {
+                COMPASS_NEEDLE_NORTH
+            } else {
+                COMPASS_NEEDLE_NORTH.gamma_multiply(0.55)
+            };
+            let south_color = if bright {
+                COMPASS_NEEDLE_SOUTH
+            } else {
+                COMPASS_NEEDLE_SOUTH.gamma_multiply(0.45)
+            };
+            let label_color = if bright {
+                egui::Color32::WHITE
+            } else {
+                theme::TEXT_MUTED
+            };
+
             painter.add(egui::Shape::convex_polygon(
                 vec![tip_n, right, left],
-                COMPASS_NEEDLE_NORTH,
+                north_color,
                 egui::Stroke::NONE,
             ));
             painter.add(egui::Shape::convex_polygon(
                 vec![tip_s, left, right],
-                COMPASS_NEEDLE_SOUTH,
+                south_color,
                 egui::Stroke::NONE,
             ));
             painter.text(
@@ -271,7 +296,7 @@ pub(crate) fn show_right_control_column(
                 egui::Align2::CENTER_CENTER,
                 "N",
                 egui::FontId::proportional(9.0),
-                theme::TEXT_PRIMARY,
+                label_color,
             );
 
             let clicked = response.clicked();
@@ -355,9 +380,212 @@ pub(crate) fn show_right_control_column(
                 .response
                 .rect
         });
-    rects.push(rail_area.inner);
+    let rail_rect = rail_area.inner;
+    rects.push(rail_rect);
+
+    // 3. Sleek `+` / `−` Zoom Capsule tucked directly below the Tool Rail.
+    let zoom_pos = egui::pos2(col_x, rail_rect.bottom() + 8.0);
+    let zoom_area = egui::Area::new(egui::Id::unique("floating_zoom_controls"))
+        .order(egui::Order::Background)
+        .fixed_pos(zoom_pos)
+        .constrain_to(viewport_rect)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(theme::GLASS_PANEL_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if icon_button_sized(
+                            ui,
+                            IconKind::Plus,
+                            32.0,
+                            false,
+                            true,
+                            "Zoom in 2× (+ / Double-click)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(RightColumnAction::ZoomIn);
+                        }
+                        if icon_button_sized(
+                            ui,
+                            IconKind::Minus,
+                            32.0,
+                            false,
+                            true,
+                            "Zoom out 2× (− / Shift+Double-click)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(RightColumnAction::ZoomOut);
+                        }
+                    });
+                })
+                .response
+                .rect
+        });
+    rects.push(zoom_area.inner);
 
     (actions, rects)
+}
+
+/// Camera altitude threshold (400 km) below which the bundled low-res Blue
+/// Marble basemap prompts the user with 1-click high-resolution options.
+pub(crate) const LOW_ALT_BLUE_MARBLE_THRESHOLD_M: f64 = 400_000.0;
+
+/// Return `true` when at least one visible imagery layer (or non-drape raster
+/// whose footprint overlaps the current viewport) covers the active view.
+pub(crate) fn any_imagery_layer_covers_viewport(
+    layers: &[LayerSummary],
+    has_visible_xyz_overlay: bool,
+    camera_center: (f64, f64),
+    viewport_half_span_deg: f64,
+) -> bool {
+    if has_visible_xyz_overlay {
+        return true;
+    }
+    let span = if viewport_half_span_deg.is_finite() && viewport_half_span_deg > 0.0 {
+        viewport_half_span_deg
+    } else {
+        5.0
+    };
+    layers.iter().any(|layer| {
+        if !layer.visible || layer.is_terrain_drape() {
+            return false;
+        }
+        match &layer.kind {
+            LayerSummaryKind::CatalogMosaic(_) | LayerSummaryKind::DemMosaic(_) => true,
+            LayerSummaryKind::SingleRaster(_)
+            | LayerSummaryKind::BandMath(_)
+            | LayerSummaryKind::Timeline(_) => match layer.footprint {
+                Some(fp) => {
+                    let dlat = camera_center.0 - fp.lat;
+                    let dlon = (camera_center.1 - fp.lon + 540.0).rem_euclid(360.0) - 180.0;
+                    let cos_lat = ((camera_center.0 + fp.lat) * 0.5)
+                        .to_radians()
+                        .cos()
+                        .abs()
+                        .max(0.1);
+                    dlat.hypot(dlon * cos_lat) <= fp.radius_deg.max(0.01) + span
+                }
+                None => true,
+            },
+        }
+    })
+}
+
+/// Pure visibility predicate for the contextual low-altitude Blue Marble banner.
+pub(crate) fn should_show_low_alt_basemap_banner(
+    active_basemap: BasemapSelection,
+    camera_height_m: f64,
+    has_visible_imagery_layer: bool,
+    offline_mode: bool,
+    dismissed: bool,
+) -> bool {
+    !dismissed
+        && !offline_mode
+        && active_basemap == BasemapSelection::BundledBlueMarble
+        && camera_height_m.is_finite()
+        && camera_height_m < LOW_ALT_BLUE_MARBLE_THRESHOLD_M
+        && !has_visible_imagery_layer
+}
+
+/// Action emitted by [`show_low_alt_basemap_banner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LowAltBasemapBannerAction {
+    StreamLiveSentinel2,
+    SelectBasemap(BasemapSelection),
+    Dismiss,
+}
+
+/// Render ONE slim, dismissible top-center dark-glass banner when zoomed below
+/// 400 km over bare bundled Blue Marble offering 1-click high-res imagery
+/// switches (`Stream Live Sentinel-2 (10 m)`, `EOX (Non-Comm.)`, `NASA Relief`).
+///
+/// Suppressed automatically whenever `mode_pill_rect.is_some()` (Compare Bar,
+/// Measure, Draw/Edit, or DrawAoiBox active) so top-center chrome never stacks
+/// or collides with Swipe badges / Provenance Pill.
+pub(crate) fn show_low_alt_basemap_banner(
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    safe_rect: egui::Rect,
+    mode_pill_rect: Option<egui::Rect>,
+) -> (Option<LowAltBasemapBannerAction>, Option<egui::Rect>) {
+    if mode_pill_rect.is_some() {
+        return (None, None);
+    }
+    let mut action = None;
+    let anchor_y = viewport_rect.top() + TOP_CHROME_OFFSET_PT;
+    let anchor = egui::pos2(safe_rect.center().x, anchor_y);
+    let max_w = (safe_rect.width() - 20.0).clamp(260.0, 680.0);
+
+    let area_resp = egui::Area::new(egui::Id::unique("low_alt_basemap_onboarding_banner"))
+        .order(egui::Order::Background)
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(anchor)
+        .constrain_to(viewport_rect)
+        .interactable(true)
+        .show(ctx, |ui| {
+            floating_pill_frame()
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new("Low-res offline basemap")
+                                .small()
+                                .strong()
+                                .color(WARN_TEXT_COLOR),
+                        );
+                        ui.label(egui::RichText::new("·").small().color(theme::TEXT_MUTED));
+                        if pill_primary_button(ui, "Stream Live Sentinel-2 (10 m)")
+                            .on_hover_text(
+                                "Add seamless worldwide 10 m Sentinel-2 L2A mosaic (True Color, NDVI, NDWI, NBR)",
+                            )
+                            .clicked()
+                        {
+                            action = Some(LowAltBasemapBannerAction::StreamLiveSentinel2);
+                        }
+                        if pill_button(ui, "EOX (Non-Comm.)")
+                            .on_hover_text(BasemapSelection::EoxSentinel2Cloudless.tooltip())
+                            .clicked()
+                        {
+                            action = Some(LowAltBasemapBannerAction::SelectBasemap(
+                                BasemapSelection::EoxSentinel2Cloudless,
+                            ));
+                        }
+                        if pill_button(ui, "NASA Relief")
+                            .on_hover_text(BasemapSelection::NasaGibsBlueMarble.tooltip())
+                            .clicked()
+                        {
+                            action = Some(LowAltBasemapBannerAction::SelectBasemap(
+                                BasemapSelection::NasaGibsBlueMarble,
+                            ));
+                        }
+                        if icon_button_sized(
+                            ui,
+                            IconKind::Close,
+                            20.0,
+                            false,
+                            true,
+                            "Dismiss for this session",
+                        )
+                        .clicked()
+                        {
+                            action = Some(LowAltBasemapBannerAction::Dismiss);
+                        }
+                    });
+                })
+                .response
+                .rect
+        });
+
+    (action, Some(area_resp.inner))
 }
 
 /// Action emitted by the unified Measure Mode Pill (replacing legacy
@@ -1435,7 +1663,7 @@ mod tests {
                     },
                 )
             });
-            assert_eq!(col.value.1.len(), 2);
+            assert_eq!(col.value.1.len(), 3);
             for rect in &col.value.1 {
                 assert_finite_panel_rect(*rect, viewport);
             }
@@ -1798,5 +2026,179 @@ mod tests {
                 "mode {idx}: Compare Bar buttons shifted sideways: swipe=({base_swipe:?} -> {swipe_r:?}), fade=({base_fade:?} -> {fade_r:?}), diff=({base_diff:?} -> {diff_r:?}), done=({base_done:?} -> {done_r:?})"
             );
         }
+    }
+
+    #[test]
+    fn right_control_column_zoom_buttons_emit_zoom_in_and_zoom_out() {
+        let mut harness = HeadlessUiHarness::desktop();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+        let inputs = RightColumnInputs {
+            heading_deg: 0.0,
+            active_tool: ToolRailMode::Select,
+            swipe_enabled: true,
+            has_unsaved_edits: false,
+        };
+        let settled = harness
+            .run_two_frames(|ui| show_right_control_column(ui.ctx(), vp, vp.right(), inputs));
+        assert_eq!(settled.value.1.len(), 3);
+        let zoom_capsule = settled.value.1[2];
+        assert_finite_panel_rect(zoom_capsule, VIEWPORT_DESKTOP);
+
+        // Top half of zoom capsule is `+` (ZoomIn); bottom half is `−` (ZoomOut).
+        let plus_pos = egui::pos2(
+            zoom_capsule.center().x,
+            zoom_capsule.top() + zoom_capsule.height() * 0.25,
+        );
+        let minus_pos = egui::pos2(
+            zoom_capsule.center().x,
+            zoom_capsule.top() + zoom_capsule.height() * 0.75,
+        );
+
+        let zoom_in = harness.click_at(plus_pos, |ui| {
+            show_right_control_column(ui.ctx(), vp, vp.right(), inputs)
+        });
+        assert_eq!(zoom_in.1.value.0, vec![RightColumnAction::ZoomIn]);
+
+        let zoom_out = harness.click_at(minus_pos, |ui| {
+            show_right_control_column(ui.ctx(), vp, vp.right(), inputs)
+        });
+        assert_eq!(zoom_out.1.value.0, vec![RightColumnAction::ZoomOut]);
+    }
+
+    #[test]
+    fn low_alt_blue_marble_banner_visibility_and_actions() {
+        // Pure visibility predicate: shown ONLY on BundledBlueMarble < 400 km,
+        // online, zero covering imagery layers, and not dismissed.
+        assert!(should_show_low_alt_basemap_banner(
+            BasemapSelection::BundledBlueMarble,
+            399_999.0,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::BundledBlueMarble,
+            400_000.0,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::EoxSentinel2Cloudless,
+            100_000.0,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::NasaGibsBlueMarble,
+            100_000.0,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::BundledBlueMarble,
+            100_000.0,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::BundledBlueMarble,
+            100_000.0,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_show_low_alt_basemap_banner(
+            BasemapSelection::BundledBlueMarble,
+            100_000.0,
+            false,
+            false,
+            true,
+        ));
+
+        // Footprint coverage helper: visible XYZ overlay covers viewport; hidden or distant local layer does not.
+        assert!(any_imagery_layer_covers_viewport(
+            &[],
+            true,
+            (45.0, 10.0),
+            1.0
+        ));
+        assert!(!any_imagery_layer_covers_viewport(
+            &[],
+            false,
+            (45.0, 10.0),
+            1.0
+        ));
+
+        // Headless UI interaction: clicking each CTA emits the exact expected action.
+        let mut harness = HeadlessUiHarness::desktop();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+        let safe = SafeViewportInsets {
+            left: 294.0,
+            right: 58.0,
+            top: TOP_CHROME_OFFSET_PT,
+            bottom: 0.0,
+        }
+        .safe_rect(vp);
+
+        let settled =
+            harness.run_two_frames(|ui| show_low_alt_basemap_banner(ui.ctx(), vp, safe, None));
+        let banner_rect = settled
+            .value
+            .1
+            .expect("low-alt basemap banner must return a rect when mode_pill_rect is None");
+        assert_finite_panel_rect(banner_rect, VIEWPORT_DESKTOP);
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Low-res offline basemap"
+        ));
+
+        // When any top-center Mode Pill is active, the banner is suppressed completely.
+        let mode_pill = egui::Rect::from_min_max(egui::pos2(500.0, 54.0), egui::pos2(900.0, 88.0));
+        let suppressed = harness
+            .run_two_frames(|ui| show_low_alt_basemap_banner(ui.ctx(), vp, safe, Some(mode_pill)));
+        assert_eq!(suppressed.value, (None, None));
+        assert!(
+            !output_contains_text(&suppressed.output.shapes, "Low-res offline basemap"),
+            "low-alt basemap banner must not render while a Mode Pill is active"
+        );
+
+        let s2_act = harness.click_text("Stream Live Sentinel-2 (10 m)", |ui| {
+            show_low_alt_basemap_banner(ui.ctx(), vp, safe, None).0
+        });
+        assert_eq!(s2_act, Some(LowAltBasemapBannerAction::StreamLiveSentinel2));
+
+        let eox_act = harness.click_text("EOX (Non-Comm.)", |ui| {
+            show_low_alt_basemap_banner(ui.ctx(), vp, safe, None).0
+        });
+        assert_eq!(
+            eox_act,
+            Some(LowAltBasemapBannerAction::SelectBasemap(
+                BasemapSelection::EoxSentinel2Cloudless
+            ))
+        );
+
+        let relief_act = harness.click_text("NASA Relief", |ui| {
+            show_low_alt_basemap_banner(ui.ctx(), vp, safe, None).0
+        });
+        assert_eq!(
+            relief_act,
+            Some(LowAltBasemapBannerAction::SelectBasemap(
+                BasemapSelection::NasaGibsBlueMarble
+            ))
+        );
+
+        // Clicking dismiss `×` button on the far right of the banner emits Dismiss.
+        let close_pos = egui::pos2(banner_rect.right() - 16.0, banner_rect.center().y);
+        let dismiss_act = harness.click_at(close_pos, |ui| {
+            show_low_alt_basemap_banner(ui.ctx(), vp, safe, None).0
+        });
+        assert_eq!(
+            dismiss_act.1.value,
+            Some(LowAltBasemapBannerAction::Dismiss)
+        );
     }
 }

@@ -194,28 +194,38 @@ pub(crate) fn show_export_geotiff_modal(
         return action;
     }
 
-    let mut is_open = state.open;
     let is_running = inputs.progress.is_some();
+    let mut close_requested = false;
+    let scrim = theme::modal_backdrop_scrim(ctx, "export_geotiff");
+    if scrim.clicked && !is_running {
+        close_requested = true;
+    }
+    if !is_running && theme::modal_escape_pressed(ctx) {
+        close_requested = true;
+    }
 
-    let mut win = egui::Window::new("Export Float32 GeoTIFF")
+    let resp = egui::Window::new("Export Float32 GeoTIFF")
         .id(egui::Id::unique("export_geotiff_modal"))
         .order(egui::Order::Middle)
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .default_width(430.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(12)),
-        );
-    if !is_running {
-        win = win.open(&mut is_open);
-    }
-    win.show(ctx, |ui| {
-        ui.weak(
+        .frame(theme::modal_card_frame())
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            if theme::show_modal_header(
+                ui,
+                "Export Float32 GeoTIFF",
+                "Close Export GeoTIFF (Esc)",
+                !is_running,
+            ) {
+                close_requested = true;
+            }
+            ui.separator();
+            ui.add_space(2.0);
+            ui.weak(
             "Exports a 1-band IEEE-754 Float32 GeoTIFF (GDAL_NODATA = nan) preserving CRS provenance and QA/NoData masks.",
         );
         ui.add_space(6.0);
@@ -448,8 +458,13 @@ pub(crate) fn show_export_geotiff_modal(
             }
         });
     });
+    if let Some(ref r) = resp {
+        theme::raise_modal_layer(ctx, scrim.layer_id, r.response.layer_id);
+    }
 
-    state.open = is_open;
+    if close_requested && !is_running {
+        state.open = false;
+    }
     action
 }
 

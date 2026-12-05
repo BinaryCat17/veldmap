@@ -4,7 +4,7 @@
 //! 1. **Imagery & Terrain**: `Live Sentinel-2 (10 m)`, `Global Terrain (COP-DEM 30 m)`,
 //!    `Search Satellite Archive (STAC)…`, `Tile Service (XYZ/TMS)…`
 //! 2. **Files & URLs**: `Open Local File(s)…`, `Open Dated Folder…`, `Open URL or Path…`
-//! 3. **Create & Analyze**: `Draw Polygon / AOI`, `Band Math & CHM Builder…`
+//! 3. **Create & Analyze**: `Draw Polygon / AOI`, `Band Math & Canopy Height (CHM)…`
 
 use eframe::egui;
 
@@ -133,8 +133,10 @@ pub(super) fn show_add_layer_menu(
             ui.close();
         }
         if ui
-            .button("Band Math & CHM Builder…")
-            .on_hover_text("Compute spectral indices, custom Band Math, or Canopy Height (DSM − DEM)")
+            .button("Band Math & Canopy Height (CHM)…")
+            .on_hover_text(
+                "Compute spectral indices, custom Band Math, or Canopy Height (CHM = DSM − DEM)",
+            )
             .clicked()
         {
             actions.push(LayerUiAction::OpenDataTool(DataToolKind::BandMathBuilder));

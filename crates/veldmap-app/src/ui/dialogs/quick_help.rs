@@ -7,11 +7,8 @@
 
 use eframe::egui;
 
-use crate::ui::icons::IconKind;
 use crate::ui::theme;
-use crate::ui::widgets::{
-    elevated_card_frame, icon_button_sized, primary_button, segmented_control, small_mono,
-};
+use crate::ui::widgets::{elevated_card_frame, primary_button, segmented_control, small_mono};
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,48 +35,31 @@ pub(crate) fn show_quick_help_window(
     let mut close_clicked = false;
 
     let modal = egui::Modal::new(egui::Id::unique("quick_help_modal"))
-        .backdrop_color(egui::Color32::from_black_alpha(130))
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::POPUP_MENU_BG)
-                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
-                .corner_radius(theme::RADIUS_CARD)
-                .inner_margin(egui::Margin::same(14)),
-        );
+        .backdrop_color(theme::MODAL_BACKDROP_COLOR)
+        .frame(theme::modal_card_frame());
 
     let resp = modal.show(ctx, |ui| {
         ui.set_width(470.0);
 
-        egui::Sides::new().shrink_left().show(
+        if theme::show_modal_header(
             ui,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        BADGE_RECIPE_COLOR,
-                        egui::RichText::new(veldmap_core::APP_NAME).strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("Quick-Start & Shortcuts · GPU: {adapter_label}"))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-            },
-            |ui| {
-                if icon_button_sized(
-                    ui,
-                    IconKind::Close,
-                    22.0,
-                    false,
-                    true,
-                    "Close Quick-Start & Shortcuts (Esc)",
-                )
-                .clicked()
-                {
-                    close_clicked = true;
-                }
-            },
-        );
+            "Quick-Start & Shortcuts",
+            "Close Quick-Start & Shortcuts (Esc)",
+            true,
+        ) {
+            close_clicked = true;
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                BADGE_RECIPE_COLOR,
+                egui::RichText::new(veldmap_core::APP_NAME).small().strong(),
+            );
+            ui.label(
+                egui::RichText::new(format!("· GPU: {adapter_label}"))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        });
         ui.add_space(6.0);
 
         elevated_card_frame().show(ui, |ui| {
@@ -158,9 +138,9 @@ pub(crate) fn show_quick_help_window(
                             ("Left-drag", "Pan / orbit globe"),
                             ("Right-drag / Shift+drag / Q, E", "Rotate heading"),
                             ("WASD / Arrow keys", "Smooth keyboard pan"),
-                            ("Scroll / + / -", "Zoom in / out"),
+                            ("Scroll / + / - / Double-click", "Zoom in / out (Shift+Double-click zooms out)"),
                             ("N", "Reset heading to North"),
-                            ("Click globe", "Exact Pixel Inspect & highlight vector feature"),
+                            ("Click globe", "Inspect raster / vector at point (Alt+Click on basemap)"),
                             ("Right-click globe", "Copy DD / DMS / MGRS coordinates"),
                             ("Ctrl/Cmd + Shift + C", "Quick-copy cursor or center coordinates"),
                             ("Enter / Double-click (Edit)", "Finish polygon or line sketch"),

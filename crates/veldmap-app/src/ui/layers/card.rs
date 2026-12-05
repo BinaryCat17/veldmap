@@ -217,7 +217,9 @@ fn show_local_lens_selector(
                 ui.separator();
                 if ui
                     .button("Custom Band Math…")
-                    .on_hover_text("Open Band Math & CHM Builder for custom expressions")
+                    .on_hover_text(
+                        "Open Band Math & Canopy Height (CHM) Builder for custom expressions",
+                    )
                     .clicked()
                 {
                     actions.push(LayerUiAction::OpenDataTool(DataToolKind::BandMathBuilder));
@@ -453,6 +455,7 @@ fn show_raster_header_row(
 fn show_raster_status_and_inline_controls(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
+    suppress_zoom_in_cta: bool,
     actions: &mut Vec<LayerUiAction>,
 ) {
     let id = layer.id;
@@ -469,7 +472,7 @@ fn show_raster_status_and_inline_controls(
             } else {
                 theme::TEXT_MUTED
             };
-            if cm.too_coarse {
+            if cm.too_coarse && !suppress_zoom_in_cta {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add(
@@ -543,7 +546,7 @@ fn show_raster_status_and_inline_controls(
             } else {
                 theme::TEXT_MUTED
             };
-            if dm.too_coarse {
+            if dm.too_coarse && !suppress_zoom_in_cta {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add(
@@ -792,13 +795,14 @@ pub(super) fn show_raster_card(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
     has_non_drape_above: bool,
+    suppress_zoom_in_cta: bool,
     actions: &mut Vec<LayerUiAction>,
 ) {
     ui.push_id(("unified_raster_card", layer.id), |ui| {
         elevated_card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             show_raster_header_row(ui, layer, has_non_drape_above, actions);
-            show_raster_status_and_inline_controls(ui, layer, actions);
+            show_raster_status_and_inline_controls(ui, layer, suppress_zoom_in_cta, actions);
 
             egui::CollapsingHeader::new(egui::RichText::new("Style").small())
                 .id_salt(("layer_style", layer.id))

@@ -942,12 +942,12 @@ fn edit_vector_three_clicks_and_double_click_on_new_fourth_vertex_commits_four_v
 #[test]
 fn bracket_and_alt_arrow_shortcuts_emit_timeline_step_without_panning_globe() {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
-    let vp = ViewportInteraction::default();
+    let mut vp = ViewportInteraction::default();
 
-    let dispatch = |key: egui::Key,
-                    modifiers: egui::Modifiers,
-                    timeline_active: bool,
-                    editing_pre_a: bool|
+    let mut dispatch = |key: egui::Key,
+                        modifiers: egui::Modifiers,
+                        timeline_active: bool,
+                        editing_pre_a: bool|
      -> (Option<TimelineAction>, bool, Camera) {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::fonts::build_font_definitions());
@@ -1237,5 +1237,272 @@ fn desktop_file_shortcuts_route_ctrl_o_s_q_and_respect_focus_and_blocking_modals
     assert_eq!(
         resolve_ctrl_s_save_target(true, Some(vec_id), true, false, false),
         CtrlSSaveTarget::ActiveVectorSaveAs(vec_id)
+    );
+}
+
+#[test]
+fn scroll_velocity_clamp_smooth_zoom_easing_double_click_and_alt_click() {
+    // 1. Extreme scroll burst clamps cleanly to `MAX_SCROLL_STEPS_PER_FRAME` so
+    //    altitude never teleports across orders of magnitude in a single frame.
+    let clamped_in = zoom_steps_from_input(2000.0, 1.0);
+    let clamped_out = zoom_steps_from_input(-2000.0, 1.0);
+    assert!((clamped_in - MAX_SCROLL_STEPS_PER_FRAME).abs() < 1e-12);
+    assert!((clamped_out + MAX_SCROLL_STEPS_PER_FRAME).abs() < 1e-12);
+    let max_frame_ratio = ZOOM_PER_CLICK.powf(clamped_in);
+    assert!(
+        max_frame_ratio < 2.0,
+        "clamped single-frame scroll ratio must stay < 2.0x, got {max_frame_ratio:.3}x"
+    );
+
+    // 2. Smooth exponential zoom eases smoothly to target, preserves heading
+    //    off-center, settles cleanly to `is_smooth_zooming() == false` (zero
+    //    idle CPU), and cancels immediately when a camera flight starts.
+    let mut vp_smooth = ViewportInteraction::default();
+    let mut cam = Camera::at(45.0, 15.0, 3_000_000.0);
+    let h0 = cam.height_m();
+    let heading0 = cam.heading_deg();
+    vp_smooth.enqueue_smooth_zoom(
+        &mut cam,
+        zoom_steps_for_factor(2.0),
+        0.25,
+        -0.15,
+        1.0 / 60.0,
+    );
+    assert!(vp_smooth.is_smooth_zooming());
+    assert!(cam.height_m() < h0);
+
+    let mut ticks = 0_u32;
+    while vp_smooth.is_smooth_zooming() && ticks < 120 {
+        let moved = vp_smooth.advance_smooth_zoom(&mut cam, 1.0 / 60.0);
+        assert!(moved);
+        ticks += 1;
+    }
+    assert!(
+        !vp_smooth.is_smooth_zooming(),
+        "smooth zoom must settle cleanly to idle (zero idle CPU)"
+    );
+    let final_ratio = h0 / cam.height_m();
+    assert!(
+        (final_ratio - 2.0).abs() < 0.05,
+        "2x smooth zoom must settle near 2.0x altitude reduction, got {final_ratio:.3}x"
+    );
+    assert!(
+        (cam.heading_deg() - heading0).abs() < 1e-4,
+        "off-center smooth zoom must preserve heading, got before={heading0:.6} after={:.6}",
+        cam.heading_deg()
+    );
+
+    // Camera flight cancels active smooth zoom cleanly.
+    vp_smooth.trigger_smooth_zoom_2x(&mut cam, true, 0.0, 0.0);
+    assert!(vp_smooth.is_smooth_zooming());
+    cam.fly_to(48.0, 2.0, 200_000.0);
+    assert!(!vp_smooth.advance_smooth_zoom(&mut cam, 1.0 / 60.0));
+    assert!(!vp_smooth.is_smooth_zooming());
+
+    // 3. Headless Navigate interaction:
+    //    - Double-click zooms in ~2x; Shift+double-click zooms out ~2x.
+    //    - Plain single-click sets `explicit_inspect == false`.
+    //    - `Alt+Click` sets `explicit_inspect == true`.
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let mut vp = ViewportInteraction::default();
+    let mut nav_cam = Camera::at(45.0, 10.0, 2_000_000.0);
+    let mut time = 1.0_f64;
+
+    let mut run_frame = |dt_step: f64,
+                         events: Vec<egui::Event>,
+                         vp: &mut ViewportInteraction,
+                         cam: &mut Camera|
+     -> Option<ViewportEvent> {
+        time += dt_step;
+        let _ = vp.advance_smooth_zoom(cam, dt_step.min(0.05));
+        let mut emitted = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let (resp, _) =
+                            ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+                        vp.record_viewport(resp.rect, 800, 1.6);
+                        emitted = vp.handle_viewport_input(
+                            cam,
+                            ViewportInputCtx {
+                                ctx: ui.ctx(),
+                                response: &resp,
+                                rect: resp.rect,
+                                tool_mode: ViewportToolMode::Navigate,
+                                swipe_divider_x: None,
+                                edit_handles: &[],
+                                edit_draw_crosshair: false,
+                            },
+                        );
+                        vp.clear_hud_rects();
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        emitted
+    };
+
+    let center = egui::pos2(640.0, 400.0);
+    let _ = run_frame(
+        0.05,
+        vec![egui::Event::PointerMoved(center)],
+        &mut vp,
+        &mut nav_cam,
+    );
+
+    // Plain single-click -> explicit_inspect == false.
+    let _ = run_frame(
+        0.05,
+        vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut vp,
+        &mut nav_cam,
+    );
+    let plain_ev = run_frame(
+        0.05,
+        vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut vp,
+        &mut nav_cam,
+    );
+    assert!(
+        matches!(
+            plain_ev,
+            Some(ViewportEvent::MapClick {
+                explicit_inspect: false,
+                ..
+            })
+        ),
+        "plain single-click must emit MapClick with explicit_inspect=false, got {plain_ev:?}"
+    );
+
+    // Wait > double-click timeout, then Alt+Click -> explicit_inspect == true.
+    let _ = run_frame(
+        1.0,
+        vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        &mut vp,
+        &mut nav_cam,
+    );
+    let alt_ev = run_frame(
+        0.05,
+        vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::ALT,
+        }],
+        &mut vp,
+        &mut nav_cam,
+    );
+    assert!(
+        matches!(
+            alt_ev,
+            Some(ViewportEvent::MapClick {
+                explicit_inspect: true,
+                ..
+            })
+        ),
+        "Alt+Click must emit MapClick with explicit_inspect=true, got {alt_ev:?}"
+    );
+
+    // Wait > double-click timeout, then double-click -> zooms in ~2x and emits DoubleClickZoom.
+    let h_before_dbl = nav_cam.height_m();
+    let mut dbl_events = Vec::new();
+    for idx in 0..2 {
+        let _ = run_frame(
+            if idx == 0 { 1.0 } else { 0.05 },
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut vp,
+            &mut nav_cam,
+        );
+        dbl_events.push(run_frame(
+            0.05,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut vp,
+            &mut nav_cam,
+        ));
+    }
+    assert!(
+        matches!(
+            dbl_events.last(),
+            Some(Some(ViewportEvent::DoubleClickZoom))
+        ),
+        "second click of Navigate double-click must emit ViewportEvent::DoubleClickZoom, got {dbl_events:?}"
+    );
+    while vp.is_smooth_zooming() {
+        let _ = vp.advance_smooth_zoom(&mut nav_cam, 1.0 / 60.0);
+    }
+    let ratio_in = h_before_dbl / nav_cam.height_m();
+    assert!(
+        (ratio_in - 2.0).abs() < 0.1,
+        "double-click in Navigate mode must zoom in ~2x, got {ratio_in:.3}x"
+    );
+
+    // Wait > double-click timeout, then Shift+double-click -> zooms out ~2x.
+    let h_before_shift_dbl = nav_cam.height_m();
+    for idx in 0..2 {
+        let _ = run_frame(
+            if idx == 0 { 1.0 } else { 0.05 },
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            &mut vp,
+            &mut nav_cam,
+        );
+        let _ = run_frame(
+            0.05,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            &mut vp,
+            &mut nav_cam,
+        );
+    }
+    while vp.is_smooth_zooming() {
+        let _ = vp.advance_smooth_zoom(&mut nav_cam, 1.0 / 60.0);
+    }
+    let ratio_out = nav_cam.height_m() / h_before_shift_dbl;
+    assert!(
+        (ratio_out - 2.0).abs() < 0.1,
+        "Shift+double-click in Navigate mode must zoom out ~2x, got {ratio_out:.3}x"
     );
 }

@@ -226,14 +226,45 @@ impl Camera {
         self.settle();
     }
 
+    /// Set the clockwise heading of the top of the viewport from geographic
+    /// North in degrees (`0` = North up) while keeping camera center and
+    /// altitude unchanged. No-op at the exact poles or for non-finite inputs.
+    pub fn set_heading_deg(&mut self, heading_deg: f64) {
+        if !heading_deg.is_finite() {
+            return;
+        }
+        self.flight = None;
+        self.apply_heading_deg(heading_deg);
+    }
+
+    fn apply_heading_deg(&mut self, heading_deg: f64) {
+        let Some(north) = north_up(self.at) else {
+            return;
+        };
+        if heading_deg.abs() > 1e-12 {
+            self.up = DQuat::from_axis_angle(self.at, -heading_deg.to_radians()) * north;
+        } else {
+            self.up = north;
+        }
+        self.settle();
+    }
+
     /// Zoom by `steps` scroll notches while holding the point under
     /// `(hold_x, hold_y)` (offset from viewport center in fractions of
-    /// viewport height; positive `hold_y` is downward).
+    /// viewport height; positive `hold_y` is downward) and preserving the
+    /// camera's compass heading against spherical meridian convergence.
     pub fn zoom_at(&mut self, steps: f64, hold_x: f64, hold_y: f64) {
         if !(steps.is_finite() && hold_x.is_finite() && hold_y.is_finite()) {
             return;
         }
         self.flight = None;
+
+        let preserve_heading = north_up(self.at).is_some();
+        let heading_before = if preserve_heading {
+            self.heading_deg()
+        } else {
+            0.0
+        };
 
         let (right, above) = frame_offset(hold_x, -hold_y);
 
@@ -256,15 +287,117 @@ impl Camera {
             return;
         };
 
+        let Some(slope) = self.slope_at(alpha) else {
+            if preserve_heading {
+                self.apply_heading_deg(heading_before);
+            }
+            return;
+        };
+        if preserve_heading {
+            let mut candidate = *self;
+            if let (Some(before), Some(after)) = (before, candidate.arc_at(alpha)) {
+                let (side, up, _) = candidate.basis();
+                candidate.swing(side * right + up * above, before - after);
+                candidate.apply_heading_deg(heading_before);
+            }
+            if candidate.correct_zoom_hold_with_heading(held, right, above, slope, heading_before) {
+                *self = candidate;
+                return;
+            }
+        }
+
         if let (Some(before), Some(after)) = (before, self.arc_at(alpha)) {
             let (side, up, _) = self.basis();
             self.swing(side * right + up * above, before - after);
         }
-
-        let Some(slope) = self.slope_at(alpha) else {
-            return;
-        };
         self.correct_zoom_hold(held, right, above, alpha, slope);
+    }
+
+    fn correct_zoom_hold_with_heading(
+        &mut self,
+        held: DVec3,
+        right: f64,
+        above: f64,
+        slope: f64,
+        heading_deg: f64,
+    ) -> bool {
+        // Solve `seen_at(held) == (right, above)` on the sphere while locking
+        // `heading_deg` at every candidate pose. Returns `false` only in the
+        // polar-encirclement corner case where no pose on the sphere can hold
+        // both `held` at `(right, above)` and `heading_deg` simultaneously.
+        let base_eps = (slope.abs() * 1e-5).clamp(1e-8, 1e-4);
+        for _ in 0..8 {
+            let Some((r0, a0)) = self.seen_at(held) else {
+                return false;
+            };
+            let err_r = r0 - right;
+            let err_a = a0 - above;
+            let err_norm = err_r.hypot(err_a);
+            if err_norm < 1e-11 {
+                self.apply_heading_deg(heading_deg);
+                return true;
+            }
+
+            let pole_dist = DVec3::Z.reject_from_normalized(self.at).length();
+            let eps = base_eps.min(0.1 * pole_dist).max(1e-9);
+
+            let (side, up, _) = self.basis();
+            let mut cand_s = *self;
+            cand_s.swing(side, eps);
+            cand_s.apply_heading_deg(heading_deg);
+            let mut cand_u = *self;
+            cand_u.swing(up, eps);
+            cand_u.apply_heading_deg(heading_deg);
+
+            let (Some((rs, as_)), Some((ru, au))) = (cand_s.seen_at(held), cand_u.seen_at(held))
+            else {
+                return false;
+            };
+            let j00 = (rs - r0) / eps;
+            let j10 = (as_ - a0) / eps;
+            let j01 = (ru - r0) / eps;
+            let j11 = (au - a0) / eps;
+            let det = j00 * j11 - j01 * j10;
+            if !det.is_finite() || det.abs() < 1e-18 {
+                return false;
+            }
+            let mut ds = -(j11 * err_r - j01 * err_a) / det;
+            let mut du = -(-j10 * err_r + j00 * err_a) / det;
+            let step_len = ds.hypot(du);
+            if !step_len.is_finite() || step_len == 0.0 {
+                return false;
+            }
+            const MAX_STEP_RAD: f64 = 0.25;
+            if step_len > MAX_STEP_RAD {
+                let scale = MAX_STEP_RAD / step_len;
+                ds *= scale;
+                du *= scale;
+            }
+
+            let mut accepted = false;
+            for damp in [1.0, 0.5, 0.25, 0.125, 0.0625] {
+                let mut trial = *self;
+                let dir = side * (ds * damp) + up * (du * damp);
+                let angle = dir.length();
+                if angle > 0.0 {
+                    trial.swing(dir / angle, angle);
+                }
+                trial.apply_heading_deg(heading_deg);
+                if let Some((rt, at_)) = trial.seen_at(held)
+                    && (rt - right).hypot(at_ - above) < err_norm
+                {
+                    *self = trial;
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                break;
+            }
+        }
+        self.apply_heading_deg(heading_deg);
+        self.seen_at(held)
+            .is_some_and(|(r, a)| (r - right).hypot(a - above) < 1e-6)
     }
 
     fn correct_zoom_hold(&mut self, held: DVec3, right: f64, above: f64, alpha: f64, slope: f64) {

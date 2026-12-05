@@ -81,6 +81,19 @@ impl BasemapSelection {
         }
     }
 
+    /// Ultra-compact pill name for the collapsed-Layers bottom StatusBar trigger
+    /// (e.g., `"Base: EOX ▾"`).
+    pub(crate) const fn status_bar_label(self) -> &'static str {
+        match self {
+            Self::BundledBlueMarble => "Blue Marble",
+            Self::NasaGibsBlueMarble => "NASA Relief",
+            Self::NasaGibsViirs => "VIIRS Daily",
+            Self::EoxSentinel2Cloudless => "EOX",
+            Self::CustomXyz => "Custom XYZ",
+            Self::EllipsoidOnly => "Ellipsoid",
+        }
+    }
+
     /// Detailed attribution / license hover tooltip for basemap selectors.
     pub(crate) const fn tooltip(self) -> &'static str {
         match self {

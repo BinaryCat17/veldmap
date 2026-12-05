@@ -15,6 +15,7 @@ use eframe::egui;
 pub(crate) enum IconKind {
     Layers,
     Plus,
+    Minus,
     Inspector,
     Eye,
     EyeOff,
@@ -75,6 +76,9 @@ pub(crate) fn paint_icon(
         }
         IconKind::Plus => {
             painter.line_segment([pt(8.0, 3.0), pt(8.0, 13.0)], stroke);
+            painter.line_segment([pt(3.0, 8.0), pt(13.0, 8.0)], stroke);
+        }
+        IconKind::Minus => {
             painter.line_segment([pt(3.0, 8.0), pt(13.0, 8.0)], stroke);
         }
         IconKind::Inspector => {
@@ -386,6 +390,7 @@ mod tests {
         let all = [
             IconKind::Layers,
             IconKind::Plus,
+            IconKind::Minus,
             IconKind::Inspector,
             IconKind::Eye,
             IconKind::EyeOff,

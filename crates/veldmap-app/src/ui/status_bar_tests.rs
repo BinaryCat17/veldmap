@@ -87,6 +87,9 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
                 basemap_attribution: Some("Imagery © NASA GIBS · EOX CC BY-NC-SA 4.0"),
                 dev_remote_endpoint: dev_remote,
                 timeline_rect: None,
+                layers_open: true,
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
             };
 
         // 1. Online: renders "Online ▴" and "© Credits", opening popover toggles Metered & Offline.
@@ -203,6 +206,9 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 basemap_attribution: None,
                 dev_remote_endpoint: Some("127.0.0.1:49152"),
                 timeline_rect: None,
+                layers_open: true,
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
             },
         )
     });
@@ -233,6 +239,9 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 basemap_attribution: None,
                 dev_remote_endpoint: Some("127.0.0.1:49152"),
                 timeline_rect: None,
+                layers_open: true,
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
             },
         )
     });
@@ -267,6 +276,9 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
                 basemap_attribution: None,
                 dev_remote_endpoint: Some("127.0.0.1:49152"),
                 timeline_rect: None,
+                layers_open: true,
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
             },
         )
     });
@@ -296,6 +308,9 @@ fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_ti
         basemap_attribution: None,
         dev_remote_endpoint: None,
         timeline_rect: Some(tl_rect),
+        layers_open: true,
+        active_basemap: BasemapSelection::BundledBlueMarble,
+        custom_xyz_configured: false,
     };
     let _ = desktop.click_text("Online ▴", |ui| show_status_bar(ui, make_tl_inputs()));
     let pop = desktop.run_frame(Vec::new(), |ui| show_status_bar(ui, make_tl_inputs()));
@@ -454,4 +469,77 @@ fn status_bar_formats_human_readable_scl_mask_reasons() {
     let (txt_sh_edge, tip_sh_edge) = format_cursor_readout(&dilated_shadow_edge, true);
     assert_eq!(txt_sh_edge, "NDVI: Masked (Cloud shadow edge)");
     assert!(tip_sh_edge.contains("QA 4: Vegetation · masked by Cloud Shadows edge"));
+}
+
+#[test]
+fn status_bar_collapsed_layers_basemap_trigger_opens_popover_and_emits_selection() {
+    let camera = Camera::at(42.03, -93.62, 9_500.0);
+    let basemap_status = BasemapStatusSnapshot::default();
+    let tl_rect = egui::Rect::from_min_max(
+        egui::pos2(660.0, VIEWPORT_DESKTOP.y - 104.0),
+        egui::pos2(VIEWPORT_DESKTOP.x - 16.0, VIEWPORT_DESKTOP.y - 34.0),
+    );
+    let make_inputs = |layers_open: bool| StatusBarInputs {
+        cursor_geo: None,
+        cursor_readout: None,
+        topmost_source_px: None,
+        camera: &camera,
+        viewport_height_px: f64::from(VIEWPORT_DESKTOP.y),
+        status_notice: None,
+        offline_mode: false,
+        offline_locked: false,
+        auto_stream_paused: false,
+        received_bytes: 0,
+        network_activity: NetworkActivityBreakdown::default(),
+        active_basemap_live: true,
+        basemap_status: &basemap_status,
+        basemap_attribution: None,
+        dev_remote_endpoint: None,
+        timeline_rect: Some(tl_rect),
+        layers_open,
+        active_basemap: BasemapSelection::EoxSentinel2Cloudless,
+        custom_xyz_configured: false,
+    };
+
+    let mut harness = HeadlessUiHarness::desktop();
+
+    // When Layers drawer is open, the collapsed-only StatusBar basemap pill stays hidden.
+    let open_frame = harness.run_two_frames(|ui| show_status_bar(ui, make_inputs(true)));
+    assert!(
+        !output_contains_text(&open_frame.output.shapes, "Base: EOX ▾"),
+        "Basemap StatusBar pill must hide while Layers drawer is open"
+    );
+
+    // When Layers drawer is collapsed, `Base: EOX ▾` appears right next to `© Credits`
+    // and opens an upward basemap selector popover cleanly above Timeline.
+    let collapsed = harness.run_two_frames(|ui| show_status_bar(ui, make_inputs(false)));
+    let base_rect =
+        find_text_rect(&collapsed.output.shapes, "Base: EOX ▾").expect("Base: EOX ▾ pill");
+    let credits_rect =
+        find_text_rect(&collapsed.output.shapes, "© Credits").expect("© Credits pill");
+    assert!(
+        base_rect.right() < credits_rect.left(),
+        "Base: EOX ▾ ({base_rect:?}) should sit cleanly beside © Credits ({credits_rect:?})"
+    );
+
+    let _ = harness.click_text("Base: EOX ▾", |ui| {
+        show_status_bar(ui, make_inputs(false))
+    });
+    let pop = harness.run_frame(Vec::new(), |ui| show_status_bar(ui, make_inputs(false)));
+    let hdr_rect =
+        find_text_rect(&pop.output.shapes, "MAP BASE").expect("basemap popover MAP BASE header");
+    assert!(
+        hdr_rect.bottom() <= tl_rect.top(),
+        "Basemap popover ({hdr_rect:?}) must anchor strictly above overlapping Timeline ({tl_rect:?})"
+    );
+
+    let picked = harness.click_text(BasemapSelection::NasaGibsBlueMarble.label(), |ui| {
+        show_status_bar(ui, make_inputs(false))
+    });
+    assert_eq!(
+        picked,
+        Some(StatusBarAction::SelectBasemap(
+            BasemapSelection::NasaGibsBlueMarble
+        ))
+    );
 }

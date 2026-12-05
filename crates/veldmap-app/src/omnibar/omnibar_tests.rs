@@ -342,6 +342,16 @@ fn omnibar_latin_first_aliases_and_city_fly_to_altitude_cap() {
         format_gazetteer_alt_names("Цюрих; Zurich", "Zurich", "Zurich"),
         None
     );
+    // Redundant city prefix aliases (e.g. "Rostov" for "Rostov-on-Don") are dropped
+    // and at most one concise alias is retained so coordinates never clip E/W.
+    assert_eq!(
+        format_gazetteer_alt_names(
+            "Rostov; Rostov-na-Donu; Rostov na Donu",
+            "Rostov-on-Don",
+            "Rostov"
+        ),
+        Some("Rostov-na-Donu".to_owned())
+    );
 
     // Non-Latin query retains and prioritizes matching non-Latin alias.
     let cyr_fmt = format_gazetteer_alt_names("Rostov; Ростов-на-Дону", "Rostov-on-Don", "Ростов")
@@ -377,4 +387,44 @@ fn omnibar_latin_first_aliases_and_city_fly_to_altitude_cap() {
 
     vectors.begin_shutdown();
     vectors.finish_shutdown();
+}
+
+#[test]
+fn redundant_prefix_alias_handles_cyrillic_and_utf8_en_em_dashes() {
+    use super::{format_gazetteer_alt_names, is_redundant_prefix_alias};
+
+    // Exact match and delimiter-separated Cyrillic prefixes (ASCII hyphen, UTF-8 en-dash,
+    // UTF-8 em-dash, space, comma, slash) are recognized as redundant without UTF-8 slicing bugs.
+    assert!(is_redundant_prefix_alias("москва", "москва"));
+    assert!(is_redundant_prefix_alias("ростов", "ростов-на-дону"));
+    assert!(is_redundant_prefix_alias(
+        "ростов",
+        "ростов\u{2013}на\u{2013}дону"
+    ));
+    assert!(is_redundant_prefix_alias(
+        "ростов",
+        "ростов\u{2014}на\u{2014}дону"
+    ));
+    assert!(is_redundant_prefix_alias("нижний", "нижний новгород"));
+    assert!(is_redundant_prefix_alias("санкт", "санкт, петербург"));
+    assert!(is_redundant_prefix_alias("алматы", "алматы/казахстан"));
+
+    // Mid-word Cyrillic prefix (next char is a Cyrillic letter, not a delimiter) is NOT redundant.
+    assert!(!is_redundant_prefix_alias("рост", "ростов-на-дону"));
+    assert!(!is_redundant_prefix_alias("моск", "москва"));
+
+    // End-to-end `format_gazetteer_alt_names` drops Cyrillic en/em-dash prefix aliases while
+    // retaining distinct Cyrillic aliases.
+    assert_eq!(
+        format_gazetteer_alt_names(
+            "Ростов; Ростов-на-Дону",
+            "Ростов\u{2013}на\u{2013}Дону",
+            "Ростов"
+        ),
+        Some("Ростов-на-Дону".to_owned())
+    );
+    assert_eq!(
+        format_gazetteer_alt_names("Ростов", "Ростов\u{2014}на\u{2014}Дону", "Ростов"),
+        None
+    );
 }
