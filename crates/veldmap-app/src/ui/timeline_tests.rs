@@ -2350,3 +2350,233 @@ fn themed_row1_layout_1280x800_layers_and_inspector_and_900x700_layers_open() {
         }
     }
 }
+
+#[test]
+fn timeline_prev_and_next_buttons_never_shift_horizontally_when_showing_date_toggles() {
+    use crate::ui::shell::{
+        RIGHT_CONTROL_COLUMN_WIDTH_PT, SHELL_MARGIN_PT, TOP_CHROME_OFFSET_PT,
+        floating_left_panel_width,
+    };
+    use crate::ui::test_harness::find_text_rect;
+
+    let d_earlier = UtcDate::new(2026, 11, 15).expect("earlier");
+    let d_active = UtcDate::new(2026, 11, 22).expect("active");
+    let today = UtcDate::new(2026, 12, 4).expect("today");
+
+    let make_ctx = |winning: Option<UtcDate>, max_cc: f32| {
+        let mut layer = sample_catalog_layer(
+            LayerId::from_raw_for_test(99),
+            CatalogMosaicLens::TrueColor,
+            false,
+            DiffSign::PostMinusPre,
+            false,
+            CatalogMosaicCompareMode::Single,
+        );
+        if let LayerSummaryKind::CatalogMosaic(cm) = &mut layer.kind {
+            cm.max_cloud_cover = max_cc;
+            cm.temporal_mode = SceneTemporalMode::cloud_free_composite(14);
+            cm.winning_center_date = winning;
+            cm.discovered_ticks = vec![
+                DiscoveredTick::new(d_earlier, Some(2.0), None, true),
+                DiscoveredTick::new(d_active, Some(5.0), None, true),
+            ];
+        }
+        project_timeline_context(std::slice::from_ref(&layer))
+    };
+
+    let ctx_same_80 = make_ctx(Some(d_active), 80.0);
+    let ctx_earlier_80 = make_ctx(Some(d_earlier), 80.0);
+    let ctx_same_100 = make_ctx(Some(d_active), 100.0);
+    let ctx_earlier_100 = make_ctx(Some(d_earlier), 100.0);
+
+    let mut clock = SceneClock::from_utc_date(d_active);
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+
+    let left_inset = |vp_w: f32| SHELL_MARGIN_PT + floating_left_panel_width(vp_w) + 8.0;
+    let right_col = SHELL_MARGIN_PT + RIGHT_CONTROL_COLUMN_WIDTH_PT + 8.0;
+
+    let scenarios = [
+        (
+            "1440x900 (Layers open)",
+            VIEWPORT_DESKTOP,
+            SafeViewportInsets {
+                left: left_inset(VIEWPORT_DESKTOP.x),
+                right: right_col,
+                top: TOP_CHROME_OFFSET_PT,
+                bottom: 0.0,
+            },
+            &ctx_same_80,
+            &ctx_earlier_80,
+            true,
+        ),
+        (
+            "1440x900 (Layers closed)",
+            VIEWPORT_DESKTOP,
+            SafeViewportInsets {
+                left: SHELL_MARGIN_PT,
+                right: right_col,
+                top: TOP_CHROME_OFFSET_PT,
+                bottom: 0.0,
+            },
+            &ctx_same_80,
+            &ctx_earlier_80,
+            true,
+        ),
+        (
+            "1280x800 (Layers open)",
+            egui::vec2(1280.0, 800.0),
+            SafeViewportInsets {
+                left: left_inset(1280.0),
+                right: right_col,
+                top: TOP_CHROME_OFFSET_PT,
+                bottom: 0.0,
+            },
+            &ctx_same_80,
+            &ctx_earlier_80,
+            true,
+        ),
+        (
+            "1254x800 (exact inner_w=840 threshold, 100% cloud)",
+            egui::vec2(1254.0, 800.0),
+            SafeViewportInsets {
+                left: left_inset(1254.0),
+                right: right_col,
+                top: TOP_CHROME_OFFSET_PT,
+                bottom: 0.0,
+            },
+            &ctx_same_100,
+            &ctx_earlier_100,
+            true,
+        ),
+    ];
+
+    for (label, vp_size, insets, ctx_same, ctx_earlier, expect_showing) in scenarios {
+        let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vp_size);
+        let safe_rect = insets.safe_rect(vp_rect);
+        let mut harness = HeadlessUiHarness::new(vp_size);
+        let _ = harness.run_frame(Vec::new(), |ui| theme::apply_veldmap_theme(ui.ctx()));
+        let mut state = TimelineState::default();
+
+        let render = |harness: &mut HeadlessUiHarness,
+                      state: &mut TimelineState,
+                      context: &TimelineContext| {
+            harness.run_two_frames(|ui| {
+                show_timeline(
+                    ui.ctx(),
+                    vp_rect,
+                    safe_rect,
+                    TimelineInputs {
+                        clock,
+                        archive_bounds: (SENTINEL2_ARCHIVE_MIN, today),
+                        date_range: (today.add_days(-30), today),
+                        context,
+                    },
+                    state,
+                )
+            })
+        };
+
+        let same_frame = render(&mut harness, &mut state, ctx_same);
+        let pill_same = same_frame.value.1;
+        let prev_same = find_text_rect(&same_frame.output.shapes, "◀ Prev")
+            .unwrap_or_else(|| panic!("{label}: missing ◀ Prev (same date)"));
+        let next_same = find_text_rect(&same_frame.output.shapes, "Next ▶")
+            .unwrap_or_else(|| panic!("{label}: missing Next ▶ (same date)"));
+        let r_1m_same = find_text_rect(&same_frame.output.shapes, "1M").expect("1M same");
+        let r_cf_same =
+            find_text_rect(&same_frame.output.shapes, "Cloud-Free 14d ▾").expect("CF same");
+        let r_cmp_same =
+            find_text_rect(&same_frame.output.shapes, "Compare").expect("Compare same");
+
+        let earlier_frame = render(&mut harness, &mut state, ctx_earlier);
+        let pill_earlier = earlier_frame.value.1;
+        let prev_earlier = find_text_rect(&earlier_frame.output.shapes, "◀ Prev")
+            .unwrap_or_else(|| panic!("{label}: missing ◀ Prev (earlier date)"));
+        let next_earlier = find_text_rect(&earlier_frame.output.shapes, "Next ▶")
+            .unwrap_or_else(|| panic!("{label}: missing Next ▶ (earlier date)"));
+        let r_1m_earlier = find_text_rect(&earlier_frame.output.shapes, "1M").expect("1M earlier");
+        let r_cf_earlier =
+            find_text_rect(&earlier_frame.output.shapes, "Cloud-Free 14d ▾").expect("CF earlier");
+        let r_cmp_earlier =
+            find_text_rect(&earlier_frame.output.shapes, "Compare").expect("Compare earlier");
+
+        assert_eq!(
+            (pill_same.width() - pill_earlier.width()).abs(),
+            0.0,
+            "{label}: Timeline dock width drifted from {:.2} to {:.2} when Showing <date> toggled",
+            pill_same.width(),
+            pill_earlier.width(),
+        );
+        assert_eq!(
+            (prev_same.left() - prev_earlier.left()).abs(),
+            0.0,
+            "{label}: ◀ Prev shifted horizontally from {:.2} to {:.2} when Showing <date> toggled",
+            prev_same.left(),
+            prev_earlier.left(),
+        );
+        assert_eq!(
+            (next_same.left() - next_earlier.left()).abs(),
+            0.0,
+            "{label}: Next ▶ shifted horizontally from {:.2} to {:.2} when Showing <date> toggled",
+            next_same.left(),
+            next_earlier.left(),
+        );
+        assert_eq!(
+            (r_1m_same.left() - r_1m_earlier.left()).abs(),
+            0.0,
+            "{label}: 1M span button shifted horizontally from {:.2} to {:.2}",
+            r_1m_same.left(),
+            r_1m_earlier.left(),
+        );
+        assert_eq!(
+            (r_cf_same.left() - r_cf_earlier.left()).abs(),
+            0.0,
+            "{label}: Cloud-Free button shifted horizontally from {:.2} to {:.2}",
+            r_cf_same.left(),
+            r_cf_earlier.left(),
+        );
+        assert_eq!(
+            (r_cmp_same.left() - r_cmp_earlier.left()).abs(),
+            0.0,
+            "{label}: Compare button shifted horizontally from {:.2} to {:.2}",
+            r_cmp_same.left(),
+            r_cmp_earlier.left(),
+        );
+
+        let showing_opt = find_text_rect(&earlier_frame.output.shapes, "Showing Nov 15");
+        if expect_showing {
+            let showing_rect = showing_opt
+                .unwrap_or_else(|| panic!("{label}: expected 'Showing Nov 15' on wide desktop"));
+            assert!(
+                showing_rect.left() >= next_earlier.right(),
+                "{label}: 'Showing Nov 15' ({showing_rect:?}) must appear to the right of Next ▶ ({next_earlier:?})"
+            );
+            let r_single = find_text_rect(&earlier_frame.output.shapes, "Single").expect("Single");
+            let r_clouds = find_text_rect(&earlier_frame.output.shapes, "☁ Clouds ≤80%")
+                .or_else(|| find_text_rect(&earlier_frame.output.shapes, "☁ Clouds ≤100%"))
+                .or_else(|| find_text_rect(&earlier_frame.output.shapes, "☁ ≤80%"))
+                .or_else(|| find_text_rect(&earlier_frame.output.shapes, "☁ ≤100%"))
+                .expect("Clouds");
+            let rects = [
+                ("◀ Prev", prev_earlier),
+                ("Next ▶", next_earlier),
+                ("1M", r_1m_earlier),
+                ("Single", r_single),
+                ("Cloud-Free", r_cf_earlier),
+                ("Showing", showing_rect),
+                ("Clouds", r_clouds),
+                ("Compare", r_cmp_earlier),
+            ];
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (la, ra) = rects[i];
+                    let (lb, rb) = rects[j];
+                    assert!(
+                        !ra.intersects(rb),
+                        "{label}: Row 1 controls '{la}' ({ra:?}) and '{lb}' ({rb:?}) must NOT overlap!"
+                    );
+                }
+            }
+        }
+    }
+}

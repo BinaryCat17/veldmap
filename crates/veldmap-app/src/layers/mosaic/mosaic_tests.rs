@@ -3674,3 +3674,194 @@ fn catalog_mosaic_qa_snow_override_reset_sticky_lock_and_session_roundtrip() {
         "from_request fallback must resolve default_bits from req.lens.physical_recipe_id()"
     );
 }
+
+#[test]
+fn rostov_63km_utm_zone_boundary_pins_center_tile_and_never_false_no_clear_imagery() {
+    let center_lat = 46.40;
+    let center_lon = 41.35;
+    let expected_center = wgs84_to_mgrs_tile(center_lat, center_lon).expect("rostov mgrs");
+    assert_eq!(expected_center, "37TFM");
+
+    // 1. At Rostov (46.40, 41.35) zoomed out from 8.3 km -> 63 km, the viewport crosses
+    //    the UTM Zone 37/38 meridian (42.0°E). The actual center tile (`37TFM`) MUST stay
+    //    at `visible_mgrs[0]` instead of being overtaken by an adjacent-zone square whose
+    //    unclipped UTM midpoint happens to lie slightly closer to camera center.
+    for (width_px, height_px) in [(1280u32, 720u32), (1440u32, 900u32), (1600u32, 900u32)] {
+        let aspect = f64::from(width_px) / f64::from(height_px);
+        let cam_63km = Camera::at(center_lat, center_lon, 63_000.0);
+        let frustum = cam_63km.frustum(aspect);
+        let mpp = cam_63km.metres_per_pixel(f64::from(height_px));
+        let tiles = visible_mgrs_tiles_for_camera(&cam_63km, &frustum, mpp, width_px, height_px);
+        assert_eq!(
+            tiles.first(),
+            Some(&expected_center),
+            "at {width_px}x{height_px} (63 km over Rostov), center tile {expected_center} must be visible_mgrs[0], got {tiles:?}"
+        );
+    }
+
+    // 2. Full end-to-end Rostov 63 km Cloud-Free 14d NDVI scenario on 2026-11-22:
+    //    `37TFM` has crisp 2026-11-10 imagery while adjacent UTM-zone tiles (`38TKS`, etc.)
+    //    have zero clear scenes. `no_clear_imagery` MUST be false and `winning_center_date`
+    //    MUST be `Some(2026-11-10)`.
+    let target = UtcDate::new(2026, 11, 22).expect("2026-11-22");
+    let pass_date = UtcDate::new(2026, 11, 10).expect("2026-11-10");
+    let nov = YearMonth::new(2026, 11).expect("2026-11");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            max_cloud_cover: 80.0,
+            qa_mask_enabled: true,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+
+    let t0 = Instant::now();
+    let cam_63km = Camera::at(center_lat, center_lon, 63_000.0);
+    let frustum = cam_63km.frustum(1280.0 / 720.0);
+    let mpp = cam_63km.metres_per_pixel(720.0);
+    let _ = mosaic.update_for_camera(&cam_63km, &frustum, mpp, 1280, 720, t0);
+
+    let mut tick_37tfm = make_tick_with_nodata(
+        "S2A_37TFM_20261110",
+        "2026-11-10T08:22:00Z",
+        Some(1.5),
+        Some(1.0),
+        "37TFM",
+    );
+    tick_37tfm.bbox = Some([40.290518, 45.937784, 41.755571, 46.946159]);
+    let mut tick_37tgm = make_tick_with_nodata(
+        "S2A_37TGM_20261110",
+        "2026-11-10T08:22:00Z",
+        Some(2.0),
+        Some(1.0),
+        "37TGM",
+    );
+    tick_37tgm.bbox = Some([41.59, 45.93, 42.95, 46.95]);
+
+    for tile in visible_mgrs_tiles_for_camera(&cam_63km, &frustum, mpp, 1280, 720) {
+        let items = match tile.as_str() {
+            "37TFM" => vec![tick_37tfm.clone()],
+            "37TGM" => vec![tick_37tgm.clone()],
+            _ => Vec::new(),
+        };
+        let _ = mosaic.on_discover_complete_at(
+            tile,
+            nov,
+            Ok(Arc::new(CatalogTickPage {
+                items,
+                fetched_at_unix_secs: 0,
+                is_stale: false,
+            })),
+            t0,
+            1_795_200_000,
+        );
+    }
+
+    let summary = mosaic.to_summary();
+    assert_eq!(summary.winning_center_date, Some(pass_date));
+    assert!(
+        !summary.no_clear_imagery,
+        "Rostov 63 km with crisp 2026-11-10 NDVI on 37TFM must NEVER report no_clear_imagery=true"
+    );
+
+    // 3. Even when the camera center itself lies just inside a sibling UTM-zone tile
+    //    (46.40, 42.01 -> `38TKS`) whose own discovery returned zero clear passes, an
+    //    overlapping neighbor tile (`37TGM`) whose Sentinel-2 granule bbox covers (46.40, 42.01)
+    //    with clear imagery MUST suppress false `no_clear_imagery`.
+    let east_center = wgs84_to_mgrs_tile(46.40, 42.01).expect("east mgrs");
+    assert_ne!(east_center, "37TGM");
+    let cam_east = Camera::at(46.40, 42.01, 63_000.0);
+    let frustum_east = cam_east.frustum(1280.0 / 720.0);
+    let _ = mosaic.update_for_camera(&cam_east, &frustum_east, mpp, 1280, 720, t0);
+    for tile in visible_mgrs_tiles_for_camera(&cam_east, &frustum_east, mpp, 1280, 720) {
+        let items = if tile == "37TGM" {
+            vec![tick_37tgm.clone()]
+        } else {
+            Vec::new()
+        };
+        let _ = mosaic.on_discover_complete_at(
+            tile,
+            nov,
+            Ok(Arc::new(CatalogTickPage {
+                items,
+                fetched_at_unix_secs: 0,
+                is_stale: false,
+            })),
+            t0,
+            1_795_200_000,
+        );
+    }
+    let east_summary = mosaic.to_summary();
+    assert_eq!(east_summary.winning_center_date, Some(pass_date));
+    assert!(
+        !east_summary.no_clear_imagery,
+        "overlapping neighbor granule covering viewport center with clear imagery must keep no_clear_imagery=false"
+    );
+
+    // 4. Regression guard: exact-date SinglePass on a 100%-cloudy center pass (`37TFM`) MUST
+    //    still report `no_clear_imagery=true` even when a non-overlapping eastern neighbor
+    //    (`37TGM`, bbox starting at 41.59°E > 41.35°E) has a clear pass on that same date;
+    //    and an exact-date SinglePass with zero passes covering center MUST also report true.
+    let cloudy_day = UtcDate::new(2026, 11, 15).expect("2026-11-15");
+    let empty_day = UtcDate::new(2026, 11, 16).expect("2026-11-16");
+    let mut tick_37tfm_cloudy = make_tick_with_nodata(
+        "S2A_37TFM_20261115",
+        "2026-11-15T08:22:00Z",
+        Some(100.0),
+        Some(0.0),
+        "37TFM",
+    );
+    tick_37tfm_cloudy.bbox = Some([40.290518, 45.937784, 41.755571, 46.946159]);
+    let mut tick_37tgm_clear_same_day = make_tick_with_nodata(
+        "S2A_37TGM_20261115",
+        "2026-11-15T08:22:00Z",
+        Some(5.0),
+        Some(0.0),
+        "37TGM",
+    );
+    tick_37tgm_clear_same_day.bbox = Some([41.59, 45.93, 42.95, 46.95]);
+
+    let _ = mosaic.update_for_camera(&cam_63km, &frustum, mpp, 1280, 720, t0);
+    let _ = mosaic.on_discover_complete_at(
+        "37TFM".to_owned(),
+        nov,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![tick_37tfm, tick_37tfm_cloudy],
+            fetched_at_unix_secs: 0,
+            is_stale: false,
+        })),
+        t0,
+        1_795_200_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "37TGM".to_owned(),
+        nov,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![tick_37tgm, tick_37tgm_clear_same_day],
+            fetched_at_unix_secs: 0,
+            is_stale: false,
+        })),
+        t0,
+        1_795_200_000,
+    );
+
+    let mut sp_cloudy = SceneClock::from_utc_date(cloudy_day);
+    sp_cloudy.set_mode(SceneTemporalMode::SinglePass);
+    let _ = mosaic.sync_scene_clock(sp_cloudy);
+    assert!(
+        mosaic.to_summary().no_clear_imagery,
+        "SinglePass 100%-cloudy pass covering center must still report no_clear_imagery=true even if a non-center neighbor is clear"
+    );
+
+    let mut sp_empty = SceneClock::from_utc_date(empty_day);
+    sp_empty.set_mode(SceneTemporalMode::SinglePass);
+    let _ = mosaic.sync_scene_clock(sp_empty);
+    assert!(
+        mosaic.to_summary().no_clear_imagery,
+        "SinglePass with zero passes on active date must still report no_clear_imagery=true"
+    );
+}

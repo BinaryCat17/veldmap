@@ -320,6 +320,7 @@ struct TieredDiscoverKeys {
 pub(in crate::layers) struct PlannedCatalogScene {
     pub(in crate::layers) key: CatalogSceneSlotKey,
     pub(in crate::layers) provenance: SceneProvenance,
+    pub(in crate::layers) bbox: Option<[f64; 4]>,
 }
 
 fn default_diff_style_for_lens(lens: &CatalogMosaicLens) -> TimelineDiffStyle {
@@ -392,6 +393,7 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     browse_window: Option<(UtcDate, UtcDate)>,
     debouncer: SettleDebouncer,
     last_viewport_mpp: f64,
+    camera_center: Option<(f64, f64)>,
     viewport_bbox: Option<[f64; 4]>,
     ticks_viewport_sig: Option<[i32; 4]>,
     center_mgrs: Option<String>,
@@ -469,6 +471,7 @@ impl CatalogTemporalMosaic {
             browse_window: None,
             debouncer: SettleDebouncer::new(MOSAIC_SETTLE_DEBOUNCE),
             last_viewport_mpp: f64::INFINITY,
+            camera_center: None,
             viewport_bbox: None,
             ticks_viewport_sig: None,
             center_mgrs: None,
@@ -939,6 +942,7 @@ impl CatalogTemporalMosaic {
     ) -> bool {
         let was_too_coarse = self.is_too_coarse();
         let (clat, clon) = camera.center();
+        self.camera_center = (clat.is_finite() && clon.is_finite()).then_some((clat, clon));
         let next_center_mgrs = if viewport_mpp.is_finite()
             && viewport_mpp > 0.0
             && viewport_mpp <= TIMELINE_DISCOVERY_MAX_MPP
@@ -1284,7 +1288,11 @@ impl CatalogTemporalMosaic {
                         continue;
                     }
                     let provenance = SceneProvenance::from_tick(&tick);
-                    planned.push(PlannedCatalogScene { key, provenance });
+                    planned.push(PlannedCatalogScene {
+                        key,
+                        provenance,
+                        bbox: tick.bbox,
+                    });
                 }
             }
             planned
@@ -1952,6 +1960,7 @@ impl CatalogTemporalMosaic {
         let planned = PlannedCatalogScene {
             key: key.clone(),
             provenance: provenance.clone(),
+            bbox: None,
         };
         if epoch_a {
             self.planned_epoch_a.push(planned);
@@ -2062,6 +2071,7 @@ impl CatalogTemporalMosaic {
     pub(in crate::layers) fn clear_all_wanted(&mut self) {
         self.visible_mgrs.clear();
         self.center_mgrs = None;
+        self.camera_center = None;
         self.viewport_bbox = None;
         self.ticks_viewport_sig = None;
         self.planned_epoch_a.clear();
@@ -2471,10 +2481,33 @@ impl CatalogTemporalMosaic {
         lock_unpoisoned(&self.ticks_cache).recompute_count
     }
 
-    /// Acquisition date of the winning (clearest, highest-priority) scene in
-    /// the closest-to-center visible MGRS tile (`planned_epoch_b` is stored
-    /// back-to-front painter's order, so the final element is the winning
-    /// center-tile scene).
+    fn effective_center_lat_lon(&self) -> Option<(f64, f64)> {
+        self.camera_center.or_else(|| {
+            self.viewport_bbox
+                .filter(|&b| is_valid_non_antimeridian_bbox(b))
+                .map(|[w, s, e, n]| (0.5 * (s + n), 0.5 * (w + e)))
+        })
+    }
+
+    /// Return `true` when `scene` belongs to `center_tile` OR its STAC
+    /// footprint `bbox` covers the viewport center `(clat, clon)` (handling
+    /// Sentinel-2's ~10 km MGRS overlap and UTM zone-boundary overlap wedges).
+    fn scene_covers_center(&self, scene: &PlannedCatalogScene, center_tile: &str) -> bool {
+        if scene.provenance.mgrs_tile.as_deref() == Some(center_tile) {
+            return true;
+        }
+        if let (Some(bbox), Some((clat, clon))) = (scene.bbox, self.effective_center_lat_lon()) {
+            return is_valid_non_antimeridian_bbox(bbox)
+                && (bbox[0]..=bbox[2]).contains(&clon)
+                && (bbox[1]..=bbox[3]).contains(&clat);
+        }
+        false
+    }
+
+    /// Acquisition date of the winning (clearest, highest-priority) scene
+    /// covering the viewport center (`planned_epoch_b` is stored back-to-front
+    /// painter's order, so the final matching element is the winning topmost
+    /// scene).
     pub(in crate::layers) fn winning_center_date(&self) -> Option<UtcDate> {
         let parse_prov = |p: &PlannedCatalogScene| {
             p.provenance
@@ -2483,24 +2516,35 @@ impl CatalogTemporalMosaic {
                 .and_then(UtcDate::parse_iso)
                 .or_else(|| UtcDate::parse_iso(&p.provenance.date_label))
         };
-        if let Some(center_tile) = self.visible_mgrs.first()
-            && let Some(date) = self
+        if let Some(center_tile) = self.visible_mgrs.first() {
+            if let Some(date) = self
                 .planned_epoch_b
                 .iter()
                 .rev()
                 .find(|p| p.provenance.mgrs_tile.as_deref() == Some(center_tile.as_str()))
                 .and_then(parse_prov)
-        {
-            return Some(date);
+            {
+                return Some(date);
+            }
+            if let Some(date) = self
+                .planned_epoch_b
+                .iter()
+                .rev()
+                .find(|p| self.scene_covers_center(p, center_tile))
+                .and_then(parse_prov)
+            {
+                return Some(date);
+            }
         }
         self.planned_epoch_b.iter().rev().find_map(parse_prov)
     }
 
     /// Return `true` when discovery for the center MGRS tile has completed at
-    /// streaming zoom, no async fetches/opens are in flight, and no clear scene
-    /// covers the center tile on the active date (zero scenes passed cloud/date
-    /// filtering, or all planned center scenes are >= 95% cloud-covered under
-    /// active SCL cloud masking in `BandMath` mode).
+    /// streaming zoom, no async fetches/opens are in flight, and no clear
+    /// planned scene covers the viewport center on the active date (zero
+    /// planned scenes on `center_tile` or overlapping `(center_lat, center_lon)`,
+    /// or all center-covering scenes are >= 95% cloud-covered under active SCL
+    /// cloud masking in `BandMath` mode).
     fn has_no_clear_imagery(&self) -> bool {
         if self.is_too_coarse()
             || self.is_retaining_existing()
@@ -2529,7 +2573,7 @@ impl CatalogTemporalMosaic {
         let center_scenes: Vec<&PlannedCatalogScene> = self
             .planned_epoch_b
             .iter()
-            .filter(|p| p.provenance.mgrs_tile.as_deref() == Some(center_tile.as_str()))
+            .filter(|p| self.scene_covers_center(p, center_tile))
             .collect();
         if center_scenes.is_empty() {
             return true;

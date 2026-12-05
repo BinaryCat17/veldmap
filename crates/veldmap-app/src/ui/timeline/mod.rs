@@ -445,7 +445,7 @@ fn show_span_pills(
                         egui::Stroke::NONE
                     })
                     .corner_radius(4.0)
-                    .min_size(egui::vec2(26.0, ROW1_CTRL_HEIGHT_PT - 4.0));
+                    .min_size(egui::vec2(26.0, ROW1_CTRL_HEIGHT_PT - 6.0));
                     if ui
                         .add(btn)
                         .on_hover_text(format!("Show {days}-day browse window ({lbl})"))
@@ -503,7 +503,7 @@ fn show_mode_controls(
                         egui::Stroke::NONE
                     })
                     .corner_radius(4.0)
-                    .min_size(egui::vec2(44.0, ROW1_CTRL_HEIGHT_PT - 4.0));
+                    .min_size(egui::vec2(44.0, ROW1_CTRL_HEIGHT_PT - 6.0));
                 if ui
                     .add(single_btn)
                     .on_hover_text("Single-pass imagery (exact acquisition date)")
@@ -534,7 +534,7 @@ fn show_mode_controls(
                     egui::Stroke::NONE
                 })
                 .corner_radius(4.0)
-                .min_size(egui::vec2(104.0, ROW1_CTRL_HEIGHT_PT - 4.0));
+                .min_size(egui::vec2(104.0, ROW1_CTRL_HEIGHT_PT - 6.0));
                 let cf_btn_resp = ui.add(cf_btn).on_hover_text(if is_single {
                     "Switch to trailing Cloud-Free Composite (click again to choose 7d / 14d / 30d)"
                 } else {
@@ -736,8 +736,10 @@ pub(crate) fn show_timeline(
         .show(ctx, |ui| {
             timeline_dock_frame()
                 .show(ui, |ui| {
-                    let inner_w = (pill_w - 28.0).max(260.0);
-                    ui.set_width(inner_w);
+                    // `timeline_dock_frame()` adds 14 pt inner margin + 1 pt stroke per side (30 pt total).
+                    let inner_w = (pill_w - 30.0).max(260.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 7.0;
 
                     let show_compare = inputs.context.active_temporal_layer.is_some() || cmp_active;
@@ -1001,30 +1003,8 @@ pub(crate) fn show_timeline(
                             }
                         }
 
-                        // Subtle muted `"Showing Nov 28"` provenance cue on wide desktops
-                        // when Cloud-Free displays an earlier winning pass than active_date.
-                        if !cmp_active
-                            && !split_secondary_row
-                            && inner_w >= 840.0
-                            && !effective_mode.is_single_pass()
-                            && let Some(win) = inputs.context.winning_center_date
-                            && win != active_date
-                        {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Showing {}",
-                                    format_short_month_day(win)
-                                ))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                            )
-                            .on_hover_text(format!(
-                                "Topmost pass inside trailing composite window: {}",
-                                win.format_iso()
-                            ));
-                        }
-
-                        // Inline Span Pills + Mode Toggle on wide desktop widths.
+                        // Inline Span Pills + Mode Toggle on wide desktop widths (fixed-left after
+                        // `◀ Prev [Date ▾] Next ▶` so toggling `Showing <date>` never shifts any button).
                         if !split_secondary_row {
                             if is_archive {
                                 ui.separator();
@@ -1042,6 +1022,31 @@ pub(crate) fn show_timeline(
                                     &mut actions,
                                 );
                             }
+                        }
+
+                        // Subtle muted `"Showing Nov 28"` provenance cue placed in the open flex
+                        // gap to the right of `Next ▶` and the fixed mode controls so toggling it
+                        // on/off keeps the dock width and every Row 1 button 100% stationary.
+                        if !cmp_active
+                            && !split_secondary_row
+                            && inner_w >= 840.0
+                            && !effective_mode.is_single_pass()
+                            && let Some(win) = inputs.context.winning_center_date
+                            && win != active_date
+                        {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Showing {}",
+                                    format_short_month_day(win)
+                                ))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                            )
+                            .on_hover_text(format!(
+                                "Topmost pass inside trailing composite window: {}",
+                                win.format_iso()
+                            ));
                         }
 
                         render_right_controls(ui, &mut actions);

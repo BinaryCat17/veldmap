@@ -454,8 +454,9 @@ fn mgrs_bounding_ball(bbox: [f64; 4]) -> (Ball, DVec3) {
     (Ball { centre, radius }, pts[4])
 }
 
-/// Enumerate visible 100 km MGRS tiles intersecting `camera`'s frustum, sorted
-/// closest-to-camera-center first.
+/// Enumerate visible 100 km MGRS tiles intersecting `camera`'s frustum, pinning
+/// the tile containing `camera.center()` at index `0` and sorting all remaining
+/// visible tiles closest-to-camera-center first.
 ///
 /// Returns an empty vector at coarse zoom (`viewport_mpp > VISUAL_EXIT_MPP * 1.1`)
 /// or over UPS polar regions (`lat < -80°` or `lat > 84°`).
@@ -503,12 +504,17 @@ pub(crate) fn visible_mgrs_tiles_for_camera(
     }
 
     let (clat, clon) = camera.center();
-    if let Some(code) = wgs84_to_mgrs_tile(clat, clon) {
-        candidates.insert(code);
+    let center_code = wgs84_to_mgrs_tile(clat, clon);
+    if let Some(code) = center_code.as_ref() {
+        candidates.insert(code.clone());
     }
     let (center_ecef, _) = WGS84.surface_ecef_and_normal(clat, clon);
 
-    let mut ranked: Vec<(f64, String)> = candidates
+    // Pin the exact MGRS tile containing `camera.center()` at index 0 so an
+    // adjacent UTM-zone square whose unclipped 100 km UTM midpoint happens to
+    // lie slightly closer across a 6° zone meridian (e.g. `38TKS` overtaking
+    // `37TFM` over Rostov at 63 km) never steals center-tile identity.
+    let mut ranked: Vec<(bool, f64, String)> = candidates
         .into_iter()
         .filter_map(|code| {
             let bbox = mgrs_tile_geo_bounds(&code)?;
@@ -516,13 +522,18 @@ pub(crate) fn visible_mgrs_tiles_for_camera(
             if !frustum.admits(&ball) {
                 return None;
             }
+            let is_center = center_code.as_deref() == Some(code.as_str());
             let dist_sq = mid_ecef.distance_squared(center_ecef);
-            Some((dist_sq, code))
+            Some((!is_center, dist_sq, code))
         })
         .collect();
 
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(_, code)| code).collect()
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.into_iter().map(|(_, _, code)| code).collect()
 }
 
 /// Compute an axis-aligned `[min_lon, min_lat, max_lon, max_lat]` geographic
