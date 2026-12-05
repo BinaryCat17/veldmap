@@ -1577,3 +1577,324 @@ fn inspector_zonal_hides_redundant_chart_for_single_epoch_single_polygon_and_kee
         "multi-polygon single-date zonal result must keep the 156 pt comparison box chart"
     );
 }
+
+#[test]
+fn inspector_zonal_table_renders_std_column_unclipped_at_348pt_and_scrolls_at_300pt() {
+    use crate::ui::shell::RIGHT_INSPECTOR_DEFAULT_WIDTH_PT;
+    use crate::ui::theme::apply_veldmap_theme;
+
+    fn collect_exact_text_clips(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Vec<(egui::Rect, egui::Rect)> {
+        fn walk(
+            shape: &egui::epaint::Shape,
+            clip_rect: egui::Rect,
+            needle: &str,
+            out: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().trim() == needle {
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        out.push((rect, clip_rect));
+                    }
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for ch in children {
+                        walk(ch, clip_rect, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, needle, &mut out);
+        }
+        out.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+        out
+    }
+
+    let s2_id = LayerId::from_raw_for_test(51);
+    let vec_id = VectorLayerId::from_raw_for_test(52);
+    let mut poly = make_aoi_poly(0, 0, "B-1", 4_612_000.0);
+    poly.name = "Boundary #1".to_owned();
+    let zonal = AnalyticsResult::Zonal(ZonalSeriesResult {
+        layer_id: s2_id,
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        aoi_name: "Drawn Boundaries".to_owned(),
+        formula_or_band: "NDVI".to_owned(),
+        unit: None,
+        crs: "EPSG:32637".to_owned(),
+        qa_mask_bits: Some(1 << 9),
+        weighting: WeightMode::Unweighted,
+        polygons: vec![poly],
+        epochs: vec![ZonalEpochInfo {
+            epoch_index: 0,
+            date_label: "2026-11-26".to_owned(),
+            timestamp_utc: "2026-11-26T08:00:00Z".to_owned(),
+        }],
+        rows: vec![PolygonEpochRow {
+            polygon_index: 0,
+            polygon_id: "B-1".to_owned(),
+            polygon_name: "Boundary #1".to_owned(),
+            epoch_index: 0,
+            date_label: "2026-11-26".to_owned(),
+            timestamp_utc: "2026-11-26T08:00:00Z".to_owned(),
+            scene_id: Some("S2B_37TFM_20261126".to_owned()),
+            status: EpochRowStatus::Ok,
+            stats: PolygonZonalStats {
+                valid_px: 1000,
+                qa_masked_px: 0,
+                nodata_px: 0,
+                area_m2: 4_612_000.0,
+                mean: Some(0.542),
+                min: Some(-0.123),
+                max: Some(0.842),
+                std_dev: Some(0.211),
+                ..PolygonZonalStats::default()
+            },
+            error: None,
+        }],
+        secondary_metrics: Vec::new(),
+    });
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState {
+        open: true,
+        tab: InspectorTab::Analytics,
+        width_pt: RIGHT_INSPECTOR_DEFAULT_WIDTH_PT,
+        ..InspectorState::default()
+    };
+
+    // 1. At default 348 pt Inspector width under live VeldMap theme (7 pt global button_padding),
+    //    BOTH the 3×2 KPI card AND the Zonal summary table below must render `Std` (`0.211`),
+    //    `Min` (`-0.123`), `Max` (`0.842`), and `"Std"` header completely unclipped!
+    let settled = harness.run_two_frames(|ui| {
+        apply_veldmap_theme(ui.ctx());
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&zonal),
+                result_vector_id: Some(vec_id),
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    let card_rect = settled.value.1.expect("open 348 pt inspector rect");
+    assert!(
+        (card_rect.width() - RIGHT_INSPECTOR_DEFAULT_WIDTH_PT).abs() <= 1.0,
+        "expected exact 348 pt Inspector card width, got {:.1}",
+        card_rect.width()
+    );
+
+    for needle in ["Std", "0.211", "-0.123", "0.842"] {
+        let hits = collect_exact_text_clips(&settled.output.shapes, needle);
+        assert!(
+            hits.len() >= 2,
+            "expected '{needle}' in both KPI card and Zonal summary table, found {} hits",
+            hits.len()
+        );
+        for (text_rect, clip_rect) in &hits {
+            assert!(
+                text_rect.left() >= clip_rect.left() - 0.5
+                    && text_rect.right() <= clip_rect.right() + 0.5,
+                "'{needle}' ({text_rect:?}) was horizontally clipped by {clip_rect:?} at 348 pt Inspector width"
+            );
+            assert!(
+                text_rect.right() <= card_rect.right() + 0.5,
+                "'{needle}' ({text_rect:?}) escaped 348 pt card right edge {:.1}",
+                card_rect.right()
+            );
+        }
+    }
+
+    // 2. At narrow 300 pt Inspector width with extra columns (Slope ° + Severity),
+    //    ScrollArea::both() activates horizontal scrolling cleanly inside card bounds
+    //    without any painted rect escaping the card edge (and KPI card still shows `0.080`).
+    let wide_zonal = AnalyticsResult::Zonal(sample_zonal_with_slope_and_dnbr());
+    state.width_pt = INSPECTOR_MIN_WIDTH_PT;
+    let narrow = harness.run_two_frames(|ui| {
+        apply_veldmap_theme(ui.ctx());
+        ui.ctx()
+            .all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&wide_zonal),
+                result_vector_id: Some(vec_id),
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    let narrow_card = narrow.value.1.expect("open 300 pt inspector rect");
+    assert!((narrow_card.width() - INSPECTOR_MIN_WIDTH_PT).abs() <= 1.0);
+    assert!(
+        !collect_exact_text_clips(&narrow.output.shapes, "0.080").is_empty(),
+        "KPI card must display Std '0.080' unclipped even at 300 pt Inspector width"
+    );
+    let mut found_hscroll = false;
+    fn check_narrow_shapes(
+        shape: &egui::epaint::Shape,
+        clip_rect: egui::Rect,
+        card_rect: egui::Rect,
+        found_hscroll: &mut bool,
+    ) {
+        match shape {
+            egui::epaint::Shape::Vec(children) => {
+                for ch in children {
+                    check_narrow_shapes(ch, clip_rect, card_rect, found_hscroll);
+                }
+            }
+            egui::epaint::Shape::Rect(rs) => {
+                let clipped = rs.rect.intersect(clip_rect);
+                if clipped.is_positive() {
+                    assert!(
+                        clipped.right() <= card_rect.right() + 0.5,
+                        "300 pt Inspector rect {clipped:?} escaped card right edge {:.1}",
+                        card_rect.right()
+                    );
+                    if rs.rect.height() >= 1.0
+                        && rs.rect.height() <= 14.0
+                        && rs.rect.width() >= 40.0
+                        && rs.rect.left() >= card_rect.left()
+                        && rs.rect.right() <= card_rect.right() + 0.5
+                    {
+                        *found_hscroll = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in &narrow.output.shapes {
+        check_narrow_shapes(&cs.shape, cs.clip_rect, narrow_card, &mut found_hscroll);
+    }
+    assert!(
+        found_hscroll,
+        "300 pt Inspector wide Zonal table must expose a horizontal scrollbar inside card bounds ({narrow_card:?})"
+    );
+
+    // Horizontally scrolling the 300 pt wide Zonal table brings `Std` (`0.080`) cleanly
+    // into the visible clip rect with zero clipping!
+    let table_anchor = collect_exact_text_clips(&narrow.output.shapes, "Ridge Stand 1")
+        .into_iter()
+        .next()
+        .expect("Ridge Stand 1 row visible in 300 pt wide table")
+        .0
+        .center();
+    let wheel_events = vec![
+        egui::Event::PointerMoved(table_anchor),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-240.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let mut scrolled = harness.run_frame(wheel_events, |ui| {
+        apply_veldmap_theme(ui.ctx());
+        ui.ctx()
+            .all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&wide_zonal),
+                result_vector_id: Some(vec_id),
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    for _ in 0..8 {
+        scrolled = harness.run_frame(Vec::new(), |ui| {
+            apply_veldmap_theme(ui.ctx());
+            ui.ctx()
+                .all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
+            show_inspector_floating(
+                ui.ctx(),
+                vp,
+                InspectorInputs {
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &[],
+                    aois: &[],
+                    vector_summaries: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&wide_zonal),
+                    result_vector_id: Some(vec_id),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut av,
+                &mut state,
+            )
+        });
+    }
+    let std_after_scroll = collect_exact_text_clips(&scrolled.output.shapes, "0.080");
+    assert!(
+        std_after_scroll.len() >= 2,
+        "scrolling 300 pt wide Zonal table right must reveal table Std cell '0.080', found {} hits",
+        std_after_scroll.len()
+    );
+    for (text_rect, clip_rect) in &std_after_scroll {
+        assert!(
+            text_rect.left() >= clip_rect.left() - 0.5
+                && text_rect.right() <= clip_rect.right() + 0.5,
+            "scrolled Std cell '0.080' ({text_rect:?}) must render unclipped inside {clip_rect:?}"
+        );
+    }
+}

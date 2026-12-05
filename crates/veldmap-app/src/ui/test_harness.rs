@@ -327,7 +327,7 @@ pub(super) fn sample_cop_dem_layer(id: LayerId) -> LayerSummary {
                 preset: DemMosaicPreset::CopDemGlo30,
                 terrain_drape: true,
                 open_geocells: 1,
-                max_open_geocells: 40,
+                max_open_geocells: 72,
                 visible_geocells: 1,
                 visible_open_geocells: 1,
                 visible_ocean_geocells: 0,

@@ -102,7 +102,7 @@ fn sample_dem_drape(id: u64, visible: bool) -> LayerSummary {
             },
             terrain_drape: true,
             open_geocells: 1,
-            max_open_geocells: 40,
+            max_open_geocells: 72,
             loading_geocells: 0,
             failed_geocells: 0,
             ocean_geocells_cached: 0,

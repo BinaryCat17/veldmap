@@ -31,16 +31,50 @@ pub(crate) const MAX_DEM_MOSAIC_REGIONAL_MPP: f64 = 1_500.0;
 /// actively streaming so zooming right around 1,500 m/px never flickers.
 pub(crate) const MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP: f64 = 1_650.0;
 
-/// Regional overview tier entry geocell cap (`<= 36` geocells).
-pub(crate) const MAX_DEM_MOSAIC_REGIONAL_GEOCELLS: usize = 36;
+/// Regional overview tier entry geocell cap (`<= 64` geocells so wide-aspect
+/// 500 km regional views such as `1280×800` / `1920×1200` at 45°N stream
+/// cleanly without tripping `TooCoarse`).
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_GEOCELLS: usize = 64;
 
-/// Regional overview tier hysteresis exit geocell cap (`<= 40` geocells) when
+/// Regional overview tier hysteresis exit geocell cap (`<= 72` geocells) when
 /// already actively streaming.
-pub(crate) const MAX_DEM_MOSAIC_REGIONAL_EXIT_GEOCELLS: usize = 40;
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_EXIT_GEOCELLS: usize = 72;
 
-/// Minimum pyramid level enforced during `RegionalOverview` streaming so
-/// regional views fetch only tiny coarse COG overviews (`level >= 3`).
-pub(crate) const REGIONAL_OVERVIEW_MIN_LEVEL: u8 = 3;
+/// Minimum pyramid level enforced during `RegionalOverview` streaming when
+/// `visible_geocells <= 36` so regional views fetch only coarse COG overviews
+/// (`level >= 3`).
+const REGIONAL_OVERVIEW_MIN_LEVEL: u8 = 3;
+
+/// Visible geocell count above which `RegionalOverview` steps down one extra
+/// pyramid level (`level >= 4`) so wide 37..=72 geocell regional views keep
+/// VRAM `<= 40–60 MiB`.
+const REGIONAL_WIDE_OVERVIEW_GEOCELLS: usize = 36;
+
+/// Minimum pyramid level enforced during wide `RegionalOverview` streaming
+/// (`visible_geocells > 36`).
+const REGIONAL_WIDE_OVERVIEW_MIN_LEVEL: u8 = 4;
+
+/// Minimum pyramid level enforced for a DEM mosaic LOD tier and visible
+/// geocell count:
+/// - `Detailed` / `TooCoarse`: `0` (full native 30 m pyramid)
+/// - `RegionalOverview` (`<= 36` visible geocells): `3`
+/// - `RegionalOverview` (`> 36` visible geocells): `4` (bounding wide regional
+///   views to `<= 40–60 MiB` VRAM).
+pub(crate) const fn min_pyramid_level_for_tier(
+    tier: DemMosaicLodTier,
+    visible_geocells: usize,
+) -> u8 {
+    match tier {
+        DemMosaicLodTier::RegionalOverview => {
+            if visible_geocells > REGIONAL_WIDE_OVERVIEW_GEOCELLS {
+                REGIONAL_WIDE_OVERVIEW_MIN_LEVEL
+            } else {
+                REGIONAL_OVERVIEW_MIN_LEVEL
+            }
+        }
+        DemMosaicLodTier::Detailed | DemMosaicLodTier::TooCoarse => 0,
+    }
+}
 
 /// Deterministic `1°×1°` geographic geocell addressed by its southwest integer
 /// degree corner `(lat_deg ∈ -90..=89, lon_deg ∈ -180..=179)`.
@@ -415,9 +449,10 @@ pub(crate) enum DemMosaicLodTier {
     /// Full-resolution 30 m streaming (`<= 650 m/px` and `<= 16` geocells,
     /// with exit hysteresis up to `715 m/px` / `18` geocells).
     Detailed,
-    /// Coarse overview-only regional tier (`650..=1,500 m/px` or `17..=36`
-    /// geocells, with exit hysteresis up to `1,650 m/px` / `40` geocells),
-    /// clamping pyramid selection to `level >= 3`.
+    /// Coarse overview-only regional tier (`650..=1,500 m/px` or `17..=64`
+    /// geocells, with exit hysteresis up to `1,650 m/px` / `72` geocells),
+    /// clamping pyramid selection to `level >= 3` (`level >= 4` when
+    /// `visible_geocells > 36`).
     RegionalOverview,
     /// Zoomed out past the regional cutoff; pause streaming and hide colorbar.
     #[default]
@@ -462,8 +497,8 @@ pub(crate) fn visible_geocells_for_camera(
 /// two-band hysteresis driven by `prev_tier`:
 /// - `Detailed -> RegionalOverview` exit extends from `650 m/px` / `16`
 ///   geocells to `715 m/px` / `18` geocells;
-/// - active -> `TooCoarse` exit extends from `1,500 m/px` / `36` geocells to
-///   `1,650 m/px` / `40` geocells.
+/// - active -> `TooCoarse` exit extends from `1,500 m/px` / `64` geocells to
+///   `1,650 m/px` / `72` geocells.
 ///
 /// Results are sorted closest-to-center first.
 pub(crate) fn visible_geocells_for_camera_with_hysteresis(

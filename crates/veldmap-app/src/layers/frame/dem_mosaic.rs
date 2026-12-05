@@ -7,7 +7,7 @@ use crate::render::{
 };
 
 use super::super::dem_mosaic::{
-    DemMosaicLayerData, DemMosaicLodTier, GeocellCoord, REGIONAL_OVERVIEW_MIN_LEVEL,
+    DemMosaicLayerData, GeocellCoord, min_pyramid_level_for_tier,
     visible_geocells_for_camera_with_hysteresis,
 };
 use super::{
@@ -48,10 +48,7 @@ pub(super) fn prepare_dem_mosaic_layer(
         ctx,
     );
 
-    let min_level = match dm.lod_tier() {
-        DemMosaicLodTier::RegionalOverview => REGIONAL_OVERVIEW_MIN_LEVEL,
-        DemMosaicLodTier::Detailed | DemMosaicLodTier::TooCoarse => 0,
-    };
+    let min_level = min_pyramid_level_for_tier(dm.lod_tier(), visible_coords.len());
 
     let mut plans = Vec::with_capacity(visible_open_count);
     for coord in visible_coords {

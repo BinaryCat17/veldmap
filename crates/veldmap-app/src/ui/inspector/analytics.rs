@@ -169,6 +169,13 @@ fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
     }
 }
 
+/// Compact `9.0 pt` monospace text matching `RichText::small()` height for
+/// dense numeric Inspector Zonal summary columns so `Min`, `Max`, and `Std`
+/// fit unclipped at the default `348 pt` Inspector width.
+fn table_mono(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).font(egui::FontId::monospace(9.0))
+}
+
 fn weight_mode_short_label(mode: WeightMode) -> &'static str {
     mode.label()
 }
@@ -692,15 +699,20 @@ fn show_zonal_results(
 
     ui.add_space(6.0);
     let table_max_w = ui.available_width().max(200.0);
+    let table_max_h = ui.available_height().max(120.0);
     egui::ScrollArea::both()
         .id_salt("inspector_zonal_results_scroll")
         .max_width(table_max_w)
-        .auto_shrink([false, false])
+        .max_height(table_max_h)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().button_padding = egui::vec2(1.0, 1.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
             egui::Grid::new("inspector_zonal_results_grid")
                 .striped(true)
                 .min_col_width(0.0)
-                .spacing([6.0, 3.0])
+                .spacing([3.5, 3.0])
                 .show(ui, |ui| {
                     let sort_col = &mut analytics_view.zonal_sort_col;
                     let sort_asc = &mut analytics_view.zonal_sort_asc;
@@ -800,8 +812,9 @@ fn show_zonal_results(
                         };
                         let name_resp = ui
                             .horizontal(|ui| {
-                                ui.set_max_width(108.0);
-                                paint_color_swatch(ui, 7.0, 1.5, series_color(row.polygon_index));
+                                ui.set_max_width(76.0);
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                paint_color_swatch(ui, 6.0, 1.5, series_color(row.polygon_index));
                                 ui.add(
                                     egui::Button::selectable(
                                         is_sel,
@@ -824,11 +837,11 @@ fn show_zonal_results(
                             next_hover = Some(row.polygon_index);
                         }
 
-                        ui.label(small_mono(format::format_area_m2(row.area_m2)));
+                        ui.label(table_mono(format::format_area_m2(row.area_m2)));
                         if let Some(m) = row.mean {
-                            ui.label(small_mono(format!("{m:.3}")));
+                            ui.label(table_mono(format!("{m:.3}")));
                         } else {
-                            ui.colored_label(status_color(row.status), small_mono(fmt_opt_4(None)));
+                            ui.colored_label(status_color(row.status), table_mono(fmt_opt_4(None)));
                         }
 
                         if show_delta {
@@ -840,27 +853,27 @@ fn show_zonal_results(
                                 } else {
                                     theme::TEXT_PRIMARY
                                 };
-                                ui.colored_label(col, small_mono(format!("{d:+.3}")));
+                                ui.colored_label(col, table_mono(format!("{d:+.3}")));
                             } else {
-                                ui.weak(small_mono("—"));
+                                ui.weak(table_mono("—"));
                             }
                         }
 
                         if show_slope {
                             if let Some(slope) = row.slope_mean_deg {
-                                ui.label(small_mono(format!("{slope:.1}°")));
+                                ui.label(table_mono(format!("{slope:.1}°")));
                             } else if let Some(st) = row.slope_status {
-                                ui.colored_label(status_color(st), small_mono("—"));
+                                ui.colored_label(status_color(st), table_mono("—"));
                             } else {
-                                ui.weak(small_mono("—"));
+                                ui.weak(table_mono("—"));
                             }
                         }
 
                         let valid_label = row.qa_masked.format_valid_cell();
                         let valid_resp = if row.qa_masked.valid_percent() == Some(0.0) {
-                            ui.colored_label(WARN_TEXT_COLOR, small_mono(valid_label))
+                            ui.colored_label(WARN_TEXT_COLOR, table_mono(valid_label))
                         } else {
-                            ui.label(small_mono(valid_label))
+                            ui.label(table_mono(valid_label))
                         };
                         valid_resp.on_hover_text("Percentage of unmasked valid pixels in the AOI");
 
@@ -871,7 +884,7 @@ fn show_zonal_results(
                                     egui::RichText::new(sev.label()).small().strong(),
                                 );
                             } else {
-                                ui.weak(small_mono("—"));
+                                ui.weak(table_mono("—"));
                             }
                         } else if show_delta {
                             match &row.alert {
@@ -897,9 +910,9 @@ fn show_zonal_results(
                         }
                         for stat in [row.min, row.max, row.std_dev] {
                             if let Some(v) = stat {
-                                ui.label(small_mono(format!("{v:.3}")));
+                                ui.label(table_mono(format!("{v:.3}")));
                             } else {
-                                ui.weak(small_mono("—"));
+                                ui.weak(table_mono("—"));
                             }
                         }
                         ui.end_row();

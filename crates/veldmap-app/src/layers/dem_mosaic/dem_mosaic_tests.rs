@@ -4,7 +4,8 @@ use veldmap_core::sync::CancelToken;
 use super::{
     DEFAULT_COP_DEM_GLO30_BASE_URL, DemMosaicGeocellComplete, DemMosaicLayerData, DemMosaicLodTier,
     DemMosaicOpenRequest, GeocellBitset, GeocellCoord, MAX_OPEN_GEOCELLS, VisibleGeocellQuery,
-    visible_geocells_for_camera, visible_geocells_for_camera_with_hysteresis,
+    min_pyramid_level_for_tier, visible_geocells_for_camera,
+    visible_geocells_for_camera_with_hysteresis,
 };
 
 #[test]
@@ -181,15 +182,17 @@ fn visible_geocells_enforces_coarse_cutoff_and_sorts_center_first() {
     );
     assert_eq!(mb500_tier, DemMosaicLodTier::RegionalOverview);
 
-    // Geocell-count hysteresis (`37..=40` geocells at 500 km, 900×800):
+    // Geocell-count hysteresis (`65..=72` geocells):
     // rejected when entering (`TooCoarse`), stays active when already streaming (`RegionalOverview`).
-    let frustum_mb500_wide = mont_blanc_500km.frustum(900.0 / 800.0);
+    let mont_blanc_540km = Camera::at(45.85, 6.86, 540_000.0);
+    let frustum_mb540_wide = mont_blanc_540km.frustum(1280.0 / 800.0);
+    let mpp_mb540 = mont_blanc_540km.metres_per_pixel(800.0);
     assert_eq!(
         visible_geocells_for_camera_with_hysteresis(
-            &mont_blanc_500km,
-            &frustum_mb500_wide,
-            mpp_mb500,
-            900,
+            &mont_blanc_540km,
+            &frustum_mb540_wide,
+            mpp_mb540,
+            1280,
             800,
             DemMosaicLodTier::TooCoarse,
         ),
@@ -199,19 +202,19 @@ fn visible_geocells_enforces_coarse_cutoff_and_sorts_center_first() {
         coords: hyst_cells,
         tier: hyst_tier,
     } = visible_geocells_for_camera_with_hysteresis(
-        &mont_blanc_500km,
-        &frustum_mb500_wide,
-        mpp_mb500,
-        900,
+        &mont_blanc_540km,
+        &frustum_mb540_wide,
+        mpp_mb540,
+        1280,
         800,
         DemMosaicLodTier::RegionalOverview,
     )
     else {
-        panic!("37..=40 geocell view must stay active under hysteresis");
+        panic!("65..=72 geocell view must stay active under hysteresis");
     };
     assert!(
-        hyst_cells.len() > 36 && hyst_cells.len() <= 40,
-        "expected 37..=40 geocells in hysteresis band, got {}",
+        hyst_cells.len() > 64 && hyst_cells.len() <= 72,
+        "expected 65..=72 geocells in hysteresis band, got {}",
         hyst_cells.len()
     );
     assert_eq!(hyst_tier, DemMosaicLodTier::RegionalOverview);
@@ -801,4 +804,79 @@ fn dem_mosaic_relief_blend_mode_round_trip_uses_multiply_baseline() {
         ReliefBlendMode::Normal,
         "reloaded DemMosaic must preserve user-edited Normal blend mode"
     );
+}
+
+#[test]
+fn mont_blanc_500km_regional_overview_handles_wide_and_hidpi_viewports_and_clamps_level_4() {
+    // Regression test for live desktop gate over Mont Blanc (45.85°N, 6.86°E)
+    // at height_m = 500_000 on 1280×800 logical (and 1920×1200 physical / 1.5× DPI):
+    // spans > 36 geocells yet stays well under 1,500 m/px, so it MUST enter
+    // RegionalOverview (NOT TooCoarse) and clamp pyramid selection to level >= 4.
+    let cam_500km = Camera::at(45.85, 6.86, 500_000.0);
+    for (width_px, height_px) in [(1280_u32, 800_u32), (1920_u32, 1200_u32)] {
+        let aspect = f64::from(width_px) / f64::from(height_px);
+        let frustum = cam_500km.frustum(aspect);
+        let mpp = cam_500km.metres_per_pixel(f64::from(height_px));
+        let VisibleGeocellQuery::Geocells { coords, tier } =
+            visible_geocells_for_camera(&cam_500km, &frustum, mpp, width_px, height_px)
+        else {
+            panic!(
+                "Mont Blanc 500 km at {width_px}×{height_px} (mpp={mpp:.2}) must enter RegionalOverview, not TooCoarse"
+            );
+        };
+        assert_eq!(tier, DemMosaicLodTier::RegionalOverview);
+        assert!(
+            coords.len() > 36 && coords.len() <= 64,
+            "Mont Blanc 500 km at {width_px}×{height_px} should span 37..=64 geocells, got {}",
+            coords.len()
+        );
+        assert_eq!(
+            min_pyramid_level_for_tier(tier, coords.len()),
+            4,
+            "wide RegionalOverview (> 36 geocells) must clamp pyramid selection to level >= 4"
+        );
+    }
+
+    // Verify level clamp boundary cleanly steps 3 -> 4 at 36 -> 37 geocells.
+    assert_eq!(
+        min_pyramid_level_for_tier(DemMosaicLodTier::Detailed, 16),
+        0
+    );
+    assert_eq!(
+        min_pyramid_level_for_tier(DemMosaicLodTier::RegionalOverview, 36),
+        3
+    );
+    assert_eq!(
+        min_pyramid_level_for_tier(DemMosaicLodTier::RegionalOverview, 37),
+        4
+    );
+    assert_eq!(
+        min_pyramid_level_for_tier(DemMosaicLodTier::TooCoarse, 0),
+        0
+    );
+
+    // Orbital 3,000 km altitude over Mont Blanc MUST remain TooCoarse (cold and warm).
+    let cam_3000km = Camera::at(45.85, 6.86, 3_000_000.0);
+    for (width_px, height_px) in [(1280_u32, 800_u32), (1920_u32, 1200_u32)] {
+        let aspect = f64::from(width_px) / f64::from(height_px);
+        let frustum = cam_3000km.frustum(aspect);
+        let mpp = cam_3000km.metres_per_pixel(f64::from(height_px));
+        assert_eq!(
+            visible_geocells_for_camera(&cam_3000km, &frustum, mpp, width_px, height_px),
+            VisibleGeocellQuery::TooCoarse,
+            "3,000 km orbital view at {width_px}×{height_px} must be TooCoarse"
+        );
+        assert_eq!(
+            visible_geocells_for_camera_with_hysteresis(
+                &cam_3000km,
+                &frustum,
+                mpp,
+                width_px,
+                height_px,
+                DemMosaicLodTier::RegionalOverview,
+            ),
+            VisibleGeocellQuery::TooCoarse,
+            "3,000 km orbital view must exit RegionalOverview into TooCoarse"
+        );
+    }
 }

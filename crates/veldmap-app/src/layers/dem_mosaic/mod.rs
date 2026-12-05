@@ -1,5 +1,5 @@
 //! Global COP-DEM GLO-30 virtual mosaic (`DemMosaicLayer`) state machine:
-//! bounded open-geocell LRU (`<= 40`, [`MAX_OPEN_GEOCELLS`]) via [`AsyncSlotCache`], full-planet
+//! bounded open-geocell LRU (`<= 72`, [`MAX_OPEN_GEOCELLS`]) via [`AsyncSlotCache`], full-planet
 //! `180×360` (`8 KiB`) runtime `404` ocean negative bitset, off-screen stream
 //! deactivation, and single-logical-pyramid VRAM appetite accounting.
 
@@ -26,7 +26,7 @@ use super::style::ReliefStyle;
 pub(crate) use geocell::visible_geocells_for_camera;
 pub(crate) use geocell::{
     DemMosaicLodTier, GeocellBitset, GeocellCoord, MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP,
-    MAX_DEM_MOSAIC_REGIONAL_MPP, REGIONAL_OVERVIEW_MIN_LEVEL, VisibleGeocellQuery,
+    MAX_DEM_MOSAIC_REGIONAL_MPP, VisibleGeocellQuery, min_pyramid_level_for_tier,
     visible_geocells_for_camera_with_hysteresis,
 };
 #[cfg(test)]
@@ -39,9 +39,9 @@ pub(crate) use types::{
 };
 
 /// Maximum concurrently open `1°×1°` remote DEM geocells per mosaic layer
-/// (sized to accommodate the 36-geocell regional overview tier + hysteresis
-/// up to 40 without LRU thrashing).
-pub(crate) const MAX_OPEN_GEOCELLS: usize = 40;
+/// (sized to accommodate the 64-geocell regional overview tier + hysteresis
+/// up to 72 without LRU thrashing).
+pub(crate) const MAX_OPEN_GEOCELLS: usize = 72;
 
 /// Maximum simultaneous in-flight geocell HTTP opens per mosaic layer.
 pub(crate) const MAX_IN_FLIGHT_GEOCELL_OPENS: usize = 4;
