@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::clamp_opacity;
 
@@ -14,7 +13,7 @@ use super::super::crs_override::CrsOverride;
 use super::super::local_lens::LocalLensSpec;
 use super::super::style::LayerStyleSpec;
 use super::remote::SavedRemoteAssetRef;
-use super::{default_one_f32, default_true};
+use super::{default_one_f32, default_true, is_default_opacity, is_true};
 
 /// Saved local single-raster entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,15 +22,14 @@ pub(crate) struct SavedLocalRasterEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     pub(crate) path: PathBuf,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
-    pub(crate) opacity: f32,
     #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lossy_opt"
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
     )]
+    pub(crate) opacity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) crs_override: Option<CrsOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) style: Option<LayerStyleSpec>,
@@ -81,9 +79,12 @@ pub(crate) struct SavedRemoteCogEntry {
     #[serde(flatten)]
     pub(crate) remote: SavedRemoteAssetRef,
     pub(crate) title: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
+    )]
     pub(crate) opacity: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) style: Option<LayerStyleSpec>,

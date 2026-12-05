@@ -1065,3 +1065,177 @@ fn bracket_and_alt_arrow_shortcuts_emit_timeline_step_without_panning_globe() {
         "`[` must not step Timeline while a TextEdit holds keyboard focus"
     );
 }
+
+#[test]
+fn desktop_file_shortcuts_route_ctrl_o_s_q_and_respect_focus_and_blocking_modals() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let dispatch = |key: egui::Key, modifiers: egui::Modifiers, blocked: bool| {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let mut emitted = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                emitted = desktop_file_shortcut_from_input(ui.ctx(), blocked);
+            },
+        );
+        out.textures_delta.clear();
+        emitted
+    };
+
+    // 1. Ctrl+O / Ctrl+S / Ctrl+Q fire cleanly when unblocked.
+    assert_eq!(
+        dispatch(egui::Key::O, egui::Modifiers::CTRL, false),
+        Some(DesktopFileShortcut::OpenFiles)
+    );
+    assert_eq!(
+        dispatch(egui::Key::S, egui::Modifiers::CTRL, false),
+        Some(DesktopFileShortcut::Save)
+    );
+    assert_eq!(
+        dispatch(egui::Key::Q, egui::Modifiers::CTRL, false),
+        Some(DesktopFileShortcut::Quit)
+    );
+
+    // 2. Unmodified keys or Shift-modified keys do not trigger file shortcuts.
+    assert_eq!(dispatch(egui::Key::O, egui::Modifiers::NONE, false), None);
+    assert_eq!(dispatch(egui::Key::S, egui::Modifiers::NONE, false), None);
+    assert_eq!(dispatch(egui::Key::Q, egui::Modifiers::NONE, false), None);
+    assert_eq!(
+        dispatch(
+            egui::Key::S,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            false
+        ),
+        None
+    );
+
+    // 3. Blocking modal suppresses Ctrl+O / Ctrl+S / Ctrl+Q.
+    assert_eq!(dispatch(egui::Key::O, egui::Modifiers::CTRL, true), None);
+    assert_eq!(dispatch(egui::Key::S, egui::Modifiers::CTRL, true), None);
+    assert_eq!(dispatch(egui::Key::Q, egui::Modifiers::CTRL, true), None);
+
+    // 4. Focused TextEdit suppresses Ctrl+S / Ctrl+O / Ctrl+Q.
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::build_font_definitions());
+    let mut text = String::new();
+    let mut out1 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.0),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let r = ui.text_edit_singleline(&mut text);
+                r.request_focus();
+            });
+        },
+    );
+    out1.textures_delta.clear();
+    let mut emitted_while_typing = None;
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.016),
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = ui.text_edit_singleline(&mut text);
+            });
+            emitted_while_typing = desktop_file_shortcut_from_input(ui.ctx(), false);
+        },
+    );
+    out2.textures_delta.clear();
+    assert_eq!(
+        emitted_while_typing, None,
+        "Ctrl+S must not fire while a TextEdit holds keyboard focus"
+    );
+
+    // 4b. Auto-repeated key events (`repeat: true`) must be ignored so holding
+    //     Ctrl+O / Ctrl+S / Ctrl+Q never spams dialogs or quit triggers.
+    let mut emitted_repeat = None;
+    let mut out_rep = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.032),
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::O,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+                egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            emitted_repeat = desktop_file_shortcut_from_input(ui.ctx(), false);
+        },
+    );
+    out_rep.textures_delta.clear();
+    assert_eq!(
+        emitted_repeat, None,
+        "repeated Ctrl+O/S/Q keydown events must be ignored"
+    );
+
+    // 5. Ctrl+S routing predicate: active file-backed vector or oversized Drawn AOI
+    //    saves vector; inline-persisted Drawn AOI or non-editing saves project.
+    let vec_id = VectorLayerId::from_raw_for_test(9);
+    assert_eq!(
+        resolve_ctrl_s_save_target(false, Some(vec_id), true, true, false),
+        CtrlSSaveTarget::Project
+    );
+    assert_eq!(
+        resolve_ctrl_s_save_target(true, Some(vec_id), false, false, true),
+        CtrlSSaveTarget::Project,
+        "inline-persisted Drawn AOI routes Ctrl+S to Save Project"
+    );
+    assert_eq!(
+        resolve_ctrl_s_save_target(true, Some(vec_id), false, false, false),
+        CtrlSSaveTarget::ActiveVectorSaveAs(vec_id),
+        "oversized Drawn AOI exceeding inline cap routes Ctrl+S to ActiveVectorSaveAs"
+    );
+    assert_eq!(
+        resolve_ctrl_s_save_target(true, Some(vec_id), true, true, false),
+        CtrlSSaveTarget::ActiveVectorInPlace
+    );
+    assert_eq!(
+        resolve_ctrl_s_save_target(true, Some(vec_id), true, false, false),
+        CtrlSSaveTarget::ActiveVectorSaveAs(vec_id)
+    );
+}

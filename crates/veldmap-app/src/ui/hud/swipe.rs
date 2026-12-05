@@ -28,6 +28,7 @@ pub(crate) enum CompareDatesMode {
     Swipe {
         left_label: String,
         right_label: String,
+        swapped: bool,
     },
     Fade {
         blend_t: f32,
@@ -115,8 +116,8 @@ impl SwipeHudMode {
     pub(crate) fn side_labels(&self, layers: &[LayerListEntry]) -> (String, String) {
         match self {
             Self::BetweenLayers { left, right } => (
-                format_swipe_side_label(*left, layers),
-                format_swipe_side_label(*right, layers),
+                format!("A (Left): {}", format_swipe_side_label(*left, layers)),
+                format!("B (Right): {}", format_swipe_side_label(*right, layers)),
             ),
             Self::IntraLayerEpochs {
                 left_label,

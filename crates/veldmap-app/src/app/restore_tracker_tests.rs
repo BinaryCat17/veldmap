@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::tile::BandKey;
 
@@ -8,8 +7,9 @@ use super::*;
 use crate::band_math::BandMathMode;
 use crate::colormap::ColormapId;
 use crate::layers::{
-    BandKeyWire, BandMathStyleSpec, CrsOverride, LayerStyleSpec, SavedBandAssetSource,
-    SavedBandMathEntry, SavedRemoteAssetRef, SavedRemoteCogEntry, StacCogAuthMode, StretchPreset,
+    BandKeyWire, BandMathDisplaySpec, BandMathStyleSpec, CrsOverride, LayerStyleSpec,
+    SavedBandAssetSource, SavedBandMathEntry, SavedRemoteAssetRef, SavedRemoteCogEntry,
+    StacCogAuthMode, StretchPreset, TrackStyleSpec,
 };
 
 #[test]
@@ -19,12 +19,14 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
     let vector_a = PathBuf::from("/mnt/nas/a.geojson");
 
     let custom_style = LayerStyleSpec {
-        stretch_preset: Some(StretchPreset::Custom),
-        stretch_min: Some(0.1),
-        stretch_max: Some(0.9),
-        custom_stretch_range: true,
-        colormap: Some(ColormapId::Viridis),
-        invert_colormap: true,
+        track: Some(TrackStyleSpec::Scientific {
+            stretch_preset: Some(StretchPreset::Custom),
+            stretch_min: Some(0.1),
+            stretch_max: Some(0.9),
+            custom_stretch_range: true,
+            colormap: Some(ColormapId::Viridis),
+            invert_colormap: true,
+        }),
         ..LayerStyleSpec::default()
     };
     let saved_local = SavedLayerEntry::with_style(
@@ -81,23 +83,18 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         qa: None,
         style: BandMathStyleSpec {
             recipe_id: Some("ndvi".to_owned()),
-            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
-            recipe_label: "NDVI".to_owned(),
-            output_unit: None,
-            requires_vertical_metres: false,
-            colormap: ColormapId::RdYlGn,
-            invert_colormap: false,
-            stretch_min: -0.2,
-            stretch_max: 0.85,
-            default_scalar_range: (-0.2, 0.85),
-            rgb_min: [0.0; 3],
-            rgb_max: [0.35; 3],
-            default_rgb_range: ([0.0; 3], [0.35; 3]),
-            rgb_gamma: 1.0,
-            qa_schema: QaMaskSchema::sentinel2_scl(),
-            qa_mask_enabled: false,
-            qa_mask_bits: 0,
-            qa_dilation_px: 1,
+            mode: Some(BandMathMode::scalar(
+                BandExpr::normalized_diff(0, 1),
+                DiffSign::PostMinusPre,
+            )),
+            display: Some(BandMathDisplaySpec::Scalar {
+                colormap: Some(ColormapId::RdYlGn),
+                invert_colormap: false,
+                stretch_min: Some(-0.2),
+                stretch_max: Some(0.85),
+            }),
+            qa_mask_enabled: Some(false),
+            ..BandMathStyleSpec::default()
         },
     }));
 
@@ -111,12 +108,13 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
     tracker.push_layer(id_bm, Some(2), saved_bm.clone());
     tracker.push_vector(
         id_vec,
-        SavedVectorEntry {
+        SavedVectorEntry::File {
             path: vector_a.clone(),
+            layer_name: None,
             visible: true,
             opacity: 0.7,
             outline_only: true,
-            ..SavedVectorEntry::default()
+            style: Default::default(),
         },
     );
 
@@ -157,15 +155,21 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
 }
 
 #[test]
-fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order_and_offline_restores()
- {
+fn session_restore_tracker_preserves_order_and_id_swipe_across_out_of_order_and_offline_restores() {
     let mut tracker = SessionRestoreTracker::default();
-    let e0 = SavedLayerEntry::new(PathBuf::from("/data/l0.tif"), true, 1.0, None);
-    let e1 = SavedLayerEntry::new(PathBuf::from("/data/l1.tif"), true, 1.0, None);
-    let e2 = SavedLayerEntry::new(PathBuf::from("/data/l2.tif"), true, 1.0, None);
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/data/l0.tif"), true, 1.0, None);
+    e0.set_id(Some("layer-1".to_owned()));
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/l1.tif"), true, 1.0, None);
+    e1.set_id(Some("layer-2".to_owned()));
+    let mut e2 = SavedLayerEntry::new(PathBuf::from("/data/l2.tif"), true, 1.0, None);
+    e2.set_id(Some("layer-3".to_owned()));
 
     tracker.begin_session_restore(
-        Some(SavedSwipeState::between_layers(0.4, Some(0), Some(2))),
+        Some(SavedSwipeState::between_layers(
+            0.4,
+            Some("layer-1".to_owned()),
+            Some("layer-3".to_owned()),
+        )),
         AuthTrust::LocalSession,
     );
     let r0 = tracker.alloc_restore_id();
@@ -196,18 +200,22 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     assert!(tracker.on_failed(Some(r0), "offline"));
     assert!(tracker.try_resolve_pending_swipe().is_none());
 
-    // Mid-restore / offline snapshot assembly preserves [slot0, slot1, slot2]
-    // order AND keeps swipe pointing at (0, 2).
+    // Mid-restore / offline snapshot assembly preserves [layer-1, layer-2, layer-3]
+    // order AND keeps ID-only swipe pointing at (layer-1, layer-3).
     let (assembled, swipe) =
         tracker.assemble_layers_and_swipe(vec![(lid1, e1.clone()), (lid2, e2.clone())], None);
     assert_eq!(assembled, vec![e0.clone(), e1.clone(), e2.clone()]);
     assert_eq!(
         swipe,
-        Some(SavedSwipeState::between_layers(0.4, Some(0), Some(2)))
+        Some(SavedSwipeState::between_layers(
+            0.4,
+            Some("layer-1".to_owned()),
+            Some("layer-3".to_owned()),
+        ))
     );
 
     // If the user actively swipes live layers (lid1 vs lid2) while slot 0 is
-    // still unavailable, assembled indices must be (1, 2) rather than (0, 1).
+    // still unavailable, assembled swipe references ("layer-2", "layer-3").
     let (_, live_swipe) = tracker.assemble_layers_and_swipe(
         vec![(lid1, e1.clone()), (lid2, e2.clone())],
         Some((
@@ -220,7 +228,11 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     );
     assert_eq!(
         live_swipe,
-        Some(SavedSwipeState::between_layers(0.6, Some(1), Some(2)))
+        Some(SavedSwipeState::between_layers(
+            0.6,
+            Some("layer-2".to_owned()),
+            Some("layer-3".to_owned()),
+        ))
     );
 
     // Retrying slot 0 preserves its original slot index 0 and resolves pending_swipe.
@@ -249,13 +261,19 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
 }
 
 #[test]
-fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
+fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe_by_id() {
     let mut tracker = SessionRestoreTracker::default();
-    let e0 = SavedLayerEntry::new(PathBuf::from("/data/base.tif"), true, 1.0, None);
-    let e1 = SavedLayerEntry::new(PathBuf::from("/data/mosaic.tif"), true, 1.0, None);
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/data/base.tif"), true, 1.0, None);
+    e0.set_id(Some("base-layer".to_owned()));
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/mosaic.tif"), true, 1.0, None);
+    e1.set_id(Some("mosaic-layer".to_owned()));
 
     tracker.begin_session_restore(
-        Some(SavedSwipeState::intra_layer_epochs(0.35, 1, true)),
+        Some(SavedSwipeState::intra_layer_epochs(
+            0.35,
+            "mosaic-layer".to_owned(),
+            true,
+        )),
         AuthTrust::LocalSession,
     );
     let r0 = tracker.alloc_restore_id();
@@ -273,7 +291,11 @@ fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
     assert_eq!(assembled.len(), 2);
     assert_eq!(
         swipe,
-        Some(SavedSwipeState::intra_layer_epochs(0.35, 1, true))
+        Some(SavedSwipeState::intra_layer_epochs(
+            0.35,
+            "mosaic-layer".to_owned(),
+            true,
+        ))
     );
 
     // Retry slot 1 -> resolves directly to AppSwipeTarget::IntraLayerEpochs!
@@ -298,7 +320,7 @@ fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
         ))
     );
 
-    // Live IntraLayerEpochs swipe remaps onto the merged open_layers slot index.
+    // Live IntraLayerEpochs swipe serializes by stable ID.
     let (_, live_remapped) = tracker.assemble_layers_and_swipe(
         vec![(lid0, e0), (lid1, e1)],
         Some((
@@ -311,79 +333,10 @@ fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
     );
     assert_eq!(
         live_remapped,
-        Some(SavedSwipeState::intra_layer_epochs(0.7, 1, false))
-    );
-}
-
-#[test]
-fn restore_tracker_resolves_swipe_by_stable_id_and_preserves_ids() {
-    let mut tracker = SessionRestoreTracker::default();
-    let mut e0 = SavedLayerEntry::new(PathBuf::from("/data/left.tif"), true, 1.0, None);
-    e0.set_id(Some("layer-left".to_owned()));
-    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
-    e1.set_id(Some("layer-right".to_owned()));
-
-    // Deliberately provide stale positional indices alongside authoritative stable IDs.
-    tracker.begin_session_restore(
-        Some(SavedSwipeState::between_layers_with_ids(
-            0.55,
-            Some(99),
-            Some(42),
-            Some("layer-left".to_owned()),
-            Some("layer-right".to_owned()),
-        )),
-        AuthTrust::LocalSession,
-    );
-    let r0 = tracker.alloc_restore_id();
-    let r1 = tracker.alloc_restore_id();
-    tracker.push_layer(r0, Some(0), e0.clone());
-    tracker.push_layer(r1, Some(1), e1.clone());
-
-    let lid_right = LayerId::from_raw_for_test(200);
-    let _ = tracker.on_opened(
-        Some(r1),
-        Some(lid_right),
-        RestoredEntryKind::LocalRaster,
-        None,
-    );
-    // Left is still pending -> swipe must wait.
-    assert!(tracker.try_resolve_pending_swipe().is_none());
-
-    // Live entry emitted without an ID must inherit its restored stable ID.
-    let live_right_without_id =
-        SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
-    let (assembled, pending_swipe) =
-        tracker.assemble_layers_and_swipe(vec![(lid_right, live_right_without_id)], None);
-    assert_eq!(assembled.len(), 2);
-    assert_eq!(assembled[0].id(), Some("layer-left"));
-    assert_eq!(assembled[1].id(), Some("layer-right"));
-    assert_eq!(
-        pending_swipe,
-        Some(SavedSwipeState::between_layers_with_ids(
-            0.55,
-            Some(0),
-            Some(1),
-            Some("layer-left".to_owned()),
-            Some("layer-right".to_owned()),
-        ))
-    );
-
-    // Completing left resolves swipe via stable IDs (ignoring stale 99 / 42 indices).
-    let lid_left = LayerId::from_raw_for_test(100);
-    let _ = tracker.on_opened(
-        Some(r0),
-        Some(lid_left),
-        RestoredEntryKind::LocalRaster,
-        None,
-    );
-    assert_eq!(
-        tracker.try_resolve_pending_swipe(),
-        Some((
-            0.55,
-            AppSwipeTarget::BetweenLayers {
-                left_layer: Some(lid_left),
-                right_layer: Some(lid_right),
-            }
+        Some(SavedSwipeState::intra_layer_epochs(
+            0.7,
+            "mosaic-layer".to_owned(),
+            false,
         ))
     );
 }
@@ -397,10 +350,8 @@ fn restore_tracker_normalizes_whitespace_padded_stable_ids() {
     e1.set_id(Some("  layer-right  ".to_owned()));
 
     tracker.begin_session_restore(
-        Some(SavedSwipeState::between_layers_with_ids(
+        Some(SavedSwipeState::between_layers(
             0.5,
-            Some(0),
-            Some(1),
             Some("layer-left".to_owned()),
             Some(" layer-right ".to_owned()),
         )),
@@ -411,7 +362,6 @@ fn restore_tracker_normalizes_whitespace_padded_stable_ids() {
     tracker.push_layer(r0, Some(0), e0);
     tracker.push_layer(r1, Some(1), e1);
 
-    // Pending lookup must match trimmed stable ID and keep swipe waiting.
     let lid_right = LayerId::from_raw_for_test(201);
     let _ = tracker.on_opened(
         Some(r1),
@@ -421,7 +371,6 @@ fn restore_tracker_normalizes_whitespace_padded_stable_ids() {
     );
     assert!(tracker.try_resolve_pending_swipe().is_none());
 
-    // Failure into unavailable must also keep swipe waiting and remap by trimmed ID.
     assert!(tracker.on_failed(Some(r0), "offline"));
     assert!(tracker.try_resolve_pending_swipe().is_none());
 
@@ -432,12 +381,78 @@ fn restore_tracker_normalizes_whitespace_padded_stable_ids() {
     assert_eq!(assembled[1].id(), Some("layer-right"));
     assert_eq!(
         swipe,
-        Some(SavedSwipeState::between_layers_with_ids(
+        Some(SavedSwipeState::between_layers(
             0.5,
-            Some(0),
-            Some(1),
             Some("layer-left".to_owned()),
             Some("layer-right".to_owned()),
         ))
+    );
+}
+
+#[test]
+fn forget_unavailable_prunes_pending_swipe_referencing_forgotten_layer() {
+    // 1. BetweenLayers pending swipe referencing an unavailable layer is pruned on forget.
+    let mut tracker = SessionRestoreTracker::default();
+    let mut e0 = SavedLayerEntry::new(PathBuf::from("/missing/left.tif"), true, 1.0, None);
+    e0.set_id(Some("layer-left".to_owned()));
+    let mut e1 = SavedLayerEntry::new(PathBuf::from("/data/right.tif"), true, 1.0, None);
+    e1.set_id(Some("layer-right".to_owned()));
+
+    tracker.begin_session_restore(
+        Some(SavedSwipeState::between_layers(
+            0.4,
+            Some("layer-left".to_owned()),
+            Some("layer-right".to_owned()),
+        )),
+        AuthTrust::LocalSession,
+    );
+    let r0 = tracker.alloc_restore_id();
+    let r1 = tracker.alloc_restore_id();
+    tracker.push_layer(r0, Some(0), e0);
+    tracker.push_layer(r1, Some(1), e1.clone());
+
+    let lid_right = LayerId::from_raw_for_test(301);
+    let _ = tracker.on_opened(
+        Some(r1),
+        Some(lid_right),
+        RestoredEntryKind::LocalRaster,
+        None,
+    );
+    assert!(tracker.on_failed(Some(r0), "missing drive"));
+    assert!(tracker.forget_unavailable());
+
+    let (assembled, swipe) = tracker.assemble_layers_and_swipe(vec![(lid_right, e1)], None);
+    assert_eq!(assembled.len(), 1);
+    assert_eq!(
+        swipe, None,
+        "forgetting an unavailable layer must prune dangling BetweenLayers pending_swipe"
+    );
+
+    // 2. IntraLayerEpochs pending swipe referencing an unavailable layer is pruned,
+    //    while a pending swipe referencing a still-pending healthy layer is preserved.
+    let mut tracker2 = SessionRestoreTracker::default();
+    let mut missing = SavedLayerEntry::new(PathBuf::from("/missing/s2.tif"), true, 1.0, None);
+    missing.set_id(Some("missing-s2".to_owned()));
+    let mut healthy = SavedLayerEntry::new(PathBuf::from("/ok/s2.tif"), true, 1.0, None);
+    healthy.set_id(Some("healthy-s2".to_owned()));
+
+    tracker2.begin_session_restore(
+        Some(SavedSwipeState::intra_layer_epochs(
+            0.5,
+            "missing-s2".to_owned(),
+            false,
+        )),
+        AuthTrust::LocalSession,
+    );
+    let rm = tracker2.alloc_restore_id();
+    let rh = tracker2.alloc_restore_id();
+    tracker2.push_layer(rm, Some(0), missing);
+    tracker2.push_layer(rh, Some(1), healthy);
+    assert!(tracker2.on_failed(Some(rm), "offline"));
+    assert!(tracker2.forget_unavailable());
+    let (_, swipe2) = tracker2.assemble_layers_and_swipe(Vec::new(), None);
+    assert_eq!(
+        swipe2, None,
+        "forgetting an unavailable IntraLayerEpochs target must prune pending_swipe"
     );
 }

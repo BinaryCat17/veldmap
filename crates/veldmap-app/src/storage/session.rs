@@ -1,21 +1,18 @@
 //! Durable workstation session, recent-files, camera bookmarks, swipe layout,
-//! [`veldmap_core::clock::SceneClock`] state, and sanitized local/cloud/`BandMath`/`Timeline`/
-//! `DemMosaic`/`CatalogMosaic` workspace persistence
-//! (`config_dir/session.json` via `write_json_durable_private()`).
+//! [`veldmap_core::clock::SceneClock`] state, inline drawn AOI drafts, and
+//! sanitized local/cloud/`BandMath`/`Timeline`/`DemMosaic`/`CatalogMosaic`
+//! workspace persistence (`config_dir/session.json` via
+//! `write_json_durable_private()`).
 
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use veldmap_core::geo::Camera;
-use veldmap_storage::wire::{
-    SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
-    deserialize_lossy_tagged_vec_slots,
-};
+use veldmap_core::geo::{Camera, parse_geojson};
+use veldmap_storage::wire::SceneClockWire;
 use veldmap_storage::{
-    StorageError, StoragePaths, VersionedJsonLoad, read_versioned_json_or_default_with_backup,
-    write_json_durable_private,
+    StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
 #[cfg(test)]
@@ -23,16 +20,14 @@ pub(crate) use crate::layers::SavedLocalRasterEntry;
 pub(crate) use crate::layers::{
     SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
 };
-use crate::layers::{default_one_f32, default_true};
+use crate::layers::{default_one_f32, default_true, is_default_opacity, is_true};
 use crate::vectors::VectorStyle;
 use crate::{clamp_opacity, clamp_unit_ratio};
 
 use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
 
 /// Current on-disk schema version for both `session.json` and portable
-/// `.veldmap.json` project files (`v1`: unified [`WorkspaceSnapshot`] with
-/// `BandExpr`, `DiffSign`, `QaMaskSchema`, `DemMosaic` operands,
-/// `CatalogMosaic`, and `SceneClock`).
+/// `.veldmap.json` project files.
 pub(super) const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum number of recent files kept in `session.json`.
@@ -41,13 +36,27 @@ const MAX_RECENT_FILES: usize = 16;
 /// Maximum number of camera bookmarks kept in `session.json`.
 pub(crate) const MAX_BOOKMARKS: usize = 64;
 
+/// Maximum number of features allowed in an inline persisted `DrawnAoi` draft.
+pub(crate) const MAX_INLINE_DRAFT_FEATURES: usize = 256;
+
+/// Maximum serialized RFC 7946 GeoJSON byte length allowed in an inline
+/// persisted `DrawnAoi` draft (`256 KiB`).
+pub(crate) const MAX_INLINE_DRAFT_GEOJSON_BYTES: usize = 256 * 1024;
+
 fn default_half_f32() -> f32 {
     0.5
 }
 
-/// Strictly require `version == 1` so missing, `"version": 0`, or unsupported
-/// future major versions fail cleanly while additive `v1.x` fields/variants
-/// deserialize lossily.
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    value.abs() <= 1e-6
+}
+
+/// Require `version == 1` on persisted `settings.json`, `session.json`, and
+/// `.veldmap.json` files.
 pub(super) fn deserialize_v1_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
@@ -75,13 +84,17 @@ pub(crate) struct SavedXyzOverlayEntry {
     pub(crate) profile_name: Option<String>,
     pub(crate) name: String,
     pub(crate) url_template: String,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) tms_flip_y: bool,
     pub(crate) max_level: u8,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) attribution: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
+    )]
     pub(crate) opacity: f32,
 }
 
@@ -135,35 +148,122 @@ impl SavedXyzOverlayEntry {
     }
 }
 
-/// Saved vector layer entry (GeoJSON, GeoPackage, or Shapefile) with
-/// per-feature styling and label configuration.
+/// Saved vector layer entry persisted inside [`WorkspaceSnapshot`]: either an
+/// external filesystem-backed vector (GeoJSON, GeoPackage, or Shapefile) or a
+/// bounded inline drawn AOI draft (`<= 256` features and `<= 256 KiB` GeoJSON).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct SavedVectorEntry {
-    pub(crate) path: PathBuf,
-    /// Optional sub-layer name reserved for multi-layer GeoPackage (`.gpkg`)
-    /// addressing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) layer_name: Option<String>,
-    #[serde(default = "default_true")]
-    pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
-    pub(crate) opacity: f32,
-    #[serde(default)]
-    pub(crate) outline_only: bool,
-    #[serde(default, skip_serializing_if = "VectorStyle::is_default")]
-    pub(crate) style: VectorStyle,
+#[serde(tag = "source", rename_all = "snake_case")]
+pub(crate) enum SavedVectorEntry {
+    File {
+        path: PathBuf,
+        /// Optional sub-layer name reserved for multi-layer GeoPackage (`.gpkg`)
+        /// addressing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_name: Option<String>,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        visible: bool,
+        #[serde(
+            default = "default_one_f32",
+            skip_serializing_if = "is_default_opacity"
+        )]
+        opacity: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        outline_only: bool,
+        #[serde(default, skip_serializing_if = "VectorStyle::is_default")]
+        style: VectorStyle,
+    },
+    InlineDraft {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        visible: bool,
+        #[serde(
+            default = "default_one_f32",
+            skip_serializing_if = "is_default_opacity"
+        )]
+        opacity: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        outline_only: bool,
+        #[serde(default, skip_serializing_if = "VectorStyle::is_default")]
+        style: VectorStyle,
+        geojson: String,
+    },
 }
 
-impl Default for SavedVectorEntry {
-    fn default() -> Self {
-        Self {
-            path: PathBuf::new(),
+impl SavedVectorEntry {
+    #[cfg(test)]
+    pub(crate) fn file(path: PathBuf) -> Self {
+        Self::File {
+            path,
             layer_name: None,
             visible: true,
             opacity: 1.0,
             outline_only: false,
             style: VectorStyle::default(),
+        }
+    }
+
+    pub(crate) fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path.as_path()),
+            Self::InlineDraft { .. } => None,
+        }
+    }
+
+    pub(crate) fn sanitize(&mut self) -> bool {
+        match self {
+            Self::File {
+                path,
+                layer_name,
+                opacity,
+                style,
+                ..
+            } => {
+                *layer_name = layer_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if path.as_os_str().is_empty() {
+                    return false;
+                }
+                *opacity = clamp_opacity(*opacity);
+                style.sanitize();
+                true
+            }
+            Self::InlineDraft {
+                id,
+                name,
+                opacity,
+                style,
+                geojson,
+                ..
+            } => {
+                *id = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                *name = name.trim().to_owned();
+                if name.is_empty() {
+                    *name = "Drawn AOI".to_owned();
+                }
+                if geojson.trim().is_empty() || geojson.len() > MAX_INLINE_DRAFT_GEOJSON_BYTES {
+                    return false;
+                }
+                let Ok(collection) = parse_geojson(geojson) else {
+                    return false;
+                };
+                if collection.features.is_empty()
+                    || collection.features.len() > MAX_INLINE_DRAFT_FEATURES
+                {
+                    return false;
+                }
+                *opacity = clamp_opacity(*opacity);
+                style.sanitize();
+                true
+            }
         }
     }
 }
@@ -183,10 +283,6 @@ impl SavedSwipeMode {
     }
 }
 
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 fn normalize_opt_layer_id(slot: &mut Option<String>) {
     *slot = slot
         .as_deref()
@@ -196,20 +292,15 @@ fn normalize_opt_layer_id(slot: &mut Option<String>) {
 }
 
 /// Persisted split-screen swipe curtain configuration referencing raster layers
-/// primarily by stable layer ID inside `open_layers`, with positional index
-/// fallback for older `v1` snapshots that omit layer IDs (supporting both
-/// two-layer comparison and zero-extra-VRAM intra-layer `Epoch A <-> B` swipe).
+/// strictly by stable layer ID inside `open_layers` (supporting both two-layer
+/// comparison and zero-extra-VRAM intra-layer `Epoch A <-> B` swipe).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedSwipeState {
     pub(crate) active: bool,
     #[serde(default = "default_half_f32")]
     pub(crate) split_t: f32,
-    #[serde(
-        default,
-        skip_serializing_if = "SavedSwipeMode::is_between_layers",
-        deserialize_with = "deserialize_lossy_str_default"
-    )]
+    #[serde(default, skip_serializing_if = "SavedSwipeMode::is_between_layers")]
     pub(crate) mode: SavedSwipeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) left_layer_id: Option<String>,
@@ -217,12 +308,6 @@ pub(crate) struct SavedSwipeState {
     pub(crate) right_layer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_layer_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) left_layer_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) right_layer_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) target_layer_index: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) swapped: bool,
 }
@@ -236,28 +321,14 @@ impl Default for SavedSwipeState {
             left_layer_id: None,
             right_layer_id: None,
             target_layer_id: None,
-            left_layer_index: None,
-            right_layer_index: None,
-            target_layer_index: None,
             swapped: false,
         }
     }
 }
 
 impl SavedSwipeState {
-    #[cfg(test)]
     pub(crate) fn between_layers(
         split_t: f32,
-        left_layer_index: Option<usize>,
-        right_layer_index: Option<usize>,
-    ) -> Self {
-        Self::between_layers_with_ids(split_t, left_layer_index, right_layer_index, None, None)
-    }
-
-    pub(crate) fn between_layers_with_ids(
-        split_t: f32,
-        left_layer_index: Option<usize>,
-        right_layer_index: Option<usize>,
         left_layer_id: Option<String>,
         right_layer_id: Option<String>,
     ) -> Self {
@@ -268,78 +339,54 @@ impl SavedSwipeState {
             left_layer_id,
             right_layer_id,
             target_layer_id: None,
-            left_layer_index,
-            right_layer_index,
-            target_layer_index: None,
             swapped: false,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn intra_layer_epochs(
-        split_t: f32,
-        target_layer_index: usize,
-        swapped: bool,
-    ) -> Self {
-        Self::intra_layer_epochs_with_id(split_t, target_layer_index, None, swapped)
-    }
-
-    pub(crate) fn intra_layer_epochs_with_id(
-        split_t: f32,
-        target_layer_index: usize,
-        target_layer_id: Option<String>,
-        swapped: bool,
-    ) -> Self {
+    pub(crate) fn intra_layer_epochs(split_t: f32, target_layer_id: String, swapped: bool) -> Self {
         Self {
             active: true,
             split_t: clamp_unit_ratio(split_t),
             mode: SavedSwipeMode::IntraLayerEpochs,
             left_layer_id: None,
             right_layer_id: None,
-            target_layer_id,
-            left_layer_index: None,
-            right_layer_index: None,
-            target_layer_index: Some(target_layer_index),
+            target_layer_id: Some(target_layer_id),
             swapped,
         }
     }
 
-    pub(super) fn normalize(&mut self, layer_count: usize) -> bool {
+    /// Normalize split ratio and validate layer IDs against `open_layers`.
+    /// Returns `false` if swipe is inactive or references a layer ID not
+    /// present in `open_layers`.
+    pub(super) fn normalize(&mut self, open_layers: &[SavedLayerEntry]) -> bool {
         self.split_t = clamp_unit_ratio(self.split_t);
         normalize_opt_layer_id(&mut self.left_layer_id);
         normalize_opt_layer_id(&mut self.right_layer_id);
         normalize_opt_layer_id(&mut self.target_layer_id);
+        if !self.active || open_layers.is_empty() {
+            return false;
+        }
+        let has_id = |target: &str| {
+            open_layers
+                .iter()
+                .any(|entry| entry.id().map(str::trim) == Some(target))
+        };
         match self.mode {
             SavedSwipeMode::BetweenLayers => {
                 self.target_layer_id = None;
-                self.target_layer_index = None;
                 self.swapped = false;
-                if self.left_layer_index.is_some_and(|i| i >= layer_count) {
-                    self.left_layer_index = None;
+                if self.left_layer_id.as_deref().is_some_and(|id| !has_id(id)) {
+                    return false;
                 }
-                if self.left_layer_index.is_none() {
-                    self.left_layer_id = None;
+                if self.right_layer_id.as_deref().is_some_and(|id| !has_id(id)) {
+                    return false;
                 }
-                if self.right_layer_index.is_some_and(|i| i >= layer_count) {
-                    self.right_layer_index = None;
-                }
-                if self.right_layer_index.is_none() {
-                    self.right_layer_id = None;
-                }
-                self.active && layer_count > 0
+                self.left_layer_id.is_some() || self.right_layer_id.is_some()
             }
             SavedSwipeMode::IntraLayerEpochs => {
                 self.left_layer_id = None;
                 self.right_layer_id = None;
-                self.left_layer_index = None;
-                self.right_layer_index = None;
-                if self.target_layer_index.is_some_and(|i| i >= layer_count) {
-                    self.target_layer_index = None;
-                }
-                if self.target_layer_index.is_none() {
-                    self.target_layer_id = None;
-                }
-                self.active && self.target_layer_index.is_some()
+                self.target_layer_id.as_deref().is_some_and(has_id)
             }
         }
     }
@@ -351,7 +398,7 @@ pub(crate) struct SavedCameraPose {
     pub(crate) lat_deg: f64,
     pub(crate) lon_deg: f64,
     pub(crate) height_m: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub(crate) heading_deg: f64,
 }
 
@@ -393,95 +440,10 @@ pub(crate) struct CameraBookmark {
     pub(crate) pose: SavedCameraPose,
 }
 
-/// Resolve one swipe slot against `open_layers` by stable layer ID FIRST
-/// (immune to reordering, filtering, or missing sibling layers), falling back
-/// to positional `index_map` ONLY when the saved fixture omits a stable ID.
-/// Returns `false` if a referenced layer was skipped or dropped.
-fn resolve_swipe_slot(
-    slot_id: &mut Option<String>,
-    slot_index: &mut Option<usize>,
-    open_layers: &[SavedLayerEntry],
-    index_map: &[Option<usize>],
-) -> bool {
-    normalize_opt_layer_id(slot_id);
-    if let Some(id) = slot_id.as_deref() {
-        let Some(new_idx) = open_layers
-            .iter()
-            .position(|entry| entry.id().map(str::trim) == Some(id))
-        else {
-            return false;
-        };
-        *slot_index = Some(new_idx);
-        return true;
-    }
-    if let Some(old_idx) = *slot_index {
-        match index_map.get(old_idx).copied().flatten() {
-            Some(new_idx) => *slot_index = Some(new_idx),
-            None => return false,
-        }
-    }
-    true
-}
-
-/// Remap layer references inside [`SavedSwipeState`] against `open_layers` by
-/// stable layer ID first, falling back to positional `index_map`
-/// (`old_index -> Option<new_index>`) only when a legacy `v1` fixture omits
-/// layer IDs. Clears `swipe` whenever a referenced layer was skipped (unknown
-/// future `"kind"`) or dropped during sanitization.
-fn remap_saved_swipe(
-    swipe: &mut Option<SavedSwipeState>,
-    open_layers: &[SavedLayerEntry],
-    index_map: &[Option<usize>],
-) {
-    let Some(mut sw) = swipe.take() else {
-        return;
-    };
-    match sw.mode {
-        SavedSwipeMode::BetweenLayers => {
-            if !resolve_swipe_slot(
-                &mut sw.left_layer_id,
-                &mut sw.left_layer_index,
-                open_layers,
-                index_map,
-            ) {
-                return;
-            }
-            if !resolve_swipe_slot(
-                &mut sw.right_layer_id,
-                &mut sw.right_layer_index,
-                open_layers,
-                index_map,
-            ) {
-                return;
-            }
-            *swipe = Some(sw);
-        }
-        SavedSwipeMode::IntraLayerEpochs => {
-            normalize_opt_layer_id(&mut sw.target_layer_id);
-            if sw.target_layer_id.is_none() && sw.target_layer_index.is_none() {
-                return;
-            }
-            if resolve_swipe_slot(
-                &mut sw.target_layer_id,
-                &mut sw.target_layer_index,
-                open_layers,
-                index_map,
-            ) {
-                *swipe = Some(sw);
-            }
-        }
-    }
-}
-
 /// Ensure every layer in `open_layers` carries a unique deterministic stable ID
 /// (preserving existing unique IDs and assigning `"layer-1"`, `"layer-2"`, ...
-/// for any unset/colliding entries) and synchronize `swipe`'s stable ID fields
-/// (`left_layer_id`, `right_layer_id`, `target_layer_id`) from its resolved
-/// positional indices.
-pub(crate) fn assign_stable_layer_ids(
-    open_layers: &mut [SavedLayerEntry],
-    swipe: Option<&mut SavedSwipeState>,
-) {
+/// for any unset/colliding entries).
+pub(crate) fn assign_stable_layer_ids(open_layers: &mut [SavedLayerEntry]) {
     let mut used: HashSet<String> = HashSet::with_capacity(open_layers.len());
     // Pass 1: preserve and normalize unique existing IDs, clearing empty or
     // duplicate IDs so Pass 2 never steals an explicit ID from a later entry.
@@ -515,57 +477,24 @@ pub(crate) fn assign_stable_layer_ids(
         };
         entry.set_id(Some(id));
     }
-
-    if let Some(sw) = swipe {
-        let id_at = |idx: Option<usize>| -> Option<String> {
-            idx.and_then(|i| open_layers.get(i))
-                .and_then(|entry| entry.id().map(str::to_owned))
-        };
-        match sw.mode {
-            SavedSwipeMode::BetweenLayers => {
-                sw.left_layer_id = id_at(sw.left_layer_index);
-                sw.right_layer_id = id_at(sw.right_layer_index);
-                sw.target_layer_id = None;
-            }
-            SavedSwipeMode::IntraLayerEpochs => {
-                sw.left_layer_id = None;
-                sw.right_layer_id = None;
-                sw.target_layer_id = id_at(sw.target_layer_index);
-            }
-        }
-    }
-}
-
-/// Wire helper for [`WorkspaceSnapshot`] that deserializes `open_layers` via
-/// [`deserialize_lossy_tagged_vec_slots`] so unknown future layer `"kind"`
-/// variants skip cleanly while surviving [`SavedSwipeState`] positional layer
-/// indices are deterministically remapped (or cleared if their target skipped).
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct WorkspaceSnapshotWire {
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
-    basemap: Option<BasemapSelection>,
-    #[serde(deserialize_with = "deserialize_lossy_tagged_vec_slots")]
-    open_layers: Vec<Option<SavedLayerEntry>>,
-    open_vectors: Vec<SavedVectorEntry>,
-    xyz_overlays: Vec<SavedXyzOverlayEntry>,
-    bookmarks: Vec<CameraBookmark>,
-    last_camera: Option<SavedCameraPose>,
-    swipe: Option<SavedSwipeState>,
-    scene_clock: Option<SceneClockWire>,
 }
 
 /// Unified workspace state shared identically by [`AppSession`] and portable
 /// [`super::project::ProjectFile`] (`#[serde(flatten)]`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct WorkspaceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basemap: Option<BasemapSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) open_layers: Vec<SavedLayerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) xyz_overlays: Vec<SavedXyzOverlayEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bookmarks: Vec<CameraBookmark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_camera: Option<SavedCameraPose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) swipe: Option<SavedSwipeState>,
@@ -573,69 +502,12 @@ pub(crate) struct WorkspaceSnapshot {
     pub(crate) scene_clock: Option<SceneClockWire>,
 }
 
-impl<'de> Deserialize<'de> for WorkspaceSnapshot {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = WorkspaceSnapshotWire::deserialize(deserializer)?;
-        let mut open_layers = Vec::with_capacity(wire.open_layers.len());
-        let mut index_map = Vec::with_capacity(wire.open_layers.len());
-        for slot in wire.open_layers {
-            if let Some(entry) = slot {
-                let new_idx = open_layers.len();
-                open_layers.push(entry);
-                index_map.push(Some(new_idx));
-            } else {
-                index_map.push(None);
-            }
-        }
-        let mut swipe = wire.swipe;
-        remap_saved_swipe(&mut swipe, &open_layers, &index_map);
-        Ok(Self {
-            basemap: wire.basemap,
-            open_layers,
-            open_vectors: wire.open_vectors,
-            xyz_overlays: wire.xyz_overlays,
-            bookmarks: wire.bookmarks,
-            last_camera: wire.last_camera,
-            swipe,
-            scene_clock: wire.scene_clock,
-        })
-    }
-}
-
 impl WorkspaceSnapshot {
     /// Normalize bounds, sanitize all remote URLs, drop invalid entries, and
-    /// remap (or clear) [`SavedSwipeState`] layer references.
+    /// validate ID-based [`SavedSwipeState`] references.
     pub(crate) fn normalize(&mut self) {
-        let mut kept_layers = Vec::with_capacity(self.open_layers.len());
-        let mut index_map = Vec::with_capacity(self.open_layers.len());
-        for mut entry in std::mem::take(&mut self.open_layers) {
-            if entry.sanitize() {
-                let new_idx = kept_layers.len();
-                kept_layers.push(entry);
-                index_map.push(Some(new_idx));
-            } else {
-                index_map.push(None);
-            }
-        }
-        self.open_layers = kept_layers;
-        remap_saved_swipe(&mut self.swipe, &self.open_layers, &index_map);
-        self.open_vectors.retain_mut(|v| {
-            v.layer_name = v
-                .layer_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let keep = !v.path.as_os_str().is_empty();
-            if keep {
-                v.opacity = clamp_opacity(v.opacity);
-                v.style.sanitize();
-            }
-            keep
-        });
+        self.open_layers.retain_mut(SavedLayerEntry::sanitize);
+        self.open_vectors.retain_mut(SavedVectorEntry::sanitize);
         self.xyz_overlays.retain_mut(SavedXyzOverlayEntry::sanitize);
         self.bookmarks
             .retain(|b| !b.name.trim().is_empty() && b.pose.is_valid());
@@ -645,9 +517,8 @@ impl WorkspaceSnapshot {
         {
             self.last_camera = None;
         }
-        let layer_count = self.open_layers.len();
         if let Some(mut sw) = self.swipe.take()
-            && sw.normalize(layer_count)
+            && sw.normalize(&self.open_layers)
         {
             self.swipe = Some(sw);
         }
@@ -661,7 +532,7 @@ pub(crate) struct AppSession {
     pub(super) version: u32,
     #[serde(flatten)]
     pub(crate) workspace: WorkspaceSnapshot,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) recent_files: Vec<PathBuf>,
 }
 
@@ -729,21 +600,11 @@ impl AppSession {
         }
     }
 
-    /// Load `session.json` from `paths`, backing up corrupt files to `.corrupt`
-    /// while preserving files written by a newer schema version untouched.
-    pub(super) fn load_or_default_checked(paths: &StoragePaths) -> VersionedJsonLoad<Self> {
-        let mut loaded: VersionedJsonLoad<Self> = read_versioned_json_or_default_with_backup(
-            &paths.session_path(),
-            WORKSPACE_SCHEMA_VERSION,
-        );
-        loaded.value.normalize();
-        loaded
-    }
-
     /// Load `session.json` from `paths` (backing up corrupt files to `.corrupt`).
-    #[cfg(test)]
     pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
-        Self::load_or_default_checked(paths).value
+        let mut loaded: Self = read_json_or_default_with_backup(&paths.session_path());
+        loaded.normalize();
+        loaded
     }
 
     /// Persist a normalized copy to `session.json` via durable private atomic write.

@@ -14,6 +14,7 @@ use crate::vectors::VectorLayerId;
 #[derive(Clone, Debug)]
 pub(super) enum PendingDestructiveAction {
     CloseApp,
+    NewWorkspace,
     ApplyProject {
         project: Box<ProjectFile>,
         source_path: PathBuf,
@@ -27,6 +28,7 @@ impl PendingDestructiveAction {
     fn prompt_title(&self) -> &'static str {
         match self {
             Self::CloseApp => "Unsaved Boundary Edits — Close VeldMap?",
+            Self::NewWorkspace => "Unsaved Boundary Edits — New Workspace?",
             Self::ApplyProject { .. } => "Unsaved Boundary Edits — Load Project?",
             Self::RemoveVectorLayer { .. } => "Unsaved Boundary Edits — Remove Layer?",
         }
@@ -35,6 +37,7 @@ impl PendingDestructiveAction {
     fn discard_button_label(&self) -> &'static str {
         match self {
             Self::CloseApp => "Discard & Close",
+            Self::NewWorkspace => "Discard & New Workspace",
             Self::ApplyProject { .. } => "Discard & Load Project",
             Self::RemoveVectorLayer { .. } => "Discard & Remove",
         }
@@ -42,10 +45,11 @@ impl PendingDestructiveAction {
 
     /// Return the specific vector layer being removed, if this action only
     /// affects a single layer.
+    #[cfg(test)]
     pub(super) const fn target_vector_id(&self) -> Option<VectorLayerId> {
         match self {
             Self::RemoveVectorLayer { id } => Some(*id),
-            Self::CloseApp | Self::ApplyProject { .. } => None,
+            Self::CloseApp | Self::NewWorkspace | Self::ApplyProject { .. } => None,
         }
     }
 }
@@ -242,6 +246,39 @@ mod tests {
         assert!(matches!(
             resumed,
             Some(PendingDestructiveAction::RemoveVectorLayer { id: got }) if got == id
+        ));
+        assert!(guard.pending().is_none());
+    }
+
+    #[test]
+    fn close_guard_intercepts_new_workspace_when_dirty_and_runs_immediately_when_clean() {
+        let mut guard = CloseGuard::default();
+
+        // Clean (or inline-draft-only) workspace executes NewWorkspace immediately.
+        let immediate = guard.request_action(PendingDestructiveAction::NewWorkspace, false);
+        assert!(matches!(
+            immediate,
+            Some(PendingDestructiveAction::NewWorkspace)
+        ));
+        assert!(guard.pending().is_none());
+
+        // Dirty file-backed vector parks NewWorkspace and exposes prompt.
+        assert!(
+            guard
+                .request_action(PendingDestructiveAction::NewWorkspace, true)
+                .is_none()
+        );
+        let prompt = guard
+            .prompt(vec!["Parcels.gpkg".to_owned()])
+            .expect("new workspace prompt");
+        assert!(prompt.title.contains("New Workspace"));
+        assert_eq!(prompt.action_label, "Discard & New Workspace");
+        assert_eq!(prompt.dirty_layer_names, vec!["Parcels.gpkg".to_owned()]);
+
+        // Confirm discard releases NewWorkspace cleanly.
+        assert!(matches!(
+            guard.confirm_discard(),
+            Some(PendingDestructiveAction::NewWorkspace)
         ));
         assert!(guard.pending().is_none());
     }

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use veldmap_storage::{StorageError, write_json_durable};
 
 use super::session::{
-    SavedLayerEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot, deserialize_v1_version,
+    SavedLayerEntry, SavedVectorEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot,
+    deserialize_v1_version,
 };
 
 /// File suffix identifying portable VeldMap project files.
@@ -236,9 +237,11 @@ impl ProjectFile {
                 make_path_relative_if_same_root(base_dir, &abs)
             });
             for v in &mut copy.open_vectors {
-                if !v.path.as_os_str().is_empty() {
-                    let abs = anchor_to_cwd(&v.path, cwd.as_deref());
-                    v.path = make_path_relative_if_same_root(base_dir, &abs);
+                if let SavedVectorEntry::File { path, .. } = v
+                    && !path.as_os_str().is_empty()
+                {
+                    let abs = anchor_to_cwd(path, cwd.as_deref());
+                    *path = make_path_relative_if_same_root(base_dir, &abs);
                 }
             }
         }
@@ -249,11 +252,8 @@ impl ProjectFile {
     /// local paths against `project_path.parent()` (anchored to the current
     /// working directory when `project_path` itself is relative).
     pub(crate) fn load_from(project_path: &Path) -> Result<Self, StorageError> {
-        let mut project: Self = veldmap_storage::read_versioned_json_limited(
-            project_path,
-            MAX_PROJECT_FILE_BYTES,
-            WORKSPACE_SCHEMA_VERSION,
-        )?;
+        let mut project: Self =
+            veldmap_storage::read_json_limited(project_path, MAX_PROJECT_FILE_BYTES)?;
         let cwd = (!project_path.is_absolute())
             .then(|| std::env::current_dir().ok())
             .flatten();
@@ -263,7 +263,9 @@ impl ProjectFile {
                 resolve_project_path(base_dir, p)
             });
             for v in &mut project.open_vectors {
-                v.path = resolve_project_path(base_dir, &v.path);
+                if let SavedVectorEntry::File { path, .. } = v {
+                    *path = resolve_project_path(base_dir, path);
+                }
             }
         }
         project.normalize();

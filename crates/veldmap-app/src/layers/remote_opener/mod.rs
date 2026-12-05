@@ -619,7 +619,10 @@ impl RemoteOpenTracker {
             restore_id,
         } = request;
         let (required, fallback_label) = if let Some(s) = style.as_ref() {
-            (s.mode.required_bands(), s.recipe_label.clone())
+            (
+                s.resolved_mode().required_bands(),
+                s.resolved_recipe_label(),
+            )
         } else if let Some(rid) = recipe_id.as_deref()
             && let Some(recipe) = find_product_recipe(rid)
         {

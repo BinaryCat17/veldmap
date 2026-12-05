@@ -6,8 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use veldmap_core::domain::{
-    clamp_qa_dilation_px, find_sensor_profile, find_sensor_profile_by_collection,
-    find_sensor_profile_by_platform,
+    find_sensor_profile, find_sensor_profile_by_collection, find_sensor_profile_by_platform,
 };
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
@@ -258,16 +257,17 @@ pub(crate) fn open_catalog_item_for_eval(
             item.id
         ));
     };
+    let style_qa_schema = style.qa_schema();
     let effective_style: Cow<'_, BandMathStyleSpec> = match &profile.qa_schema {
-        Some(schema) if schema.id() != style.qa_schema.id() => {
+        Some(schema) if schema.id() != style_qa_schema.id() => {
             let mut aligned = style.clone();
-            aligned.qa_mask_bits = schema.default_masked_bits_for_recipe(recipe_id);
-            aligned.qa_schema = schema.clone();
+            aligned.qa_mask_bits = Some(schema.default_masked_bits_for_recipe(recipe_id));
+            aligned.qa_schema_id = Some(schema.id().to_owned());
             Cow::Owned(aligned)
         }
-        None if style.qa_mask_enabled => {
+        None if style.resolved_qa_mask_enabled() => {
             let mut aligned = style.clone();
-            aligned.qa_mask_enabled = false;
+            aligned.qa_mask_enabled = Some(false);
             Cow::Owned(aligned)
         }
         _ => Cow::Borrowed(style),
@@ -300,7 +300,8 @@ fn open_band_math_assets_for_eval(
     cancel: &CancelToken,
 ) -> Result<ScalarEvalSpec, String> {
     let rt = &eval_ctx.runtime;
-    let Some(compiled_expr) = style.mode.compile_scalar() else {
+    let mode = style.resolved_mode();
+    let Some(compiled_expr) = mode.compile_scalar() else {
         return Err("RGB composite does not produce scalar values".to_owned());
     };
     let mut opened_bands = Vec::with_capacity(bands.len());
@@ -320,14 +321,15 @@ fn open_band_math_assets_for_eval(
             compiled_expr.required_bands()
         ));
     }
+    let qa_enabled = style.resolved_qa_mask_enabled();
     let qa_mask = QaMaskConfig {
-        schema: style.qa_schema.clone(),
-        enabled: style.qa_mask_enabled,
-        mask_bits: style.qa_mask_bits,
-        dilate_radius_px: clamp_qa_dilation_px(style.qa_dilation_px),
+        schema: style.qa_schema(),
+        enabled: qa_enabled,
+        mask_bits: style.resolved_qa_mask_bits(),
+        dilate_radius_px: style.resolved_qa_dilation_px(),
     };
     let opened_qa = match qa {
-        Some(spec) if style.qa_mask_enabled => Some(
+        Some(spec) if qa_enabled => Some(
             open_band_asset_for_eval(
                 rt,
                 eval_ctx.workspace_epoch,
@@ -370,7 +372,7 @@ fn open_band_math_assets_for_eval(
     let canonical_band_idx = finest_gsd_eval_band_index(&opened_bands);
     let formula_label = formula_label
         .map(str::to_owned)
-        .unwrap_or_else(|| style.recipe_label.clone());
+        .unwrap_or_else(|| style.resolved_recipe_label());
     let ref_units = opened_bands
         .get(canonical_band_idx)
         .and_then(EvalBandInput::as_single)
@@ -386,7 +388,7 @@ fn open_band_math_assets_for_eval(
         })?;
     Ok(ScalarEvalSpec::BandMath {
         expr: Box::new(compiled_expr),
-        diff_sign: style.mode.diff_sign(),
+        diff_sign: mode.diff_sign(),
         formula_label,
         output_unit,
         bands: opened_bands,

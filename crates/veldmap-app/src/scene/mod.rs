@@ -927,6 +927,17 @@ impl SceneState {
         res
     }
 
+    /// Restore an inline persisted `DrawnAoi` draft from `session.json` or
+    /// `.veldmap.json` as a live editable vector layer.
+    pub(crate) fn restore_inline_draft_vector(
+        &mut self,
+        spec: crate::vectors::InlineDraftRestoreSpec<'_>,
+    ) -> Result<(VectorLayerId, Option<veldmap_core::geo::FootprintBounds>), String> {
+        let res = self.vectors.restore_inline_draft(spec)?;
+        self.mark_dirty();
+        Ok(res)
+    }
+
     /// Mutate the STAC catalog & AOI controller and mark the scene dirty
     /// automatically whenever its visual overlay revision advances.
     pub(crate) fn mutate_stac<R>(&mut self, f: impl FnOnce(&mut StacSession) -> R) -> R {

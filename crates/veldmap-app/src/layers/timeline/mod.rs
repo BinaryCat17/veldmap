@@ -107,16 +107,10 @@ fn normalize_initial_compare_mode(
                 }
             }
         }
-        TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
-            if band_math_style.is_some_and(BandMathStyle::is_scalar) {
-                TimelineCompareMode::Single
-            } else {
-                TimelineCompareMode::CrossFade {
-                    ref_idx: ref_idx.min(len - 1),
-                    blend_t: clamp_unit_ratio(blend_t),
-                }
-            }
-        }
+        TimelineCompareMode::CrossFade { ref_idx, blend_t } => TimelineCompareMode::CrossFade {
+            ref_idx: ref_idx.min(len - 1),
+            blend_t: clamp_unit_ratio(blend_t),
+        },
         TimelineCompareMode::EpochSwipe { ref_idx } => TimelineCompareMode::EpochSwipe {
             ref_idx: ref_idx.min(len - 1),
         },

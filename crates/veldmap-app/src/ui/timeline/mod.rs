@@ -844,7 +844,7 @@ pub(crate) fn show_timeline(
                         let prev_label = if wide_nav_labels { "◀ Prev" } else { "◀" };
                         let prev_tip = match prev_target {
                             Some(d) if editing_pre_a => {
-                                format!("Previous Date A pass: {}  ([ or Alt+←)", d.format_iso())
+                                format!("Previous A (Left) pass: {}  ([ or Alt+←)", d.format_iso())
                             }
                             Some(d) => {
                                 format!("Previous pass: {}  ([ or Alt+←)", d.format_iso())
@@ -853,7 +853,7 @@ pub(crate) fn show_timeline(
                                 "Zoom in to load Sentinel-2 passes".to_owned()
                             }
                             None if cmp_opt.is_some_and(|c| !editing_pre_a && range_min <= c.epoch_a_date()) => {
-                                "No earlier pass after Date A".to_owned()
+                                "No earlier pass after A (Left)".to_owned()
                             }
                             None if is_archive && range_min > archive_min => {
                                 "Shift window ◀ Earlier to load older passes".to_owned()
@@ -914,13 +914,13 @@ pub(crate) fn show_timeline(
                         let mut date_tip = match (cmp_opt, state.compare_focus) {
                             (Some(_), CompareDateFocus::PreA) => {
                                 format!(
-                                    "Editing Epoch A ({}) — click to open calendar",
+                                    "Editing A (Left) ({}) — click to open calendar",
                                     focus_date.format_iso()
                                 )
                             }
                             (Some(_), CompareDateFocus::PostB) => {
                                 format!(
-                                    "Editing Epoch B ({}) — click to open calendar",
+                                    "Editing B (Right) ({}) — click to open calendar",
                                     focus_date.format_iso()
                                 )
                             }
@@ -962,7 +962,7 @@ pub(crate) fn show_timeline(
                         let next_label = if wide_nav_labels { "Next ▶" } else { "▶" };
                         let next_tip = match next_target {
                             Some(d) if editing_pre_a => {
-                                format!("Next Date A pass: {}  (] or Alt+→)", d.format_iso())
+                                format!("Next A (Left) pass: {}  (] or Alt+→)", d.format_iso())
                             }
                             Some(d) => {
                                 format!("Next pass: {}  (] or Alt+→)", d.format_iso())
@@ -973,7 +973,7 @@ pub(crate) fn show_timeline(
                             None if editing_pre_a
                                 && cmp_opt.is_some_and(|c| range_max >= c.epoch_b_date()) =>
                             {
-                                "No later pass before Date B".to_owned()
+                                "No later pass before B (Right)".to_owned()
                             }
                             None if is_archive && range_max < archive_max => {
                                 "Shift window ▶ Later to load newer passes".to_owned()
@@ -1085,10 +1085,13 @@ pub(crate) fn show_timeline(
                             if ui
                                 .selectable_label(
                                     pre_active,
-                                    small_mono(format!("A: {}", cmp.epoch_a_date().format_iso())),
+                                    small_mono(format!(
+                                        "A (Left): {}",
+                                        cmp.epoch_a_date().format_iso()
+                                    )),
                                 )
                                 .on_hover_text(
-                                    "Focus Date A: use ◀/▶, calendar, or track below to assign Epoch A",
+                                    "Focus A (Left): use ◀/▶, calendar, or track below to assign Epoch A",
                                 )
                                 .clicked()
                             {
@@ -1099,17 +1102,33 @@ pub(crate) fn show_timeline(
                             if ui
                                 .selectable_label(
                                     post_active,
-                                    small_mono(format!("B: {}", cmp.epoch_b_date().format_iso())),
+                                    small_mono(format!(
+                                        "B (Right): {}",
+                                        cmp.epoch_b_date().format_iso()
+                                    )),
                                 )
                                 .on_hover_text(
-                                    "Focus Date B: use ◀/▶, calendar, or track below to assign Epoch B",
+                                    "Focus B (Right): use ◀/▶, calendar, or track below to assign Epoch B",
                                 )
                                 .clicked()
                             {
                                 state.compare_focus = CompareDateFocus::PostB;
                                 ui.ctx().request_repaint();
                             }
-                            if ui.available_width() >= 150.0 {
+                            if ui.available_width() >= 190.0 {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Click track to set A (Left) / B (Right)",
+                                            )
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                    },
+                                );
+                            } else if ui.available_width() >= 120.0 {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

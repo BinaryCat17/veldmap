@@ -23,9 +23,9 @@ struct ScratchPresentUniform {
     mode: u32,
     opacity: f32,
     blend_t: f32,
-    /// When non-zero (`Rgba0Passthrough` on multi-scene scalar bakes), pixels
-    /// whose baked alpha sits in `(0.001, 0.75)` (sentinel `128 / 255`) render
-    /// as the neutral dark slate QA matte instead of raw baked RGB.
+    /// When non-zero (`Rgba0Passthrough` or `RgbaCrossFade` on scalar bakes),
+    /// pixels whose baked alpha sits in `(0.001, 0.75)` (sentinel `128 / 255`)
+    /// render as the neutral dark slate QA matte instead of raw baked RGB.
     qa_matte_sentinel: u32,
 };
 
@@ -40,6 +40,13 @@ fn load_rgba_safe(tex: texture_2d<f32>, px: vec2<i32>) -> vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     return textureLoad(tex, px, 0);
+}
+
+fn resolve_baked_qa_matte(c: vec4<f32>, sentinel_enabled: u32) -> vec4<f32> {
+    if sentinel_enabled != 0u && c.a > 0.001 && c.a < 0.75 {
+        return vec4<f32>(QA_MATTE_LINEAR_RGB, QA_MATTE_ALPHA);
+    }
+    return c;
 }
 
 fn cross_fade_straight(c0: vec4<f32>, c1: vec4<f32>, blend_t: f32) -> vec4<f32> {
@@ -72,14 +79,11 @@ fn fs_present(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> 
 
     var out_color: vec4<f32>;
     if params.mode == SCRATCH_PRESENT_RGBA_CROSS_FADE {
-        let c0 = load_rgba_safe(rgba0_tex, px);
-        let c1 = load_rgba_safe(rgba1_tex, px);
+        let c0 = resolve_baked_qa_matte(load_rgba_safe(rgba0_tex, px), params.qa_matte_sentinel);
+        let c1 = resolve_baked_qa_matte(load_rgba_safe(rgba1_tex, px), params.qa_matte_sentinel);
         out_color = cross_fade_straight(c0, c1, params.blend_t);
     } else {
-        out_color = load_rgba_safe(rgba0_tex, px);
-        if params.qa_matte_sentinel != 0u && out_color.a > 0.001 && out_color.a < 0.75 {
-            out_color = vec4<f32>(QA_MATTE_LINEAR_RGB, QA_MATTE_ALPHA);
-        }
+        out_color = resolve_baked_qa_matte(load_rgba_safe(rgba0_tex, px), params.qa_matte_sentinel);
     }
 
     let alpha = out_color.a * opacity;

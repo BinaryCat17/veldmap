@@ -237,4 +237,8 @@ fn recipe_aware_qa_defaults_and_dilatable_bits() {
     assert_eq!(clamp_qa_dilation_px(1), 1);
     assert_eq!(clamp_qa_dilation_px(2), 2);
     assert_eq!(clamp_qa_dilation_px(7), 2);
+
+    assert_eq!(QaMaskSchema::by_id("sentinel2_scl"), Some(scl));
+    assert_eq!(QaMaskSchema::by_id("  LANDSAT_QA_PIXEL "), Some(landsat));
+    assert_eq!(QaMaskSchema::by_id("unknown_qa"), None);
 }

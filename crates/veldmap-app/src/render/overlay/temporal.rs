@@ -1,6 +1,9 @@
-//! Dual-epoch scalar `TemporalDiff` and 0%-bleed-through RGB `TemporalCrossFade`
-//! uniform preparation and scratch-target pass recording (non-overlapping Epoch A
-//! scalar reduce and unified `Rgba8UnormSrgb` scratch bake → `scratch_present.wgsl`).
+//! Dual-epoch scalar `TemporalDiff` and 0%-bleed-through `TemporalCrossFade`
+//! (Scalar, RGB, and DirectDisplay) uniform preparation and scratch-target pass
+//! recording (non-overlapping Epoch A scalar reduce and unified
+//! `Rgba8UnormSrgb` scratch bake → `scratch_present.wgsl`).
+
+use veldmap_core::expr::CompiledBandExpr;
 
 use crate::clamp_unit_ratio;
 use crate::colormap::ColormapId;
@@ -9,15 +12,17 @@ use super::super::palette_cache::PaletteCache;
 use super::super::snapshot::{
     DrawBandEpoch, DrawBandMathMode, DrawDisplayEpoch, DrawQaMaskConfig,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, WarpPatchSet,
-    active_rgb_cross_fade_patch_sets,
+    active_band_cross_fade_patch_sets,
 };
 use super::super::uniforms::{
-    BandMathReduceUniform, DynamicUniformArena, ScratchPresentMode, UniformSlot,
+    BandMathCompositeMode, BandMathReduceUniform, DynamicUniformArena, ScratchPresentMode,
+    UniformSlot,
 };
 use super::band_math::{
     CompositeUniformSpec, PreparedBandMathScene, bake_band_scenes_to_rgba_slot,
-    push_present_uniform, push_scene_bake_uniforms, push_scenes_composite_or_bake_uniforms,
-    push_visible_band_scenes, record_single_or_bake_rgba0_scenes, should_enable_rgb_shoulder,
+    push_present_uniform, push_present_uniform_with_matte, push_scene_bake_uniforms,
+    push_scenes_composite_or_bake_uniforms, push_visible_band_scenes,
+    record_single_or_bake_rgba0_scenes, should_enable_rgb_shoulder,
 };
 use super::dem_mosaic::record_display_scratch_slot;
 use super::direct::push_display_patch_uniforms;
@@ -52,8 +57,14 @@ pub(super) struct PreparedTemporalDiff {
     pub(super) colormap: ColormapId,
 }
 
-/// Source-specific prepared offsets for a dual-epoch RGB cross-fade layer.
+/// Source-specific prepared offsets for a dual-epoch cross-fade layer.
 pub(super) enum PreparedCrossFadeKind {
+    BandMathScalar {
+        epoch_a: Vec<PreparedBandMathScene>,
+        epoch_b: Vec<PreparedBandMathScene>,
+        band_count: usize,
+        colormap: ColormapId,
+    },
     BandMathRgb {
         epoch_a: Vec<PreparedBandMathScene>,
         epoch_b: Vec<PreparedBandMathScene>,
@@ -188,6 +199,75 @@ pub(super) fn push_temporal_diff_uniforms(
     }
 }
 
+struct ScalarCrossFadeUniformInputs<'a> {
+    expr: CompiledBandExpr,
+    colormap: ColormapId,
+    invert_colormap: bool,
+    stretch_min: f32,
+    stretch_max: f32,
+    qa_mask: DrawQaMaskConfig,
+    epoch_a: &'a [DrawBandEpoch],
+    epoch_b: &'a [DrawBandEpoch],
+    use_mrt: (&'a [bool], &'a [bool]),
+    blend_t: f32,
+    opacity: f32,
+}
+
+fn push_band_math_scalar_cross_fade_uniforms(
+    ctx: &BandMathUniformCtx<'_>,
+    arena: &mut DynamicUniformArena,
+    scissor: [u32; 4],
+    inputs: ScalarCrossFadeUniformInputs<'_>,
+) -> PreparedTemporalCrossFade {
+    let band_count = inputs.expr.required_bands();
+    let scalar_bake_spec = CompositeUniformSpec {
+        mode: BandMathCompositeMode::ScalarExprBake,
+        stretch_min: inputs.stretch_min,
+        stretch_max: inputs.stretch_max,
+        invert_colormap: inputs.invert_colormap,
+        ..CompositeUniformSpec::from_mode(&DrawBandMathMode::scalar(inputs.expr), false, 1.0)
+    };
+    let mut prep_a = push_visible_band_scenes(
+        ctx,
+        arena,
+        scissor,
+        inputs.epoch_a,
+        band_count,
+        inputs.qa_mask,
+        inputs.use_mrt.0,
+    );
+    push_scene_bake_uniforms(arena, &mut prep_a, scalar_bake_spec);
+
+    let mut prep_b = push_visible_band_scenes(
+        ctx,
+        arena,
+        scissor,
+        inputs.epoch_b,
+        band_count,
+        inputs.qa_mask,
+        inputs.use_mrt.1,
+    );
+    push_scene_bake_uniforms(arena, &mut prep_b, scalar_bake_spec);
+
+    let present_offset = push_present_uniform_with_matte(
+        arena,
+        ScratchPresentMode::RgbaCrossFade,
+        inputs.opacity,
+        inputs.blend_t,
+        true,
+    );
+    PreparedTemporalCrossFade {
+        scissor: Some(scissor),
+        kind: Some(PreparedCrossFadeKind::BandMathScalar {
+            epoch_a: prep_a,
+            epoch_b: prep_b,
+            band_count,
+            colormap: inputs.colormap,
+        }),
+        present_offset: Some(present_offset),
+    }
+}
+
 struct RgbCrossFadeUniformInputs<'a> {
     rgb_min: [f32; 3],
     rgb_max: [f32; 3],
@@ -290,6 +370,23 @@ pub(super) fn push_temporal_cross_fade_uniforms(
     opacity: f32,
 ) -> PreparedTemporalCrossFade {
     let scissor = match &cf.source {
+        DrawTemporalCrossFadeSource::BandMathScalar {
+            expr,
+            qa_mask,
+            epoch_a,
+            epoch_b,
+            ..
+        } => {
+            let n = expr.required_bands();
+            let ready =
+                epoch_a.iter().any(|e| e.has_bands(n)) || epoch_b.iter().any(|e| e.has_bands(n));
+            ctx.resolve_scissor(
+                layer_id,
+                opacity,
+                ready,
+                active_band_cross_fade_patch_sets(epoch_a, epoch_b, n, qa_mask.enabled),
+            )
+        }
         DrawTemporalCrossFadeSource::BandMathRgb {
             qa_mask,
             epoch_a,
@@ -302,7 +399,7 @@ pub(super) fn push_temporal_cross_fade_uniforms(
                 layer_id,
                 opacity,
                 ready,
-                active_rgb_cross_fade_patch_sets(epoch_a, epoch_b, qa_mask.enabled),
+                active_band_cross_fade_patch_sets(epoch_a, epoch_b, 3, qa_mask.enabled),
             )
         }
         DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
@@ -330,6 +427,33 @@ pub(super) fn push_temporal_cross_fade_uniforms(
 
     let blend_t = clamp_unit_ratio(cf.blend_t);
     match &cf.source {
+        DrawTemporalCrossFadeSource::BandMathScalar {
+            expr,
+            colormap,
+            invert_colormap,
+            stretch_min,
+            stretch_max,
+            qa_mask,
+            epoch_a,
+            epoch_b,
+        } => push_band_math_scalar_cross_fade_uniforms(
+            ctx,
+            arena,
+            scissor,
+            ScalarCrossFadeUniformInputs {
+                expr: **expr,
+                colormap: *colormap,
+                invert_colormap: *invert_colormap,
+                stretch_min: *stretch_min,
+                stretch_max: *stretch_max,
+                qa_mask: *qa_mask,
+                epoch_a,
+                epoch_b,
+                use_mrt,
+                blend_t,
+                opacity,
+            },
+        ),
         DrawTemporalCrossFadeSource::BandMathRgb {
             rgb_min,
             rgb_max,
@@ -481,20 +605,20 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
     )
 }
 
-fn record_band_math_rgb_cross_fade_scratch<'a>(
+fn record_band_math_cross_fade_scratch<'a>(
     meshes: &'a OverlayMeshPool,
-    palettes: &'a PaletteCache,
+    palette_bg: &'a wgpu::BindGroup,
     encoder: &mut wgpu::CommandEncoder,
+    band_count: usize,
     epochs: (&'a [DrawBandEpoch], &'a [DrawBandEpoch]),
     prepared: (&[PreparedBandMathScene], &[PreparedBandMathScene]),
     ctx: &ScratchPassCtx<'a>,
 ) -> bool {
-    if ctx.scratch.rgba_views().len() < 2 || ctx.scratch.float_views().len() < 3 {
+    if ctx.scratch.rgba_views().len() < 2 || ctx.scratch.float_views().len() < band_count {
         return false;
     }
     let (epochs_a, epochs_b) = epochs;
     let (prep_a, prep_b) = prepared;
-    let palette_bg = palettes.dummy_bind_group();
 
     bake_band_scenes_to_rgba_slot(
         meshes,
@@ -502,9 +626,9 @@ fn record_band_math_rgb_cross_fade_scratch<'a>(
         encoder,
         0,
         epochs_a,
-        3,
+        band_count,
         prep_a,
-        "temporal-crossfade BandMath RGB Epoch A bake",
+        "temporal-crossfade BandMath Epoch A bake",
         ctx,
     ) && bake_band_scenes_to_rgba_slot(
         meshes,
@@ -512,9 +636,9 @@ fn record_band_math_rgb_cross_fade_scratch<'a>(
         encoder,
         1,
         epochs_b,
-        3,
+        band_count,
         prep_b,
-        "temporal-crossfade BandMath RGB Epoch B bake",
+        "temporal-crossfade BandMath Epoch B bake",
         ctx,
     )
 }
@@ -568,6 +692,30 @@ pub(super) fn record_temporal_cross_fade_scratch_passes<'a>(
     };
     match (&cf.source, kind) {
         (
+            DrawTemporalCrossFadeSource::BandMathScalar {
+                epoch_a, epoch_b, ..
+            },
+            PreparedCrossFadeKind::BandMathScalar {
+                epoch_a: prep_a,
+                epoch_b: prep_b,
+                band_count,
+                colormap,
+            },
+        ) => {
+            let Some(palette_bg) = palettes.colormap_bind_group(*colormap) else {
+                return false;
+            };
+            record_band_math_cross_fade_scratch(
+                meshes,
+                palette_bg,
+                encoder,
+                *band_count,
+                (epoch_a, epoch_b),
+                (prep_a, prep_b),
+                ctx,
+            )
+        }
+        (
             DrawTemporalCrossFadeSource::BandMathRgb {
                 epoch_a, epoch_b, ..
             },
@@ -575,10 +723,11 @@ pub(super) fn record_temporal_cross_fade_scratch_passes<'a>(
                 epoch_a: prep_a,
                 epoch_b: prep_b,
             },
-        ) => record_band_math_rgb_cross_fade_scratch(
+        ) => record_band_math_cross_fade_scratch(
             meshes,
-            palettes,
+            palettes.dummy_bind_group(),
             encoder,
+            3,
             (epoch_a, epoch_b),
             (prep_a, prep_b),
             ctx,

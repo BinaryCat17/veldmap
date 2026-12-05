@@ -149,6 +149,9 @@ pub(crate) fn show_quick_help_window(
                     .spacing([14.0, 4.0])
                     .show(ui, |ui| {
                         for (keys, action) in [
+                            ("Ctrl+O", "Open file(s) or .veldmap.json project"),
+                            ("Ctrl+S", "Save project (or save active edited vector)"),
+                            ("Ctrl+Q", "Quit VeldMap"),
                             ("1 / 2 / 3 / 4", "Select · Measure · Draw/Edit · Swipe"),
                             ("L / I", "Toggle Layers panel / Inspector panel"),
                             ("Ctrl+K  or  /", "Focus Search bar (places, coords, features)"),
@@ -227,6 +230,9 @@ mod tests {
         });
         let shortcuts =
             harness.run_two_frames(|ui| show_quick_help_window(ui.ctx(), "Test GPU", &mut open));
+        assert!(output_contains_text(&shortcuts.output.shapes, "Ctrl+O"));
+        assert!(output_contains_text(&shortcuts.output.shapes, "Ctrl+S"));
+        assert!(output_contains_text(&shortcuts.output.shapes, "Ctrl+Q"));
         assert!(output_contains_text(
             &shortcuts.output.shapes,
             "Toggle Layers panel / Inspector panel"

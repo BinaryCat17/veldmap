@@ -20,37 +20,99 @@ use super::super::tools::exit_all_temporal_comparisons;
 /// Resolve the default pre-event `Epoch A` date for `ToggleCompare`, returning
 /// `None` when no temporal layer (`CatalogMosaic` or `Timeline`) is loaded so
 /// `scene_clock.comparison()` is never pinned without a temporal layer.
+///
+/// For `CatalogMosaic` in `CloudFreeComposite { window_days }`, anchors from
+/// `winning_center_date` (when present and `<= date_b`) and requires a gap of
+/// at least `window_days` (preferring eligible clear passes first) so Epoch A's
+/// trailing composite window selects a distinct scene from Epoch B instead of
+/// opening with identical Left and Right imagery.
 fn resolve_toggle_compare_epoch_a(
     summaries: &[LayerSummary],
-    date_b: veldmap_core::clock::UtcDate,
-) -> Option<veldmap_core::clock::UtcDate> {
+    date_b: UtcDate,
+    mode: SceneTemporalMode,
+) -> Option<UtcDate> {
     let primary = find_primary_temporal_layer(summaries)?;
-    let prior_tick = match &primary.kind {
-        LayerSummaryKind::CatalogMosaic(cm) => cm
-            .discovered_ticks
-            .iter()
-            .rev()
-            .find(|t| {
-                let gap = date_b.days_since(t.date);
-                (5..=120).contains(&gap)
-            })
-            .or_else(|| cm.discovered_ticks.iter().rev().find(|t| t.date < date_b))
-            .map(|t| t.date),
-        LayerSummaryKind::Timeline(tl) => tl
-            .active_idx
-            .checked_sub(1)
-            .and_then(|idx| tl.epochs.get(idx))
-            .and_then(|ep| veldmap_core::clock::UtcDate::parse_iso(&ep.date_label)),
-        _ => None,
+    let (anchor, min_gap, prior_tick) = match &primary.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => {
+            let is_cloud_free = matches!(mode, SceneTemporalMode::CloudFreeComposite { .. });
+            let min_gap = match mode {
+                SceneTemporalMode::CloudFreeComposite { window_days } => {
+                    i64::from(window_days.max(1))
+                }
+                SceneTemporalMode::SinglePass => 5,
+            };
+            let anchor = match mode {
+                SceneTemporalMode::CloudFreeComposite { .. } => cm
+                    .winning_center_date
+                    .filter(|&w| w <= date_b)
+                    .unwrap_or(date_b),
+                SceneTemporalMode::SinglePass => date_b,
+            };
+            let in_baseline_window = |d: UtcDate| {
+                let gap = anchor.days_since(d);
+                (min_gap..=120).contains(&gap)
+            };
+            let distinct_prior = |d: UtcDate| anchor.days_since(d) >= min_gap;
+            let pick = cm
+                .discovered_ticks
+                .iter()
+                .rev()
+                .find(|t| t.eligible && in_baseline_window(t.date))
+                .or_else(|| {
+                    cm.discovered_ticks
+                        .iter()
+                        .rev()
+                        .find(|t| t.eligible && distinct_prior(t.date))
+                })
+                .or_else(|| {
+                    if is_cloud_free {
+                        cm.discovered_ticks
+                            .iter()
+                            .rev()
+                            .find(|t| t.eligible && t.date < anchor)
+                    } else {
+                        cm.discovered_ticks
+                            .iter()
+                            .rev()
+                            .find(|t| in_baseline_window(t.date))
+                            .or_else(|| {
+                                cm.discovered_ticks
+                                    .iter()
+                                    .rev()
+                                    .find(|t| distinct_prior(t.date))
+                            })
+                            .or_else(|| {
+                                cm.discovered_ticks
+                                    .iter()
+                                    .rev()
+                                    .find(|t| t.eligible && t.date < anchor)
+                            })
+                            .or_else(|| cm.discovered_ticks.iter().rev().find(|t| t.date < anchor))
+                    }
+                })
+                .map(|t| t.date);
+            (anchor, min_gap, pick)
+        }
+        LayerSummaryKind::Timeline(tl) => {
+            let pick = tl
+                .active_idx
+                .checked_sub(1)
+                .and_then(|idx| tl.epochs.get(idx))
+                .and_then(|ep| UtcDate::parse_iso(&ep.date_label));
+            (date_b, 5, pick)
+        }
+        _ => (date_b, 5, None),
     };
-    Some(prior_tick.unwrap_or_else(|| date_b.add_days(-30)))
+    Some(prior_tick.unwrap_or_else(|| anchor.add_days(-min_gap.max(30))))
 }
 
 /// Pin `scene_clock.comparison()` on `scene` only when a temporal layer exists.
 fn try_pin_compare_on_scene(scene: &mut SceneState) -> bool {
-    let date_b = scene.scene_clock().active_date();
+    let clock = scene.scene_clock();
+    let date_b = clock.active_date();
+    let mode = clock.mode();
     let summaries = scene.overlays().layer_summaries_arc();
-    let Some(date_a) = resolve_toggle_compare_epoch_a(&summaries, date_b) else {
+    let Some(date_a) = resolve_toggle_compare_epoch_a(&summaries, date_b, mode) else {
         return false;
     };
     scene.pin_scene_clock_comparison(date_a, date_b)
@@ -854,6 +916,8 @@ mod timeline_action_tests {
 
     #[test]
     fn toggle_compare_epoch_a_prefers_any_discovered_prior_tick_before_30d_fallback() {
+        use veldmap_core::clock::SceneTemporalMode;
+
         use crate::layers::{DiscoveredTick, LayerSummaryKind};
 
         use super::resolve_toggle_compare_epoch_a;
@@ -899,32 +963,153 @@ mod timeline_action_tests {
         let tick_near = UtcDate::new(2025, 7, 13).expect("tick_near");
         let tick_future = UtcDate::new(2025, 7, 20).expect("tick_future");
 
-        // 1. Prefer a prior tick in the 5..=120 day baseline window when present.
+        // 1. Prefer a prior tick in the 5..=120 day baseline window in SinglePass mode.
         assert_eq!(
             resolve_toggle_compare_epoch_a(
                 &with_ticks(&[tick_old, tick_mid, tick_near, date_b]),
-                date_b
+                date_b,
+                SceneTemporalMode::SinglePass,
             ),
             Some(tick_mid)
         );
         // 2. If the only prior tick is < 5 days prior (e.g. adjacent swath), prefer it over -30d.
         assert_eq!(
-            resolve_toggle_compare_epoch_a(&with_ticks(&[tick_near, date_b]), date_b),
+            resolve_toggle_compare_epoch_a(
+                &with_ticks(&[tick_near, date_b]),
+                date_b,
+                SceneTemporalMode::SinglePass,
+            ),
             Some(tick_near)
         );
         // 3. If the only prior tick is > 120 days prior (seasonal archive), prefer it over -30d.
         assert_eq!(
-            resolve_toggle_compare_epoch_a(&with_ticks(&[tick_old, date_b]), date_b),
+            resolve_toggle_compare_epoch_a(
+                &with_ticks(&[tick_old, date_b]),
+                date_b,
+                SceneTemporalMode::SinglePass,
+            ),
             Some(tick_old)
         );
         // 4. Only fall back to date_b.add_days(-30) when zero prior ticks exist.
         assert_eq!(
-            resolve_toggle_compare_epoch_a(&with_ticks(&[date_b, tick_future]), date_b),
+            resolve_toggle_compare_epoch_a(
+                &with_ticks(&[date_b, tick_future]),
+                date_b,
+                SceneTemporalMode::SinglePass,
+            ),
             Some(date_b.add_days(-30))
         );
         assert_eq!(
-            resolve_toggle_compare_epoch_a(&with_ticks(&[]), date_b),
+            resolve_toggle_compare_epoch_a(&with_ticks(&[]), date_b, SceneTemporalMode::SinglePass),
             Some(date_b.add_days(-30))
+        );
+
+        // 5. Cloud-Free 14d mode anchors from winning_center_date and requires gap >= window_days (14d),
+        //    preferring an eligible clear pass over closer overlapping or cloudy passes.
+        let win_b = UtcDate::new(2025, 7, 10).expect("win_b");
+        let overlapping_pass = UtcDate::new(2025, 7, 1).expect("overlapping_pass"); // 9d before win_b (< 14d!)
+        let distinct_cloudy = UtcDate::new(2025, 6, 25).expect("distinct_cloudy"); // 15d before win_b, cloudy
+        let distinct_clear = UtcDate::new(2025, 6, 18).expect("distinct_clear"); // 22d before win_b, clear
+        let mut cf_summary = base_summary.clone();
+        if let LayerSummaryKind::CatalogMosaic(ref mut cm) = cf_summary.kind {
+            cm.winning_center_date = Some(win_b);
+            cm.discovered_ticks = vec![
+                DiscoveredTick::new(distinct_clear, Some(4.0), None, true),
+                DiscoveredTick::new(distinct_cloudy, Some(95.0), None, false),
+                DiscoveredTick::new(overlapping_pass, Some(6.0), None, true),
+                DiscoveredTick::new(win_b, Some(2.0), None, true),
+                DiscoveredTick::new(date_b, Some(50.0), None, false),
+            ];
+        }
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &[cf_summary],
+                date_b,
+                SceneTemporalMode::cloud_free_composite(14),
+            ),
+            Some(distinct_clear),
+            "Cloud-Free 14d must pick a distinct eligible clear pass >= 14d before winning_center_date"
+        );
+
+        // 5a. Cloud-Free 14d with ONLY `winning_center_date` discovered must NEVER
+        //     select `winning_center_date` (which is `< date_b`!); falls through to anchor - 30d.
+        let mut cf_only_win = base_summary.clone();
+        if let LayerSummaryKind::CatalogMosaic(ref mut cm) = cf_only_win.kind {
+            cm.winning_center_date = Some(win_b);
+            cm.discovered_ticks = vec![DiscoveredTick::new(win_b, Some(2.0), None, true)];
+        }
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &[cf_only_win],
+                date_b,
+                SceneTemporalMode::cloud_free_composite(14),
+            ),
+            Some(win_b.add_days(-30)),
+            "Cloud-Free 14d with only winning_center_date must fall back to anchor - 30d"
+        );
+
+        // 5b. Cloud-Free 14d with a 95%-cloud pass between `winning_center_date` and `date_b`
+        //     (and even a 95%-cloud pass before `anchor`) must skip all cloudy passes and
+        //     fall through to anchor - 30d.
+        let cloudy_between = UtcDate::new(2025, 7, 12).expect("cloudy_between");
+        let mut cf_cloudy_only = base_summary.clone();
+        if let LayerSummaryKind::CatalogMosaic(ref mut cm) = cf_cloudy_only.kind {
+            cm.winning_center_date = Some(win_b);
+            cm.discovered_ticks = vec![
+                DiscoveredTick::new(distinct_cloudy, Some(95.0), None, false),
+                DiscoveredTick::new(win_b, Some(2.0), None, true),
+                DiscoveredTick::new(cloudy_between, Some(95.0), None, false),
+                DiscoveredTick::new(date_b, Some(90.0), None, false),
+            ];
+        }
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &[cf_cloudy_only],
+                date_b,
+                SceneTemporalMode::cloud_free_composite(14),
+            ),
+            Some(win_b.add_days(-30)),
+            "Cloud-Free 14d must never open Compare on a 95%-cloud pass or winning_center_date"
+        );
+
+        // 5c. Cloud-Free 14d with only ticks within `< 14d` before `anchor`:
+        //     - an eligible clear pass strictly `< anchor` is picked (distinct trailing window);
+        //     - a cloudy pass strictly `< anchor` is skipped in favor of anchor - 30d.
+        let near_clear = UtcDate::new(2025, 7, 5).expect("near_clear"); // 5d before win_b (< 14d)
+        let mut cf_near_clear = base_summary.clone();
+        if let LayerSummaryKind::CatalogMosaic(ref mut cm) = cf_near_clear.kind {
+            cm.winning_center_date = Some(win_b);
+            cm.discovered_ticks = vec![
+                DiscoveredTick::new(near_clear, Some(5.0), None, true),
+                DiscoveredTick::new(win_b, Some(2.0), None, true),
+            ];
+        }
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &[cf_near_clear],
+                date_b,
+                SceneTemporalMode::cloud_free_composite(14),
+            ),
+            Some(near_clear),
+            "Cloud-Free 14d with only an eligible pass < 14d before anchor picks that pass (< anchor)"
+        );
+
+        let mut cf_near_cloudy = base_summary.clone();
+        if let LayerSummaryKind::CatalogMosaic(ref mut cm) = cf_near_cloudy.kind {
+            cm.winning_center_date = Some(win_b);
+            cm.discovered_ticks = vec![
+                DiscoveredTick::new(near_clear, Some(95.0), None, false),
+                DiscoveredTick::new(win_b, Some(2.0), None, true),
+            ];
+        }
+        assert_eq!(
+            resolve_toggle_compare_epoch_a(
+                &[cf_near_cloudy],
+                date_b,
+                SceneTemporalMode::cloud_free_composite(14),
+            ),
+            Some(win_b.add_days(-30)),
+            "Cloud-Free 14d with only a cloudy pass < 14d before anchor must fall back to anchor - 30d"
         );
 
         scene.begin_shutdown();

@@ -107,7 +107,7 @@ pub(super) fn build_layer_open_spec(
             LayerOpenSpec::BandMath(RemoteBandMathRequest {
                 title: e.title.clone(),
                 recipe_id: style_spec.recipe_id.clone(),
-                qa_schema: Some(style_spec.qa_schema.clone()),
+                qa_schema: Some(style_spec.qa_schema()),
                 bands,
                 qa,
                 visible: e.visible,
@@ -119,7 +119,9 @@ pub(super) fn build_layer_open_spec(
         }
         SavedLayerEntry::Timeline(e) => {
             let bm_style = e.band_math_style.clone();
-            let qa_schema = bm_style.as_ref().map(|s| s.qa_schema.clone());
+            let qa_schema = bm_style
+                .as_ref()
+                .map(crate::layers::BandMathStyleSpec::qa_schema);
             let epochs = e
                 .epochs
                 .iter()
@@ -187,7 +189,9 @@ pub(super) fn build_layer_open_spec(
         }),
         SavedLayerEntry::CatalogMosaic(e) => {
             let style = e.style.clone();
-            let qa_mask_enabled = style.as_ref().is_none_or(|s| s.qa_mask_enabled);
+            let qa_mask_enabled = style
+                .as_ref()
+                .is_none_or(crate::layers::BandMathStyleSpec::resolved_qa_mask_enabled);
             LayerOpenSpec::CatalogMosaic(CatalogMosaicOpenRequest {
                 title: e.title.clone(),
                 sensor_profile_id: e.sensor_profile_id.clone(),
@@ -199,7 +203,7 @@ pub(super) fn build_layer_open_spec(
                 qa_snow_user_overridden: e.qa_snow_user_overridden,
                 compare: e.compare(),
                 style,
-                diff_style: Some(e.diff_style()),
+                diff_style: e.diff_style(),
             })
         }
     }

@@ -45,11 +45,18 @@ pub(crate) struct PlannedSeriesEpoch {
 }
 
 /// Derive explicit active QA mask bitmask from `BandMathStyleSpec` (`Some(bits)`
-/// strictly when `qa_mask_enabled && qa_mask_bits != 0`, never relying on
-/// `scenes_b[0]`).
+/// strictly when the sensor profile supports QA and `qa_mask_enabled && qa_mask_bits != 0`,
+/// never relying on `scenes_b[0]`).
 fn explicit_qa_mask_bits(plan: &CatalogMosaicSeriesPlan) -> Option<u32> {
-    (plan.band_math_style.qa_mask_enabled && plan.band_math_style.qa_mask_bits != 0)
-        .then_some(plan.band_math_style.qa_mask_bits)
+    let has_qa = plan
+        .sensor_profile_id
+        .as_deref()
+        .and_then(veldmap_core::domain::find_sensor_profile)
+        .or_else(|| veldmap_core::domain::find_sensor_profile("sentinel-2-l2a"))
+        .is_some_and(|p| p.qa_schema.is_some());
+    has_qa
+        .then(|| plan.band_math_style.active_qa_mask_bits())
+        .flatten()
 }
 
 /// Compute the inclusive `[start_date, end_date]` seasonal lookback window for

@@ -386,9 +386,19 @@ pub(crate) fn run_pixel_series_job(
             let mut unit: Option<String> =
                 (metric == AnalyticsMetric::SlopeDeg).then(|| "°".to_owned());
             let mut crs = String::new();
-            let mut qa_mask_bits = band_math_style
-                .as_ref()
-                .and_then(|s| (s.qa_mask_enabled && s.qa_mask_bits != 0).then_some(s.qa_mask_bits));
+            let has_any_qa = epochs.iter().any(|e| {
+                matches!(
+                    e.source,
+                    crate::layers::TimelineEpochSourceSpec::BandMath { qa: Some(_), .. }
+                )
+            });
+            let mut qa_mask_bits = has_any_qa
+                .then(|| {
+                    band_math_style
+                        .as_ref()
+                        .and_then(crate::layers::BandMathStyleSpec::active_qa_mask_bits)
+                })
+                .flatten();
 
             for (done_idx, ep) in epochs.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -701,9 +711,19 @@ pub(crate) fn run_zonal_series_job(
             let mut unit: Option<String> =
                 (metric == AnalyticsMetric::SlopeDeg).then(|| "°".to_owned());
             let mut crs = String::new();
-            let mut qa_mask_bits = band_math_style
-                .as_ref()
-                .and_then(|s| (s.qa_mask_enabled && s.qa_mask_bits != 0).then_some(s.qa_mask_bits));
+            let has_any_qa = epochs.iter().any(|e| {
+                matches!(
+                    e.source,
+                    crate::layers::TimelineEpochSourceSpec::BandMath { qa: Some(_), .. }
+                )
+            });
+            let mut qa_mask_bits = has_any_qa
+                .then(|| {
+                    band_math_style
+                        .as_ref()
+                        .and_then(crate::layers::BandMathStyleSpec::active_qa_mask_bits)
+                })
+                .flatten();
 
             for (done_idx, ep) in epochs.iter().enumerate() {
                 if cancel.is_cancelled() {

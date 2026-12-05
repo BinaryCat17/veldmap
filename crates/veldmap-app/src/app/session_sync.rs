@@ -8,7 +8,7 @@ use veldmap_core::clock::SceneClock;
 use veldmap_storage::wire::SceneClockWire;
 
 use crate::analytics::{
-    AnalyticsResult, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+    AnalyticsResult, AnalyticsViewConfig, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
     build_zonal_choropleth_colors, build_zonal_summary_rows,
 };
 use crate::basemap::XyzOverlayOpenSpec;
@@ -24,9 +24,11 @@ use crate::storage::session::{
 use crate::storage::settings::{BasemapSelection, sanitize_imported_xyz_overlay_profile};
 use crate::ui::inspector::InspectorTab;
 
-use super::VeldmapApp;
 use super::close_guard::PendingDestructiveAction;
+use super::dialogs::DialogHost;
 use super::restore_requests::build_layer_open_spec;
+use super::restore_tracker::SessionRestoreTracker;
+use super::{GeoTiffPreviewKey, UiPanels, VeldmapApp};
 
 /// Settle window after camera movement stops before automatically persisting
 /// `last_camera` to `session.json` so crashes or force-kills never leave
@@ -162,6 +164,61 @@ pub(super) fn resolve_persisted_scene_clock(
     let has_temporal_context = effective_basemap == BasemapSelection::NasaGibsViirs
         || open_layers.iter().any(SavedLayerEntry::is_temporal);
     (scene_clock_user_set || has_temporal_context).then(|| SceneClockWire::from(clock))
+}
+
+/// Mutable workspace state targets cleared atomically by `File -> New Workspace`.
+struct WorkspaceResetTargets<'a> {
+    scene: &'a mut crate::scene::SceneState,
+    panels: &'a mut UiPanels,
+    dialogs: &'a DialogHost,
+    restore_tracker: &'a mut SessionRestoreTracker,
+    deferred_startup_session: &'a mut Option<WorkspaceSnapshot>,
+    workspace_basemap_override: &'a mut Option<BasemapSelection>,
+    analytics_view: &'a mut AnalyticsViewConfig,
+    geotiff_preview_cache: &'a mut Option<(
+        GeoTiffPreviewKey,
+        Result<crate::export::GeoTiffExportPreview, String>,
+    )>,
+    click_inspect_anchor: &'a mut Option<eframe::egui::Pos2>,
+    omnibar_anchor: &'a mut Option<(f64, f64)>,
+    scene_clock_user_set: &'a mut bool,
+    had_any_layers: &'a mut bool,
+    camera: &'a mut veldmap_core::geo::Camera,
+}
+
+fn reset_workspace_subsystems(t: WorkspaceResetTargets<'_>) {
+    t.scene.mutate_stac(|s| {
+        s.cancel();
+        let _ = s.clear_results();
+        let _ = s.clear_aoi();
+    });
+    t.scene.cancel_geotiff_export();
+    let _ = t.scene.clear_workspace_layers();
+    let _ = t.scene.clear_vector_analytics_color_overrides();
+    t.scene.clear_online_geocode();
+    t.scene.clear_click_inspect();
+    *t.click_inspect_anchor = None;
+    *t.omnibar_anchor = None;
+    t.panels.top_bar.omnibar.clear();
+    *t.geotiff_preview_cache = None;
+    *t.analytics_view = AnalyticsViewConfig::default();
+    t.panels.stac_dialog_open = false;
+    t.panels.band_math_builder.open = false;
+    t.panels.export_geotiff.open = false;
+    t.panels.inspector.table_search.clear();
+    t.panels.inspector.table_filter_column = None;
+    t.panels.inspector.table_vector_id = None;
+    t.panels.inspector.analytics.selected_layer = None;
+    t.panels.inspector.analytics.selected_vector_id = None;
+    *t.deferred_startup_session = None;
+    t.dialogs.cancel_pending_project_loads();
+    t.restore_tracker
+        .reset_for_project(None, AuthTrust::LocalSession);
+    *t.workspace_basemap_override = None;
+    t.scene.restore_scene_clock(SceneClock::recent_live());
+    *t.scene_clock_user_set = false;
+    *t.had_any_layers = false;
+    *t.camera = veldmap_core::geo::Camera::default();
 }
 
 impl VeldmapApp {
@@ -327,6 +384,7 @@ impl VeldmapApp {
         if apply_camera && let Some(pose) = workspace.last_camera {
             self.camera = pose.to_camera();
         }
+        assign_stable_layer_ids(&mut workspace.open_layers);
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = workspace
             .open_layers
             .into_iter()
@@ -367,23 +425,58 @@ impl VeldmapApp {
         }
 
         for saved_vec in open_vectors {
-            let restore_id = self.restore_tracker.alloc_restore_id();
-            match self
-                .scene
-                .begin_open_vector(crate::vectors::OpenVectorRequest {
-                    path: &saved_vec.path,
-                    layer_name: saved_vec.layer_name.as_deref(),
-                    fly_to: false,
-                    visible: saved_vec.visible,
-                    opacity: saved_vec.opacity,
-                    outline_only: saved_vec.outline_only,
-                    style: saved_vec.style.clone(),
-                    restore_id: Some(restore_id),
-                }) {
-                Ok(()) => self.restore_tracker.push_vector(restore_id, saved_vec),
-                Err(err) => self
-                    .restore_tracker
-                    .record_unavailable_vector(saved_vec, err),
+            match &saved_vec {
+                SavedVectorEntry::File {
+                    path,
+                    layer_name,
+                    visible,
+                    opacity,
+                    outline_only,
+                    style,
+                } => {
+                    let restore_id = self.restore_tracker.alloc_restore_id();
+                    match self
+                        .scene
+                        .begin_open_vector(crate::vectors::OpenVectorRequest {
+                            path,
+                            layer_name: layer_name.as_deref(),
+                            fly_to: false,
+                            visible: *visible,
+                            opacity: *opacity,
+                            outline_only: *outline_only,
+                            style: style.clone(),
+                            restore_id: Some(restore_id),
+                        }) {
+                        Ok(()) => self.restore_tracker.push_vector(restore_id, saved_vec),
+                        Err(err) => self
+                            .restore_tracker
+                            .record_unavailable_vector(saved_vec, err),
+                    }
+                }
+                SavedVectorEntry::InlineDraft {
+                    id,
+                    name,
+                    visible,
+                    opacity,
+                    outline_only,
+                    style,
+                    geojson,
+                } => {
+                    if let Err(err) = self.scene.restore_inline_draft_vector(
+                        crate::vectors::InlineDraftRestoreSpec {
+                            draft_id: id.clone(),
+                            name: name.clone(),
+                            visible: *visible,
+                            opacity: *opacity,
+                            outline_only: *outline_only,
+                            style: style.clone(),
+                            geojson,
+                        },
+                    ) {
+                        self.restore_tracker
+                            .record_unavailable_vector(saved_vec, err);
+                    }
+                }
             }
         }
         // Synchronously restored `Timeline`, `DemMosaic`, and `CatalogMosaic`
@@ -445,17 +538,59 @@ impl VeldmapApp {
         ProjectFile::from_workspace(self.build_workspace_snapshot(true))
     }
 
-    /// Return `true` when any loaded vector layer has unsaved boundary edits
-    /// or is an unsaved `DrawnAoi` excluded from `session.json` / `.veldmap.json`
-    /// persistence until saved to disk.
+    /// Return `true` when any loaded vector layer has changes that are NOT
+    /// persisted inside `session.json` / `.veldmap.json` (dirty external
+    /// file-backed vector edits or an oversized `DrawnAoi` exceeding the inline
+    /// persistence cap).
     pub(super) fn has_unsaved_vector_edits(&self) -> bool {
-        self.scene.vectors().has_dirty_layers() || self.scene.vectors().has_unsaved_drawn_aoi()
+        self.scene.vectors().has_unpersisted_vector_edits()
+    }
+
+    /// Start a clean empty workspace (`File -> New Workspace`), intercepting via
+    /// [`super::close_guard::CloseGuard`] if any external file-backed vector
+    /// layer or oversized `DrawnAoi` has unpersisted edits.
+    pub(super) fn request_new_workspace(&mut self) {
+        let is_dirty = self.scene.vectors().has_unpersisted_vector_edits();
+        if let Some(PendingDestructiveAction::NewWorkspace) = self
+            .close_guard
+            .request_action(PendingDestructiveAction::NewWorkspace, is_dirty)
+        {
+            self.reset_to_new_workspace_now();
+        }
+    }
+
+    /// Immediately clear all layers, vectors, XYZ overlays, STAC state, active
+    /// GeoTIFF export, Omnibar, dialogs, inspector selections, compare state,
+    /// transient tools, deferred startup session, in-flight project loads,
+    /// basemap override, and camera pose back to a fresh empty workspace and
+    /// persist the clean session snapshot.
+    pub(super) fn reset_to_new_workspace_now(&mut self) {
+        self.reset_transient_tools();
+        reset_workspace_subsystems(WorkspaceResetTargets {
+            scene: &mut self.scene,
+            panels: &mut self.panels,
+            dialogs: &self.dialogs,
+            restore_tracker: &mut self.restore_tracker,
+            deferred_startup_session: &mut self.deferred_startup_session,
+            workspace_basemap_override: &mut self.workspace_basemap_override,
+            analytics_view: &mut self.analytics_view,
+            geotiff_preview_cache: &mut self.geotiff_preview_cache,
+            click_inspect_anchor: &mut self.click_inspect_anchor,
+            omnibar_anchor: &mut self.omnibar_anchor,
+            scene_clock_user_set: &mut self.scene_clock_user_set,
+            had_any_layers: &mut self.had_any_layers,
+            camera: &mut self.camera,
+        });
+        let _ = self.sync_scene_settings();
+        self.persist_session_snapshot(&[]);
+        self.set_status_notice("Started a new workspace".to_owned());
     }
 
     /// Replace the active workspace with a loaded `.veldmap.json` project file,
-    /// intercepting via [`super::close_guard::CloseGuard`] when unsaved boundary edits exist.
+    /// intercepting via [`super::close_guard::CloseGuard`] when unpersisted
+    /// vector edits exist.
     pub(super) fn apply_loaded_project(&mut self, project: ProjectFile, source_path: &Path) {
-        let is_dirty = self.scene.vectors().has_dirty_layers();
+        let is_dirty = self.scene.vectors().has_unpersisted_vector_edits();
         if let Some(PendingDestructiveAction::ApplyProject {
             project,
             source_path,
@@ -513,22 +648,47 @@ impl VeldmapApp {
             .swipe
             .is_active()
             .then(|| (self.swipe.split_t(), self.swipe.target()));
-        let (mut open_layers, mut swipe) = self
+        let (open_layers, swipe) = self
             .restore_tracker
             .assemble_layers_and_swipe(live_entries, live_swipe);
-        assign_stable_layer_ids(&mut open_layers, swipe.as_mut());
 
         let mut open_vectors: Vec<SavedVectorEntry> = self
             .scene
             .vectors()
             .saved_entries_iter()
-            .map(|entry| SavedVectorEntry {
-                path: entry.path.to_path_buf(),
-                layer_name: entry.layer_name.map(str::to_owned),
-                visible: entry.visible,
-                opacity: entry.opacity,
-                outline_only: entry.outline_only,
-                style: entry.style.clone(),
+            .map(|entry| match entry {
+                crate::vectors::VectorPersistEntry::File {
+                    path,
+                    layer_name,
+                    visible,
+                    opacity,
+                    outline_only,
+                    style,
+                } => SavedVectorEntry::File {
+                    path: path.to_path_buf(),
+                    layer_name: layer_name.map(str::to_owned),
+                    visible,
+                    opacity,
+                    outline_only,
+                    style: style.clone(),
+                },
+                crate::vectors::VectorPersistEntry::InlineDraft {
+                    id,
+                    name,
+                    visible,
+                    opacity,
+                    outline_only,
+                    style,
+                    geojson,
+                } => SavedVectorEntry::InlineDraft {
+                    id: Some(id),
+                    name: name.to_owned(),
+                    visible,
+                    opacity,
+                    outline_only,
+                    style: style.clone(),
+                    geojson,
+                },
             })
             .collect();
         open_vectors.extend(self.restore_tracker.preserved_vectors().cloned());
@@ -776,5 +936,180 @@ mod tests {
         );
         assert_eq!(restored_temporal, custom_clock);
         assert!(user_set_temporal);
+    }
+
+    #[test]
+    fn new_workspace_reset_clears_stac_omnibar_deferred_startup_and_writes_empty_session() {
+        use std::path::PathBuf;
+
+        use veldmap_core::budget::MemoryBudget;
+        use veldmap_core::sync::Wakeup;
+
+        use super::{
+            WorkspaceResetTargets, reset_workspace_subsystems, resolve_persisted_scene_clock,
+        };
+        use crate::analytics::{AnalyticsViewConfig, ChoroplethMetric};
+        use crate::app::UiPanels;
+        use crate::app::dialogs::DialogHost;
+        use crate::app::restore_tracker::SessionRestoreTracker;
+        use crate::layers::LayerId;
+        use crate::scene::{OfflinePolicy, SceneState};
+        use crate::storage::session::{SavedLayerEntry, WorkspaceSnapshot};
+        use crate::storage::settings::BasemapSelection;
+        use crate::vectors::VectorLayerId;
+
+        let tmp = TestTempDir::new("new-workspace-reset");
+        let paths = StoragePaths::with_root(tmp.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+
+        // Seed non-empty persisted session.json on disk (simulating a workspace
+        // before CLI startup project load / New Workspace).
+        let seeded_layer = SavedLayerEntry::new(PathBuf::from("/tmp/old.tif"), true, 1.0, None);
+        let _ = storage.mutate_session(|s| {
+            s.open_layers = vec![seeded_layer.clone()];
+        });
+
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            Arc::clone(&wakeup),
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+        scene.mutate_stac(|s| {
+            s.set_aoi_bbox([8.0, 46.0, 9.0, 47.0], "Test AOI".to_owned());
+        });
+        assert!(scene.stac().has_aoi());
+
+        let mut panels = UiPanels::new(storage.settings());
+        panels.top_bar.omnibar.query = "Zurich".to_owned();
+        panels.top_bar.omnibar.popup_open = true;
+        panels.stac_dialog_open = true;
+        panels.band_math_builder.open = true;
+        panels.export_geotiff.open = true;
+        panels.inspector.table_search = "parcel".to_owned();
+        panels.inspector.table_filter_column = Some("crop".to_owned());
+        panels.inspector.table_vector_id = Some(VectorLayerId::from_raw_for_test(7));
+        panels.inspector.analytics.selected_layer = Some(LayerId::from_raw_for_test(3));
+        panels.inspector.analytics.selected_vector_id = Some(VectorLayerId::from_raw_for_test(7));
+
+        let dialogs = DialogHost::new(Arc::clone(&wakeup));
+        let in_flight_seq = dialogs.latest_project_load_seq();
+
+        let mut restore_tracker = SessionRestoreTracker::default();
+        let mut deferred_startup_session = Some(WorkspaceSnapshot {
+            open_layers: vec![seeded_layer],
+            ..WorkspaceSnapshot::default()
+        });
+        let mut workspace_basemap_override = Some(BasemapSelection::NasaGibsViirs);
+        let mut analytics_view = AnalyticsViewConfig {
+            choropleth_metric: ChoroplethMetric::Off,
+            ref_epoch_pos: Some(2),
+            ref_epoch_user_overridden: true,
+            ..AnalyticsViewConfig::default()
+        };
+        let mut geotiff_preview_cache = None;
+        let mut click_inspect_anchor = Some(eframe::egui::pos2(120.0, 80.0));
+        let mut omnibar_anchor = Some((47.37, 8.54));
+        let mut scene_clock_user_set = true;
+        let mut had_any_layers = true;
+        let mut camera = Camera::at(47.37, 8.54, 15_000.0);
+
+        // Run the exact workspace-reset helper invoked by `reset_to_new_workspace_now`.
+        reset_workspace_subsystems(WorkspaceResetTargets {
+            scene: &mut scene,
+            panels: &mut panels,
+            dialogs: &dialogs,
+            restore_tracker: &mut restore_tracker,
+            deferred_startup_session: &mut deferred_startup_session,
+            workspace_basemap_override: &mut workspace_basemap_override,
+            analytics_view: &mut analytics_view,
+            geotiff_preview_cache: &mut geotiff_preview_cache,
+            click_inspect_anchor: &mut click_inspect_anchor,
+            omnibar_anchor: &mut omnibar_anchor,
+            scene_clock_user_set: &mut scene_clock_user_set,
+            had_any_layers: &mut had_any_layers,
+            camera: &mut camera,
+        });
+
+        assert!(!scene.stac().has_aoi(), "STAC AOI must be cleared");
+        assert!(
+            scene
+                .stac()
+                .view_snapshot(&storage.settings().stac)
+                .items
+                .is_empty(),
+            "STAC results must be cleared"
+        );
+        assert!(
+            panels.top_bar.omnibar.query().is_empty() && !panels.top_bar.omnibar.popup_open,
+            "Omnibar query and popup must be cleared"
+        );
+        assert!(!panels.stac_dialog_open);
+        assert!(!panels.band_math_builder.open);
+        assert!(!panels.export_geotiff.open);
+        assert!(panels.inspector.table_search.is_empty());
+        assert!(panels.inspector.table_filter_column.is_none());
+        assert!(panels.inspector.table_vector_id.is_none());
+        assert!(panels.inspector.analytics.selected_layer.is_none());
+        assert!(panels.inspector.analytics.selected_vector_id.is_none());
+        let def_view = AnalyticsViewConfig::default();
+        assert_eq!(analytics_view.choropleth_metric, def_view.choropleth_metric);
+        assert_eq!(analytics_view.ref_epoch_pos, None);
+        assert!(!analytics_view.ref_epoch_user_overridden);
+        assert!(click_inspect_anchor.is_none());
+        assert!(omnibar_anchor.is_none());
+        assert!(workspace_basemap_override.is_none());
+        assert!(!scene_clock_user_set);
+        assert!(!had_any_layers);
+        assert!(
+            deferred_startup_session.is_none(),
+            "deferred_startup_session MUST be cleared before persist_session_snapshot"
+        );
+        assert!(
+            dialogs.latest_project_load_seq() > in_flight_seq,
+            "in-flight project load sequence must be superseded so late startup loads cannot clobber New Workspace"
+        );
+
+        // Because `deferred_startup_session` is now `None`, persisting the empty
+        // snapshot writes an empty `session.json` durably to disk!
+        let cam_pose = SavedCameraPose::from_camera(&camera);
+        let clock_wire = resolve_persisted_scene_clock(
+            &scene.scene_clock(),
+            &[],
+            storage.settings().active_basemap,
+            scene_clock_user_set,
+        );
+        assert!(deferred_startup_session.is_none());
+        let _ = storage.mutate_session(|s| {
+            s.basemap = None;
+            s.open_layers.clear();
+            s.open_vectors.clear();
+            s.xyz_overlays.clear();
+            s.last_camera = Some(cam_pose);
+            s.swipe = None;
+            s.scene_clock = clock_wire;
+        });
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+
+        // Reload session.json from disk and verify it is completely empty.
+        let mut reloaded = AppStorage::open(wakeup, Some(paths));
+        assert!(reloaded.session().open_layers.is_empty());
+        assert!(reloaded.session().open_vectors.is_empty());
+        assert!(reloaded.session().xyz_overlays.is_empty());
+        assert!(reloaded.session().swipe.is_none());
+        assert!(reloaded.session().scene_clock.is_none());
+        reloaded.begin_shutdown();
+        reloaded.finish_shutdown();
     }
 }

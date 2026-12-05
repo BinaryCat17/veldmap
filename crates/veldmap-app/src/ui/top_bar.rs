@@ -27,6 +27,7 @@ const BOOKMARK_BTN_WIDTH_PT: f32 = 26.0;
 /// User intent emitted by the floating Top Bar and applied by `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum TopBarAction {
+    NewWorkspace,
     Workspace(WorkspaceCommand),
     OpenTimelineFolderDialog,
     OpenPathPrompt,
@@ -35,6 +36,7 @@ pub(crate) enum TopBarAction {
     SaveProjectDialog,
     OpenProjectDialog,
     OpenExportPngModal,
+    Quit,
     ToggleLayersPanel,
     ToggleInspectorPanel,
     ToggleSettings,
@@ -99,9 +101,18 @@ impl TopBarState {
 fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec<TopBarAction>) {
     ui.menu_button("File ▾", |ui| {
         if ui
-            .button("Open File(s)…")
+            .button("New Workspace")
+            .on_hover_text("Clear all layers, boundaries, compare mode, and reset view")
+            .clicked()
+        {
+            actions.push(TopBarAction::NewWorkspace);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("Open File(s)…").shortcut_text("Ctrl+O"))
             .on_hover_text(
-                "Open local GeoTIFF / world-file PNG or JPEG / GeoJSON / Shapefile / GeoPackage / .veldmap.json",
+                "Open local GeoTIFF / world-file PNG or JPEG / GeoJSON / Shapefile / GeoPackage / .veldmap.json (Ctrl+O)",
             )
             .clicked()
         {
@@ -148,9 +159,9 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
         });
         ui.separator();
         if ui
-            .button("Save Project (.veldmap.json)…")
+            .add(egui::Button::new("Save Project (.veldmap.json)…").shortcut_text("Ctrl+S"))
             .on_hover_text(
-                "Save layers, sanitized cloud COGs, Band Math recipes, swipe & camera pose",
+                "Save layers, sanitized cloud COGs, Band Math recipes, swipe & camera pose (Ctrl+S)",
             )
             .clicked()
         {
@@ -189,6 +200,15 @@ fn show_file_menu(ui: &mut egui::Ui, inputs: TopBarInputs<'_>, actions: &mut Vec
             actions.push(TopBarAction::Workspace(WorkspaceCommand::OpenExportGeoTiff(
                 None,
             )));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("Quit").shortcut_text("Ctrl+Q"))
+            .on_hover_text("Quit VeldMap (Ctrl+Q)")
+            .clicked()
+        {
+            actions.push(TopBarAction::Quit);
             ui.close();
         }
     });

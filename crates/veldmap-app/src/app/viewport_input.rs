@@ -9,7 +9,7 @@ use veldmap_core::geo::{Camera, GeoPoint, ZOOM_PER_CLICK};
 use crate::ui::timeline::TimelineAction;
 use crate::vectors::{
     EDIT_HANDLE_HIT_RADIUS_PT, EDIT_SNAP_CLOSE_RADIUS_PT, EditHandleKind, ProjectedEditHandle,
-    VectorEditSession,
+    VectorEditSession, VectorLayerId,
 };
 
 use super::viewport_geo::{aoi_drag_bbox, compute_viewport_bbox};
@@ -75,6 +75,85 @@ pub(crate) fn timeline_step_action_from_input(
     } else {
         TimelineAction::StepAcquisition(dir)
     })
+}
+
+/// Standard desktop file/window keyboard shortcuts (`Ctrl/Cmd+O`, `Ctrl/Cmd+S`,
+/// `Ctrl/Cmd+Q`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DesktopFileShortcut {
+    OpenFiles,
+    Save,
+    Quit,
+}
+
+/// Consume standard desktop file shortcuts (`Ctrl/Cmd+O`, `Ctrl/Cmd+S`,
+/// `Ctrl/Cmd+Q`) when no blocking modal, text input, or open popup menu holds
+/// focus.
+pub(crate) fn desktop_file_shortcut_from_input(
+    ctx: &egui::Context,
+    blocked: bool,
+) -> Option<DesktopFileShortcut> {
+    if blocked || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    ctx.input_mut(|i| {
+        let idx = i.events.iter().position(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: egui::Key::O | egui::Key::S | egui::Key::Q,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if (modifiers.ctrl || modifiers.command) && !modifiers.shift && !modifiers.alt
+            )
+        })?;
+        let egui::Event::Key { key, .. } = i.events.remove(idx) else {
+            return None;
+        };
+        match key {
+            egui::Key::O => Some(DesktopFileShortcut::OpenFiles),
+            egui::Key::S => Some(DesktopFileShortcut::Save),
+            egui::Key::Q => Some(DesktopFileShortcut::Quit),
+            _ => None,
+        }
+    })
+}
+
+/// Pure routing decision for `Ctrl+S` / `Cmd+S`: save the active edited
+/// file-backed vector layer (or an oversized non-file-backed `DrawnAoi` that
+/// exceeds the inline persistence cap) when Boundary Edit is active; otherwise
+/// save the workspace project (`.veldmap.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtrlSSaveTarget {
+    ActiveVectorInPlace,
+    ActiveVectorSaveAs(VectorLayerId),
+    Project,
+}
+
+pub(crate) const fn resolve_ctrl_s_save_target(
+    editing_active: bool,
+    target_vector_id: Option<VectorLayerId>,
+    is_file_backed: bool,
+    in_place_allowed: bool,
+    can_persist_inline: bool,
+) -> CtrlSSaveTarget {
+    if editing_active && let Some(id) = target_vector_id {
+        if is_file_backed {
+            if in_place_allowed {
+                CtrlSSaveTarget::ActiveVectorInPlace
+            } else {
+                CtrlSSaveTarget::ActiveVectorSaveAs(id)
+            }
+        } else if !can_persist_inline {
+            CtrlSSaveTarget::ActiveVectorSaveAs(id)
+        } else {
+            CtrlSSaveTarget::Project
+        }
+    } else {
+        CtrlSSaveTarget::Project
+    }
 }
 
 /// Active primary-pointer interaction mode on the 3D globe viewport.

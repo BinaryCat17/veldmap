@@ -259,7 +259,7 @@ impl OverlayLayer {
                 LocalLensSpec {
                     recipe_id: active.recipe_id().to_owned(),
                     role_overrides: sanitized.clone(),
-                    style: Some(active.style().to_spec()),
+                    style: Some(active.style().to_spec(false)),
                 },
             )?;
             *role_overrides = next.role_overrides().to_vec();

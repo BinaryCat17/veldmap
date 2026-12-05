@@ -7,7 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::expr::{BandExpr, CompiledBandExpr, DiffSign, MAX_EXPR_BANDS_SINGLE};
-use veldmap_storage::wire::deserialize_lossy_str_default;
 
 use crate::colormap::ColormapId;
 
@@ -51,7 +50,7 @@ pub(crate) fn colormap_id_from_name(name: &str) -> ColormapId {
 pub(crate) enum BandMathMode {
     Scalar {
         expr: BandExpr,
-        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
+        #[serde(default)]
         diff_sign: DiffSign,
     },
     Rgb,

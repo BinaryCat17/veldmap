@@ -11,7 +11,6 @@ use veldmap_raster::{
     BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, SampleType,
     preferred_scientific_stream_spec, relief_stream_spec_for_band, stream_spec_for_band,
 };
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::render::ReliefTrackParams;
@@ -286,24 +285,35 @@ impl ScientificStyle {
     }
 
     pub(super) fn apply_saved(&mut self, saved: &LayerStyleSpec) {
-        if let Some(preset) = saved.stretch_preset {
+        let Some(TrackStyleSpec::Scientific {
+            stretch_preset,
+            stretch_min,
+            stretch_max,
+            custom_stretch_range,
+            colormap,
+            invert_colormap,
+        }) = &saved.track
+        else {
+            return;
+        };
+        if let Some(preset) = *stretch_preset {
             self.preset = preset;
         }
-        if let (Some(lo), Some(hi)) = (saved.stretch_min, saved.stretch_max)
+        if let (Some(lo), Some(hi)) = (*stretch_min, *stretch_max)
             && lo.is_finite()
             && hi.is_finite()
             && hi > lo
         {
             self.min = lo;
             self.max = hi;
-            if saved.custom_stretch_range || saved.stretch_preset == Some(StretchPreset::Custom) {
+            if *custom_stretch_range || *stretch_preset == Some(StretchPreset::Custom) {
                 self.custom_range_applied = true;
             }
         }
-        if let Some(cm) = saved.colormap {
+        if let Some(cm) = *colormap {
             self.colormap = cm;
         }
-        self.invert_colormap = saved.invert_colormap;
+        self.invert_colormap = *invert_colormap;
     }
 
     pub(super) fn on_stream_switched(&mut self, spec: TileStreamSpec) {
@@ -539,38 +549,65 @@ impl ReliefStyle {
         }
     }
 
-    pub(super) fn to_spec(self) -> ReliefStyleSpec {
+    pub(super) fn to_spec_with_default_blend(
+        self,
+        default_blend: ReliefBlendMode,
+    ) -> ReliefStyleSpec {
+        let def = Self::default();
         ReliefStyleSpec {
-            mode: Some(self.mode),
-            blend_mode: Some(self.blend_mode),
-            sun_azimuth_deg: Some(self.sun_azimuth_deg),
-            sun_altitude_deg: Some(self.sun_altitude_deg),
-            z_factor: Some(self.z_factor),
-            slope_max_deg: Some(self.slope_max_deg),
-            colormap: Some(self.colormap),
+            mode: (self.mode != def.mode).then_some(self.mode),
+            blend_mode: (self.blend_mode != default_blend).then_some(self.blend_mode),
+            sun_azimuth_deg: ((self.sun_azimuth_deg - def.sun_azimuth_deg).abs() > 1e-4)
+                .then_some(self.sun_azimuth_deg),
+            sun_altitude_deg: ((self.sun_altitude_deg - def.sun_altitude_deg).abs() > 1e-4)
+                .then_some(self.sun_altitude_deg),
+            z_factor: ((self.z_factor - def.z_factor).abs() > 1e-4).then_some(self.z_factor),
+            slope_max_deg: ((self.slope_max_deg - def.slope_max_deg).abs() > 1e-4)
+                .then_some(self.slope_max_deg),
+            colormap: (self.colormap != def.colormap).then_some(self.colormap),
             invert_colormap: self.invert_colormap,
         }
     }
 }
 
-/// Canonical domain snapshot of terrain relief parameters for persistence/reload.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Sparse domain snapshot of terrain relief parameters for persistence/reload.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ReliefStyleSpec {
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<ReliefMode>,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) blend_mode: Option<ReliefBlendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sun_azimuth_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sun_altitude_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) z_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) slope_max_deg: Option<f32>,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) colormap: Option<ColormapId>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) invert_colormap: bool,
 }
 
 impl ReliefStyleSpec {
+    pub(crate) fn is_default(&self) -> bool {
+        self.mode.is_none()
+            && self.blend_mode.is_none()
+            && self.sun_azimuth_deg.is_none()
+            && self.sun_altitude_deg.is_none()
+            && self.z_factor.is_none()
+            && self.slope_max_deg.is_none()
+            && self.colormap.is_none()
+            && !self.invert_colormap
+    }
+
     pub(crate) fn sanitize(&mut self) {
         self.sun_azimuth_deg = self.sun_azimuth_deg.map(clamp_sun_azimuth_deg);
         self.sun_altitude_deg = self.sun_altitude_deg.map(clamp_sun_altitude_deg);
@@ -621,13 +658,17 @@ impl LayerStyle {
         let mut nodata_override = NodataOverride::Source;
         if let Some(saved) = saved {
             scientific.apply_saved(saved);
-            if let Some(pal) = saved.categorical_palette
-                && (pal != CategoricalPaletteId::SourceColorMap || custom_color_map.is_some())
-            {
-                categorical.palette = pal;
-            }
-            if let Some(ref saved_relief) = saved.relief {
-                relief.apply_saved(saved_relief);
+            match &saved.track {
+                Some(TrackStyleSpec::Categorical { palette: Some(pal) })
+                    if *pal != CategoricalPaletteId::SourceColorMap
+                        || custom_color_map.is_some() =>
+                {
+                    categorical.palette = *pal;
+                }
+                Some(TrackStyleSpec::Relief(saved_relief)) => {
+                    relief.apply_saved(saved_relief);
+                }
+                _ => {}
             }
             nodata_override = saved.nodata_override.sanitized();
         }
@@ -756,12 +797,12 @@ impl LayerStyle {
             } else {
                 TrackKind::from_spec(spec)
             };
-        let (band_index, band_name, track) = match (spec.band, track_kind) {
-            (_, TrackKind::Display) => (None, None, Some(track_kind)),
+        let (band_index, band_name) = match (spec.band, track_kind) {
+            (_, TrackKind::Display) => (None, None),
             (
                 BandKey::Index(i),
                 TrackKind::Scientific | TrackKind::Categorical | TrackKind::Relief,
-            ) => (Some(i), None, Some(track_kind)),
+            ) => (Some(i), None),
             (
                 BandKey::Named(_),
                 TrackKind::Scientific | TrackKind::Categorical | TrackKind::Relief,
@@ -773,24 +814,40 @@ impl LayerStyle {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                (None, name, Some(track_kind))
+                (None, name)
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
-        let relief = (track_kind == TrackKind::Relief || !self.relief.is_default_untouched())
-            .then(|| self.relief.to_spec());
+        let track = match track_kind {
+            TrackKind::Display => TrackStyleSpec::Display,
+            TrackKind::Scientific => {
+                let is_default_preset = self.scientific.preset == StretchPreset::Percentile2_98;
+                let include_bounds = self.scientific.custom_range_applied
+                    || self.scientific.preset == StretchPreset::Custom
+                    || self.scientific.stats().is_some();
+                TrackStyleSpec::Scientific {
+                    stretch_preset: (!is_default_preset).then_some(self.scientific.preset),
+                    stretch_min: include_bounds.then_some(self.scientific.min),
+                    stretch_max: include_bounds.then_some(self.scientific.max),
+                    custom_stretch_range: self.scientific.custom_range_applied,
+                    colormap: (self.scientific.colormap != ColormapId::Viridis)
+                        .then_some(self.scientific.colormap),
+                    invert_colormap: self.scientific.invert_colormap,
+                }
+            }
+            TrackKind::Categorical => TrackStyleSpec::Categorical {
+                palette: (self.categorical.palette != default_cat)
+                    .then_some(self.categorical.palette),
+            },
+            TrackKind::Relief => TrackStyleSpec::Relief(
+                self.relief
+                    .to_spec_with_default_blend(ReliefBlendMode::Normal),
+            ),
+        };
         Some(LayerStyleSpec {
             band_index,
             band_name,
-            track,
-            stretch_preset: Some(self.scientific.preset),
-            stretch_min: Some(self.scientific.min),
-            stretch_max: Some(self.scientific.max),
-            custom_stretch_range: self.scientific.custom_range_applied,
-            colormap: Some(self.scientific.colormap),
-            invert_colormap: self.scientific.invert_colormap,
-            categorical_palette: Some(self.categorical.palette),
-            relief,
+            track: Some(track),
             nodata_override: self.nodata_override,
         })
     }
@@ -875,46 +932,77 @@ fn is_nodata_source_default(value: &NodataOverride) -> bool {
     value.is_source_default()
 }
 
-fn deserialize_nodata_override<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<NodataOverride, D::Error> {
-    Ok(deserialize_lossy_opt::<D, NodataOverride>(deserializer)?.unwrap_or(NodataOverride::Source))
+/// Discriminated per-track rendering style on [`LayerStyleSpec`]: each track
+/// persists only its own non-default fields with zero opposite-track clutter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum TrackStyleSpec {
+    Display,
+    Scientific {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch_preset: Option<StretchPreset>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch_min: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch_max: Option<f64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        custom_stretch_range: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colormap: Option<ColormapId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert_colormap: bool,
+    },
+    Categorical {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<CategoricalPaletteId>,
+    },
+    Relief(ReliefStyleSpec),
 }
 
-/// Canonical domain snapshot of a layer's analytical rendering style used for
-/// session restore/persistence and in-memory reload preservation.
+impl TrackStyleSpec {
+    pub(crate) const fn kind(&self) -> TrackKind {
+        match self {
+            Self::Display => TrackKind::Display,
+            Self::Scientific { .. } => TrackKind::Scientific,
+            Self::Categorical { .. } => TrackKind::Categorical,
+            Self::Relief(_) => TrackKind::Relief,
+        }
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        match self {
+            Self::Display | Self::Categorical { .. } => {}
+            Self::Scientific {
+                stretch_min,
+                stretch_max,
+                ..
+            } => {
+                *stretch_min = stretch_min.filter(|v| v.is_finite());
+                *stretch_max = stretch_max.filter(|v| v.is_finite());
+            }
+            Self::Relief(relief) => relief.sanitize(),
+        }
+    }
+}
+
+/// Sparse persisted snapshot of a single-raster layer's analytical rendering
+/// style, discriminated by active [`TrackStyleSpec`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct LayerStyleSpec {
     /// Selected band index (`None` = Display composite or named variable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) band_index: Option<u16>,
     /// Selected named variable (`BandKey::Named`) persisted as its raw variable
     /// name (never the FNV-1a hash) so session JSON stays human-readable and
     /// hash-independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) band_name: Option<String>,
-    /// Selected track (`Display`, `Scientific`, `Categorical`, or `Relief`).
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
-    pub(crate) track: Option<TrackKind>,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
-    pub(crate) stretch_preset: Option<StretchPreset>,
-    pub(crate) stretch_min: Option<f64>,
-    pub(crate) stretch_max: Option<f64>,
-    #[serde(default)]
-    pub(crate) custom_stretch_range: bool,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
-    pub(crate) colormap: Option<ColormapId>,
-    pub(crate) invert_colormap: bool,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
-    pub(crate) categorical_palette: Option<CategoricalPaletteId>,
+    /// Active track and its track-specific sparse style overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) relief: Option<ReliefStyleSpec>,
+    pub(crate) track: Option<TrackStyleSpec>,
     /// Decode-time user NoData / black-collar override.
-    #[serde(
-        default,
-        skip_serializing_if = "is_nodata_source_default",
-        deserialize_with = "deserialize_nodata_override"
-    )]
+    #[serde(default, skip_serializing_if = "is_nodata_source_default")]
     pub(crate) nodata_override: NodataOverride,
 }
 
@@ -925,8 +1013,9 @@ impl LayerStyleSpec {
     pub(crate) fn sentinel2_scl() -> Self {
         Self {
             band_index: Some(0),
-            track: Some(TrackKind::Categorical),
-            categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
+            track: Some(TrackStyleSpec::Categorical {
+                palette: Some(CategoricalPaletteId::Sentinel2Scl),
+            }),
             ..Self::default()
         }
     }
@@ -937,13 +1026,12 @@ impl LayerStyleSpec {
             .take()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        self.stretch_min = self.stretch_min.filter(|v| v.is_finite());
-        self.stretch_max = self.stretch_max.filter(|v| v.is_finite());
-        if let Some(relief) = &mut self.relief {
-            relief.sanitize();
+        if let Some(track) = &mut self.track {
+            track.sanitize();
         }
         self.nodata_override = self.nodata_override.sanitized();
     }
+
     fn resolve_band(&self) -> BandKey {
         if let Some(name) = self
             .band_name
@@ -960,7 +1048,7 @@ impl LayerStyleSpec {
     /// Resolve a target [`TileStreamSpec`] against `desc`, if valid, with
     /// sanitized `nodata_override` applied once across all tracks.
     pub(crate) fn resolve_stream_spec(&self, desc: &RasterDescription) -> Option<TileStreamSpec> {
-        let track = self.track?;
+        let track = self.track.as_ref()?.kind();
         let nodata_override = self.nodata_override.sanitized();
         match track {
             TrackKind::Display => Some(DISPLAY_STREAM_SPEC.with_nodata_override(nodata_override)),

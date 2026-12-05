@@ -3602,7 +3602,7 @@ fn catalog_mosaic_qa_snow_override_reset_sticky_lock_and_session_roundtrip() {
     //    restoring and switching to NDVI STILL honors the user's unmasked Snow override!
     let saved = SavedCatalogMosaicEntry {
         lens: Some(mosaic.lens().clone()),
-        style: Some(mosaic.band_math_style().to_spec()),
+        style: Some(mosaic.band_math_style().to_spec(mosaic.has_qa_support())),
         qa_snow_user_overridden: Some(mosaic.qa_snow_user_overridden()),
         ..SavedCatalogMosaicEntry::default()
     };
@@ -3657,9 +3657,9 @@ fn catalog_mosaic_qa_snow_override_reset_sticky_lock_and_session_roundtrip() {
     // 6. Legacy fallback (`qa_snow_user_overridden: None`) with style.recipe_id = None on an
     //    NDVI lens resolves default_bits via `req.lens.physical_recipe_id()` (2827, NOT 779)
     //    and accurately infers `qa_snow_user_overridden = true` when saved bits are 779.
-    let mut no_recipe_spec = mosaic.band_math_style().to_spec();
+    let mut no_recipe_spec = mosaic.band_math_style().to_spec(mosaic.has_qa_support());
     no_recipe_spec.recipe_id = None;
-    no_recipe_spec.qa_mask_bits = 779;
+    no_recipe_spec.qa_mask_bits = Some(779);
     let legacy_restored = CatalogTemporalMosaic::from_request(
         CatalogMosaicOpenRequest {
             lens: CatalogMosaicLens::analytical("ndvi"),

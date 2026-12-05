@@ -46,7 +46,7 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
 }
 
 #[test]
-fn corrupt_json_backs_up_file_and_unknown_basemap_variant_is_forward_compatible() {
+fn corrupt_json_backs_up_file_and_rejects_invalid_schema() {
     let dir = TestTempDir::new("settings-recovery");
     let paths = StoragePaths::with_root(dir.path());
     let settings_path = paths.settings_path();
@@ -61,34 +61,21 @@ fn corrupt_json_backs_up_file_and_unknown_basemap_variant_is_forward_compatible(
         b"{not valid json"
     );
 
-    std::fs::write(
-        &settings_path,
-        br#"{"version":1,"active_basemap":"future_provider_v9","disk_cache_max_mb":999999,"gibs_date":"   "}"#,
-    )
-    .expect("write forward-compat json");
+    // Valid v1 settings clamp out-of-range disk cache cap cleanly.
     let _ = std::fs::remove_file(&backup);
-    let compat = AppSettings::load_or_default(&paths);
-    assert!(
-        !backup.exists(),
-        "additive v1 unknown fields must not trigger .corrupt"
-    );
-    assert_eq!(compat.version, SETTINGS_SCHEMA_VERSION);
-    assert_eq!(compat.active_basemap, BasemapSelection::BundledBlueMarble);
-    assert_eq!(compat.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
-    assert!(compat.show_graticule);
-
-    // Newer major schema version (> 1) must NOT trigger `.corrupt` and reports unsupported version.
     std::fs::write(
         &settings_path,
-        br#"{"version":2,"active_basemap":"bundled_blue_marble"}"#,
+        br#"{"version":1,"active_basemap":"bundled_blue_marble","disk_cache_max_mb":999999}"#,
     )
-    .expect("write v2 settings");
-    let v2 = AppSettings::load_or_default_checked(&paths);
-    assert!(!backup.exists(), "version 2 must not trigger .corrupt");
-    assert!(settings_path.exists());
-    assert_eq!(v2.unsupported_future_version, Some(2));
+    .expect("write clamped settings json");
+    let clamped = AppSettings::load_or_default(&paths);
+    assert!(!backup.exists());
+    assert_eq!(clamped.version, SETTINGS_SCHEMA_VERSION);
+    assert_eq!(clamped.active_basemap, BasemapSelection::BundledBlueMarble);
+    assert_eq!(clamped.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
+    assert!(clamped.show_graticule);
 
-    // Missing "version", "version": 0, and non-string enum JSON all trigger `.corrupt` backup.
+    // Missing "version", "version": 0, unknown enum variant, and non-string enum JSON all trigger `.corrupt` backup.
     for (case, bad_json) in [
         (
             "missing_version",
@@ -271,17 +258,16 @@ fn stac_settings_round_trip_and_redact_secrets_in_debug() {
 }
 
 #[test]
-fn stac_settings_forward_compat_validation_and_secret_scrub() {
-    // Unknown future StacAuthKind deserializes forward-compatibly to None (scrubbing secret).
+fn stac_settings_validation_and_secret_scrub() {
     let dir = TestTempDir::new("settings-stac-compat");
     let paths = StoragePaths::with_root(dir.path());
     let settings_path = paths.settings_path();
     std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(
         &settings_path,
-        br#"{"version":1,"stac":{"profiles":[{"endpoint":"  https://stac.example/v1  ","auth_kind":"sigv4_future","auth_secret":"leftover"}]}}"#,
+        br#"{"version":1,"stac":{"profiles":[{"endpoint":"  https://stac.example/v1  ","auth_kind":"none","auth_secret":"leftover"}]}}"#,
     )
-    .expect("write future auth");
+    .expect("write none auth with leftover secret");
     let loaded = AppSettings::load_or_default(&paths);
     assert_eq!(loaded.stac.profiles.len(), 1);
     let p0 = &loaded.stac.profiles[0];
@@ -289,7 +275,7 @@ fn stac_settings_forward_compat_validation_and_secret_scrub() {
     assert_eq!(p0.endpoint, "https://stac.example/v1");
     assert!(
         p0.auth_secret.is_empty(),
-        "switching/falling back to None must scrub auth_secret"
+        "auth_kind=None must scrub leftover auth_secret"
     );
 
     // Invalid STAC endpoint or forbidden header fails validation and does not

@@ -478,7 +478,7 @@ fn snapshot_catalog_mosaic_for_analytics(
         sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
         recipe_id: cm.lens().physical_recipe_id().to_owned(),
         formula_label: style.recipe_label().to_owned(),
-        band_math_style: style.to_spec(),
+        band_math_style: style.to_spec(cm.has_qa_support()),
         max_cloud_cover: cm.max_cloud_cover(),
         anchor_date,
         reference_date,
@@ -654,7 +654,8 @@ fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTa
     if filtered.is_empty() {
         return Err("Timeline has no epochs matching the current filter".to_owned());
     }
-    let band_math_style = tl.band_math_style().map(|s| s.to_spec());
+    let has_qa = tl.has_any_qa_source();
+    let band_math_style = tl.band_math_style().map(|s| s.to_spec(has_qa));
     let band_math_formula_label = tl.band_math_style().map(|s| s.recipe_label().to_owned());
     let preferred_band = tl.single_style().and_then(|s| {
         s.band_name

@@ -2262,3 +2262,186 @@ fn temporal_diff_multi_scene_epoch_a_qa_matte_across_overlapping_mgrs_and_partia
         "Multi-scene Epoch B clear pixel with invalid BandExpr (Red=NaN) must discard cleanly instead of stamping QA matte, got {px2_east_invalid_b:?}"
     );
 }
+
+#[test]
+fn temporal_scalar_ndvi_cross_fade_renders_zero_bleed_qa_matte_and_opacity() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (128u32, 128u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(16 * 1024 * 1024);
+
+    let frame = utm37_test_frame();
+    let (clat, clon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(clat, clon, 25_000.0);
+    let config = QuadtreeConfig::default();
+
+    // Solid bright blue base (`[0, 0, 255, 255]`) beneath RdYlGn NDVI CrossFade:
+    // RdYlGn endpoints have very low blue (< 65), so ANY basemap bleed-through at
+    // `blend_t = 0.5, opacity = 1.0` would immediately spike the blue channel!
+    let src_base = SourceId::new(1500);
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 0, 255, 255]
+        });
+
+    let (sa_nir, sa_red, sa_scl) = (
+        SourceId::new(1501),
+        SourceId::new(1502),
+        SourceId::new(1503),
+    );
+    let (sb_nir, sb_red, sb_scl) = (
+        SourceId::new(1504),
+        SourceId::new(1505),
+        SourceId::new(1506),
+    );
+    let (_, tex_lo) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sa_nir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.1,
+    );
+    let (_, tex_hi) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sa_red,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.9,
+    );
+    let (_, tex_scl_half) =
+        upload_r8u_tile(device, queue, &mut gpu_cache, sa_scl, 32, 32, |x, _| {
+            if x < 16 { 9 } else { 4 }
+        });
+
+    let make_qa = |src: SourceId, relaid: u64| DrawScratchMask {
+        warp: WarpPatchSet {
+            frame: Arc::clone(&frame),
+            image_width: 512,
+            image_height: 512,
+            segments: MIN_WARP_SEGMENTS,
+            patches: vec![DrawOverlayPatch {
+                mesh_key: OverlayMeshKey {
+                    source: src,
+                    relaid,
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                    layout: veldmap_app::render::OverlayVertexLayout::Standard,
+                },
+                cell_rect: [0.0, 0.0, 512.0, 512.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                carrier_level: 0,
+                texture: Arc::clone(&tex_scl_half),
+            }],
+        },
+        nodata_value: None,
+    };
+
+    let render_case = |globe: &mut TestGlobe, blend_t: f32, opacity: f32| {
+        let cf = DrawTemporalCrossFadeLayer {
+            blend_t,
+            source: DrawTemporalCrossFadeSource::BandMathScalar {
+                expr: Box::new(BandExpr::normalized_diff(0, 1).compile().expect("ndvi")),
+                colormap: ColormapId::RdYlGn,
+                invert_colormap: false,
+                stretch_min: -1.0,
+                stretch_max: 1.0,
+                qa_mask: DrawQaMaskConfig {
+                    enabled: true,
+                    gpu_mode: 0,
+                    mask_bits: 1u32 << 9,
+                    dilate_mask_bits: 1u32 << 9,
+                    dilate_radius_px: 0,
+                },
+                // Epoch A: NIR=0.1, Red=0.9 -> NDVI = -0.8 (RdYlGn red)
+                epoch_a: vec![DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, sa_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&tex_lo)),
+                        scratch_band(&frame, sa_red, 2, 512, 512, 1.0, 0.0, Arc::clone(&tex_hi)),
+                    ],
+                    qa: Some(make_qa(sa_scl, 3)),
+                }],
+                // Epoch B: NIR=0.9, Red=0.1 -> NDVI = +0.8 (RdYlGn green)
+                epoch_b: vec![DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, sb_nir, 4, 512, 512, 1.0, 0.0, Arc::clone(&tex_hi)),
+                        scratch_band(&frame, sb_red, 5, 512, 512, 1.0, 0.0, Arc::clone(&tex_lo)),
+                    ],
+                    qa: Some(make_qa(sb_scl, 6)),
+                }],
+            },
+        };
+        let mut snap = build_empty_snapshot(cam, width, height, &config);
+        snap.overlays.push(single_patch_layer(
+            &frame,
+            src_base,
+            1,
+            MIN_WARP_SEGMENTS,
+            DrawOverlayTrack::Display,
+            Arc::clone(&tex_base),
+        ));
+        snap.overlays.push(DrawOverlayLayer {
+            layer_id: 9501,
+            opacity,
+            content: DrawOverlayContent::TemporalCrossFade(Box::new(cf)),
+        });
+        render_srgb(globe, device, queue, width, height, &Arc::new(snap))
+    };
+
+    // 1. blend_t = 0.0 -> pure Epoch A (RdYlGn red on right clear half; QA slate matte on left masked half).
+    let px_a = render_case(&mut globe, 0.0, 1.0);
+    assert_eq!(
+        globe.renderer.scratch_vram_bytes(),
+        (width * height * 17) as usize,
+        "2-band scalar NDVI CrossFade with SCL must allocate exact 2x R32Float + 1x R8Uint + 2x Rgba8 (17 B/px)"
+    );
+    let right_a = pixel_at(&px_a, width, width / 2 + 20, height / 2);
+    let left_a_masked = pixel_at(&px_a, width, width / 2 - 20, height / 2);
+    assert!(
+        right_a[0] > 160 && right_a[1] < 90 && right_a[2] < 80,
+        "blend_t=0.0 must render Epoch A RdYlGn red, got {right_a:?}"
+    );
+    // QA slate matte (alpha 0.58) composited over blue [0, 0, 255] dims blue cleanly (~160..210) with slight slate R/G.
+    assert!(
+        left_a_masked[2] > 130 && left_a_masked[2] < 220 && left_a_masked[0] > 10,
+        "QA-masked scalar CrossFade pixel must decode dark slate matte over blue base, got {left_a_masked:?}"
+    );
+
+    // 2. blend_t = 1.0 -> pure Epoch B (RdYlGn green on right clear half).
+    let px_b = render_case(&mut globe, 1.0, 1.0);
+    let right_b = pixel_at(&px_b, width, width / 2 + 20, height / 2);
+    assert!(
+        right_b[1] > 110 && right_b[0] < 60 && right_b[2] < 90,
+        "blend_t=1.0 must render Epoch B RdYlGn green, got {right_b:?}"
+    );
+
+    // 3. blend_t = 0.5, opacity = 1.0 -> 0% blue basemap bleed-through, smooth red+green blend.
+    let px_mid = render_case(&mut globe, 0.5, 1.0);
+    let right_mid = pixel_at(&px_mid, width, width / 2 + 20, height / 2);
+    let left_mid_masked = pixel_at(&px_mid, width, width / 2 - 20, height / 2);
+    assert!(
+        right_mid[2] < 85 && right_mid[0] > 100 && right_mid[1] > 80,
+        "blend_t=0.5 opacity=1.0 must blend Epoch A & B with 0% blue basemap bleed-through, got {right_mid:?}"
+    );
+    assert!(
+        (i16::from(left_mid_masked[2]) - i16::from(left_a_masked[2])).abs() <= 4,
+        "QA-masked pixels on both epochs must remain stable slate matte at blend_t=0.5: a={left_a_masked:?}, mid={left_mid_masked:?}"
+    );
+
+    // 4. blend_t = 0.5, opacity = 0.5 -> blue basemap shows through proportionally.
+    let px_half_op = render_case(&mut globe, 0.5, 0.5);
+    let right_half_op = pixel_at(&px_half_op, width, width / 2 + 20, height / 2);
+    assert!(
+        right_half_op[2] > 140,
+        "opacity=0.5 must blend scalar CrossFade cleanly over blue base, got {right_half_op:?}"
+    );
+}

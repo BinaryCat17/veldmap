@@ -136,6 +136,24 @@ impl LayerMrtPlan {
                 }
             }
             DrawOverlayContent::TemporalCrossFade(cf) => match &cf.source {
+                DrawTemporalCrossFadeSource::BandMathScalar {
+                    expr,
+                    epoch_a,
+                    epoch_b,
+                    ..
+                } => {
+                    let n = expr.required_bands();
+                    Self::Epochs {
+                        a: epoch_a
+                            .iter()
+                            .map(|e| e.has_bands(n) && e.can_use_mrt_for(n))
+                            .collect(),
+                        b: epoch_b
+                            .iter()
+                            .map(|e| e.has_bands(n) && e.can_use_mrt_for(n))
+                            .collect(),
+                    }
+                }
                 DrawTemporalCrossFadeSource::BandMathRgb {
                     epoch_a, epoch_b, ..
                 } => Self::Epochs {
@@ -344,7 +362,13 @@ impl OverlayRenderer {
                 self.ensure_content_palettes(device, palette_layout, &es.epoch_a);
                 self.ensure_content_palettes(device, palette_layout, &es.epoch_b);
             }
-            DrawOverlayContent::TemporalCrossFade(_) | DrawOverlayContent::DisplayMosaic(_) => {}
+            DrawOverlayContent::TemporalCrossFade(cf) => {
+                if let DrawTemporalCrossFadeSource::BandMathScalar { colormap, .. } = &cf.source {
+                    self.palettes
+                        .ensure_colormap(device, palette_layout, *colormap);
+                }
+            }
+            DrawOverlayContent::DisplayMosaic(_) => {}
         }
     }
 

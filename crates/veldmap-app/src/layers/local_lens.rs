@@ -17,6 +17,8 @@ use veldmap_core::geo::Frame;
 use veldmap_core::tile::{BandKey, NodataOverride, SourceId, TileStreamSpec};
 use veldmap_raster::{RasterDescription, preferred_scientific_stream_spec};
 
+use crate::band_math::BandMathMode;
+
 use super::CrsOverride;
 use super::asset::RasterAsset;
 use super::band_math::{BandMathStyle, BandMathStyleSpec, BandMathSummary};
@@ -181,20 +183,21 @@ impl LocalLensState {
             band_assets.push(sibling);
         }
 
+        let is_unscaled_u8_rgb = !recipe.is_scalar()
+            && !band_assets.is_empty()
+            && band_assets
+                .iter()
+                .all(RasterAsset::is_unscaled_u8_srgb_band);
+
         let make_default_style = || {
             let mut s = BandMathStyle::from_recipe(&recipe, None, false);
-            if !recipe.is_scalar()
-                && !band_assets.is_empty()
-                && band_assets
-                    .iter()
-                    .all(RasterAsset::is_unscaled_u8_srgb_band)
-            {
+            if is_unscaled_u8_rgb {
                 s.set_default_rgb_range([0.0; 3], [255.0; 3]);
             }
             s
         };
 
-        let style = if let Some(saved_style) = spec.style.as_ref() {
+        let mut style = if let Some(saved_style) = spec.style.as_ref() {
             let candidate = BandMathStyle::from_spec(saved_style, false);
             let recipe_matches = candidate
                 .recipe_id()
@@ -210,6 +213,9 @@ impl LocalLensState {
         } else {
             make_default_style()
         };
+        if is_unscaled_u8_rgb && matches!(style.mode(), BandMathMode::Rgb) {
+            style.set_default_rgb_reset_range([0.0; 3], [255.0; 3]);
+        }
 
         Ok(Self {
             recipe_id: recipe.id,
@@ -277,7 +283,7 @@ impl LocalLensState {
         LocalLensSpec {
             recipe_id: self.recipe_id.clone(),
             role_overrides: self.role_overrides.clone(),
-            style: Some(self.style.to_spec()),
+            style: Some(self.style.to_spec(false)),
         }
     }
 

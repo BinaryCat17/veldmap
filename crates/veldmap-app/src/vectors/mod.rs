@@ -19,6 +19,7 @@ use veldmap_core::geo::{
     AttributeType, Camera, ColumnSchema, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable,
     FeatureTableBuilder, FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection,
     GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
+    export_geojson_feature_collection, parse_geojson,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
@@ -118,17 +119,35 @@ pub(crate) struct FeatureRef {
     pub(crate) row_index: usize,
 }
 
-/// Borrowed persistence view of a loaded vector overlay layer for `v1`
-/// `session.json` / `.veldmap.json` serialization without coupling `vectors`
-/// to `crate::storage::session`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VectorPersistEntry<'a> {
-    pub(crate) path: &'a Path,
-    pub(crate) layer_name: Option<&'a str>,
-    pub(crate) visible: bool,
-    pub(crate) opacity: f32,
-    pub(crate) outline_only: bool,
-    pub(crate) style: &'a VectorStyle,
+/// Maximum number of features serialized inline for a `DrawnAoi` draft.
+pub(crate) const MAX_INLINE_DRAFT_FEATURES: usize = 256;
+
+/// Maximum serialized RFC 7946 GeoJSON byte length for an inline `DrawnAoi`
+/// draft (`256 KiB`).
+pub(crate) const MAX_INLINE_DRAFT_GEOJSON_BYTES: usize = 256 * 1024;
+
+/// Persistence view of a loaded vector overlay layer for `v1` `session.json` /
+/// `.veldmap.json` serialization without coupling `vectors` to
+/// `crate::storage::session`.
+#[derive(Clone, Debug)]
+pub(crate) enum VectorPersistEntry<'a> {
+    File {
+        path: &'a Path,
+        layer_name: Option<&'a str>,
+        visible: bool,
+        opacity: f32,
+        outline_only: bool,
+        style: &'a VectorStyle,
+    },
+    InlineDraft {
+        id: String,
+        name: &'a str,
+        visible: bool,
+        opacity: f32,
+        outline_only: bool,
+        style: &'a VectorStyle,
+        geojson: String,
+    },
 }
 
 /// Parameters for queuing a non-blocking local vector file open via
@@ -245,6 +264,9 @@ fn format_non_wgs84_crs_label(crs: &CrsSpec) -> Option<String> {
 
 struct VectorLayer {
     id: VectorLayerId,
+    /// Stable inline draft ID preserved across `session.json` / `.veldmap.json`
+    /// round-trips for `VectorFormatKind::DrawnAoi`.
+    draft_id: Option<String>,
     name: String,
     path: PathBuf,
     source_layer_name: Option<String>,
@@ -408,6 +430,18 @@ impl Default for VectorLayerStack {
     }
 }
 
+/// Metadata + inline GeoJSON payload used to restore a persisted `DrawnAoi`
+/// draft from `session.json` or `.veldmap.json` into a live editable vector layer.
+pub(crate) struct InlineDraftRestoreSpec<'a> {
+    pub(crate) draft_id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) outline_only: bool,
+    pub(crate) style: VectorStyle,
+    pub(crate) geojson: &'a str,
+}
+
 impl VectorLayerStack {
     fn alloc_drawn_aoi_name(&mut self) -> String {
         let num = self.next_drawn_aoi_num;
@@ -415,11 +449,22 @@ impl VectorLayerStack {
         format!("Drawn AOI #{num}")
     }
 
+    fn can_persist_inline_draft(layer: &VectorLayer) -> Option<String> {
+        if layer.format != VectorFormatKind::DrawnAoi
+            || !layer.path.as_os_str().is_empty()
+            || layer.feature_count == 0
+            || layer.feature_count > MAX_INLINE_DRAFT_FEATURES
+        {
+            return None;
+        }
+        let geojson = export_geojson_feature_collection(&layer.table.to_geojson());
+        (geojson.len() <= MAX_INLINE_DRAFT_GEOJSON_BYTES).then_some(geojson)
+    }
+
     fn is_persisted(&self, id: VectorLayerId) -> bool {
-        self.layers
-            .iter()
-            .find(|l| l.id == id)
-            .is_some_and(|l| !l.path.as_os_str().is_empty())
+        self.layers.iter().find(|l| l.id == id).is_some_and(|l| {
+            !l.path.as_os_str().is_empty() || Self::can_persist_inline_draft(l).is_some()
+        })
     }
 
     #[cfg(test)]
@@ -461,6 +506,7 @@ impl VectorLayerStack {
 
         self.layers.push(VectorLayer {
             id,
+            draft_id: None,
             name,
             path: data.path,
             source_layer_name,
@@ -646,17 +692,33 @@ impl VectorLayerStack {
     }
 
     fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
-        self.layers
-            .iter()
-            .filter(|l| !l.path.as_os_str().is_empty())
-            .map(|l| VectorPersistEntry {
-                path: &l.path,
-                layer_name: l.source_layer_name.as_deref(),
-                visible: l.visible,
-                opacity: l.opacity,
-                outline_only: l.outline_only,
-                style: &l.style,
-            })
+        self.layers.iter().filter_map(|l| {
+            if !l.path.as_os_str().is_empty() {
+                Some(VectorPersistEntry::File {
+                    path: &l.path,
+                    layer_name: l.source_layer_name.as_deref(),
+                    visible: l.visible,
+                    opacity: l.opacity,
+                    outline_only: l.outline_only,
+                    style: &l.style,
+                })
+            } else {
+                let geojson = Self::can_persist_inline_draft(l)?;
+                let id = l
+                    .draft_id
+                    .clone()
+                    .unwrap_or_else(|| format!("draft-{}", l.id.0));
+                Some(VectorPersistEntry::InlineDraft {
+                    id,
+                    name: &l.name,
+                    visible: l.visible,
+                    opacity: l.opacity,
+                    outline_only: l.outline_only,
+                    style: &l.style,
+                    geojson,
+                })
+            }
+        })
     }
 
     fn layer_name(&self, id: VectorLayerId) -> Option<&str> {
@@ -744,6 +806,7 @@ impl VectorLayerStack {
         let bounds = mesh.bounds;
         self.layers.push(VectorLayer {
             id,
+            draft_id: Some(format!("draft-{}", id.0)),
             name,
             path: PathBuf::new(),
             source_layer_name: None,
@@ -769,6 +832,109 @@ impl VectorLayerStack {
         });
         self.content_rev = self.content_rev.wrapping_add(1);
         (id, bounds)
+    }
+
+    fn restore_inline_draft(
+        &mut self,
+        spec: InlineDraftRestoreSpec<'_>,
+    ) -> Result<(VectorLayerId, Option<FootprintBounds>), String> {
+        let InlineDraftRestoreSpec {
+            draft_id,
+            name,
+            visible,
+            opacity,
+            outline_only,
+            mut style,
+            geojson,
+        } = spec;
+        if geojson.len() > MAX_INLINE_DRAFT_GEOJSON_BYTES {
+            return Err("inline draft GeoJSON exceeds 256 KiB limit".to_owned());
+        }
+        let collection = parse_geojson(geojson)
+            .map_err(|e| format!("failed to parse inline draft GeoJSON: {e}"))?;
+        if collection.features.is_empty() || collection.features.len() > MAX_INLINE_DRAFT_FEATURES {
+            return Err("inline draft feature count out of bounds (1..=256)".to_owned());
+        }
+        let table = FeatureTable::from_geojson(&collection);
+        let feature_count = table.len();
+        let polygon_count = table
+            .geometries()
+            .iter()
+            .flatten()
+            .filter(|g| {
+                matches!(
+                    g,
+                    GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
+                )
+            })
+            .count();
+        let table_arc = Arc::new(table);
+        let mesh = Arc::new(VectorMesh::from_feature_table(
+            &table_arc,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        if mesh.is_empty() {
+            return Err("inline draft contains no renderable geometries".to_owned());
+        }
+        let label_anchors = compute_table_label_anchors(&table_arc);
+        let feature_areas = compute_table_areas(&table_arc);
+        let bounds = mesh.bounds;
+        style.sanitize();
+        let cached_feature_fill_colors =
+            evaluate_feature_fill_colors(&table_arc, &style).map(Arc::new);
+
+        let id = VectorLayerId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        if let Some(num) = name
+            .strip_prefix("Drawn AOI #")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            self.next_drawn_aoi_num = self.next_drawn_aoi_num.max(num.saturating_add(1));
+        }
+        let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
+        let (default_fill_color, default_line_color, default_color_rgb) =
+            VECTOR_PALETTE[palette_idx];
+        let trimmed_name = name.trim();
+        let display_name = if trimmed_name.is_empty() {
+            self.alloc_drawn_aoi_name()
+        } else {
+            trimmed_name.to_owned()
+        };
+        let resolved_draft_id = draft_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("draft-{}", id.0));
+
+        self.layers.push(VectorLayer {
+            id,
+            draft_id: Some(resolved_draft_id),
+            name: display_name,
+            path: PathBuf::new(),
+            source_layer_name: None,
+            format: VectorFormatKind::DrawnAoi,
+            visible,
+            opacity: clamp_opacity(opacity),
+            outline_only,
+            geometry_rev: 1,
+            style_rev: 1,
+            style,
+            default_fill_color,
+            default_line_color,
+            default_color_rgb,
+            cached_feature_fill_colors,
+            analytics_color_override: None,
+            feature_count,
+            polygon_count,
+            dirty: false,
+            table: table_arc,
+            label_anchors,
+            feature_areas,
+            mesh,
+        });
+        self.content_rev = self.content_rev.wrapping_add(1);
+        Ok((id, bounds))
     }
 
     fn search_features(&self, query: &str, limit: usize) -> Vec<VectorFeatureSearchHit> {
@@ -1274,6 +1440,7 @@ impl VectorManager {
         ));
         self.stack.layers.push(VectorLayer {
             id,
+            draft_id: Some(format!("draft-{}", id.0)),
             name: display_name,
             path: PathBuf::new(),
             source_layer_name: None,
@@ -1354,6 +1521,15 @@ impl VectorManager {
         true
     }
 
+    /// Restore a persisted inline `DrawnAoi` draft from `session.json` or
+    /// `.veldmap.json` as a live editable vector layer.
+    pub(crate) fn restore_inline_draft(
+        &mut self,
+        spec: InlineDraftRestoreSpec<'_>,
+    ) -> Result<(VectorLayerId, Option<FootprintBounds>), String> {
+        self.stack.restore_inline_draft(spec)
+    }
+
     /// Record that `id` was durably written to `path` (`format`), updating its
     /// backing path/format/display name and clearing its dirty flag when
     /// `clear_dirty` is `true` (kept `true` if newer edits landed while an
@@ -1369,6 +1545,7 @@ impl VectorManager {
             return false;
         };
         layer.path = path.clone();
+        layer.draft_id = None;
         layer.format = format;
         layer.name = display_name_from_path(&path);
         layer.source_layer_name = (format == VectorFormatKind::GeoPackage)
@@ -1402,34 +1579,79 @@ impl VectorManager {
             .is_some_and(|l| l.dirty)
     }
 
-    /// Return `true` if any loaded vector layer has unsaved boundary edits.
-    pub(crate) fn has_dirty_layers(&self) -> bool {
-        self.stack.layers.iter().any(|l| l.dirty)
+    /// Return `true` if any external file-backed vector layer has unsaved
+    /// boundary edits.
+    pub(crate) fn has_dirty_file_backed_layers(&self) -> bool {
+        self.stack
+            .layers
+            .iter()
+            .any(|l| l.dirty && !l.path.as_os_str().is_empty())
     }
 
-    /// Return `true` if any loaded vector layer is an in-memory `DrawnAoi`
-    /// without a backing filesystem path (excluded from `session.json` /
-    /// `.veldmap.json` persistence until saved).
+    /// Return `true` if any loaded in-memory `DrawnAoi` exceeds the inline
+    /// persistence cap (`> 256` features or `> 256 KiB` GeoJSON) and therefore
+    /// would not be stored inside `session.json` / `.veldmap.json`.
     pub(crate) fn has_unsaved_drawn_aoi(&self) -> bool {
-        self.stack
-            .layers
-            .iter()
-            .any(|l| l.format == VectorFormatKind::DrawnAoi && l.path.as_os_str().is_empty())
+        self.stack.layers.iter().any(|l| {
+            l.format == VectorFormatKind::DrawnAoi
+                && l.path.as_os_str().is_empty()
+                && l.feature_count > 0
+                && VectorLayerStack::can_persist_inline_draft(l).is_none()
+        })
     }
 
-    /// Display names of all loaded vector layers with unsaved edits.
-    pub(crate) fn dirty_layer_names(&self) -> Vec<String> {
+    fn is_layer_unpersisted(l: &VectorLayer) -> bool {
+        if !l.path.as_os_str().is_empty() {
+            l.dirty
+        } else {
+            l.format == VectorFormatKind::DrawnAoi
+                && l.feature_count > 0
+                && VectorLayerStack::can_persist_inline_draft(l).is_none()
+        }
+    }
+
+    /// Return `true` when any loaded vector layer has changes that are NOT
+    /// persisted inside `session.json` / `.veldmap.json` (either a dirty
+    /// external file-backed vector layer or an oversized `DrawnAoi` exceeding
+    /// the inline persistence cap).
+    pub(crate) fn has_unpersisted_vector_edits(&self) -> bool {
+        self.has_dirty_file_backed_layers() || self.has_unsaved_drawn_aoi()
+    }
+
+    /// Display names of all loaded vector layers with unpersisted edits
+    /// (dirty external file-backed layers and oversized `DrawnAoi` layers).
+    pub(crate) fn unpersisted_vector_names(&self) -> Vec<String> {
         self.stack
             .layers
             .iter()
-            .filter(|l| l.dirty)
+            .filter(|l| Self::is_layer_unpersisted(l))
             .map(|l| l.name.clone())
             .collect()
     }
 
-    /// First loaded vector layer ID that currently has unsaved edits.
-    pub(crate) fn first_dirty_layer_id(&self) -> Option<VectorLayerId> {
-        self.stack.layers.iter().find(|l| l.dirty).map(|l| l.id)
+    /// First loaded vector layer ID that currently has unpersisted edits
+    /// (dirty external file-backed layer or oversized `DrawnAoi`).
+    pub(crate) fn first_unpersisted_vector_id(&self) -> Option<VectorLayerId> {
+        self.stack
+            .layers
+            .iter()
+            .find(|l| Self::is_layer_unpersisted(l))
+            .map(|l| l.id)
+    }
+
+    /// Return `true` when non-file-backed vector `id` is either empty or fits
+    /// within the inline `session.json` / `.veldmap.json` draft persistence cap.
+    pub(crate) fn can_persist_inline(&self, id: VectorLayerId) -> bool {
+        self.stack
+            .layers
+            .iter()
+            .find(|l| l.id == id)
+            .is_some_and(|l| {
+                l.format == VectorFormatKind::DrawnAoi
+                    && l.path.as_os_str().is_empty()
+                    && (l.feature_count == 0
+                        || VectorLayerStack::can_persist_inline_draft(l).is_some())
+            })
     }
 
     /// Return the most recently added vector layer ID, if any.

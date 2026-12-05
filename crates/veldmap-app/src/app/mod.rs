@@ -74,6 +74,7 @@ use png_export::PngExportController;
 use restore_tracker::SessionRestoreTracker;
 use session_sync::{CAMERA_AUTOSAVE_DEBOUNCE, CameraAutosaveDebouncer};
 use swipe::SwipeState;
+use tools::ActiveTool;
 use viewport_bridge::{GpuFaultState, clamped_ppp, install_wgpu_resources, viewport_pixels};
 use viewport_input::ViewportInteraction;
 
@@ -192,7 +193,7 @@ pub struct VeldmapApp {
     workspace_basemap_override: Option<BasemapSelection>,
     analytics_view: AnalyticsViewConfig,
     last_synced_analytics_gen: u64,
-    draw_aoi_active: bool,
+    active_tool: ActiveTool,
     swipe: SwipeState,
     suspended_compare_dates: Option<veldmap_core::clock::SceneEpochComparison>,
     png_export: PngExportController,
@@ -613,7 +614,7 @@ impl VeldmapApp {
             workspace_basemap_override: None,
             analytics_view: AnalyticsViewConfig::default(),
             last_synced_analytics_gen: 0,
-            draw_aoi_active: false,
+            active_tool: ActiveTool::Navigate,
             swipe: SwipeState::default(),
             suspended_compare_dates: None,
             png_export,
@@ -788,7 +789,8 @@ impl VeldmapApp {
     /// `STAC Search`) cleanly if collapsed.
     pub(super) fn reconcile_narrow_panels(&mut self, ctx: &egui::Context) -> bool {
         let screen_width = ctx.content_rect().width();
-        let stac_visible = self.panels.stac_dialog_open && !self.draw_aoi_active;
+        let stac_visible =
+            self.panels.stac_dialog_open && self.active_tool != ActiveTool::DrawStacBox;
         let mut right_open = self.panels.inspector.open || stac_visible;
         if self.panels.panel_collapse.reconcile(
             screen_width,
@@ -1041,7 +1043,7 @@ impl eframe::App for VeldmapApp {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         let mut allow_close_in_progress = false;
         if close_requested {
-            let has_unsaved = self.scene.vectors().has_dirty_layers();
+            let has_unsaved = self.scene.vectors().has_unpersisted_vector_edits();
             match self.close_guard.on_close_requested(has_unsaved) {
                 CloseDecision::CancelCloseAndPrompt => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1088,7 +1090,7 @@ impl eframe::App for VeldmapApp {
             needs_repaint = true;
         }
 
-        needs_repaint |= self.handle_global_input_and_drops(&ctx);
+        needs_repaint |= self.handle_global_input_and_drops(&ctx, frame);
         needs_repaint |= self.show_system_fault_banner(ui);
 
         self.viewport.update_cursor_probe(&ctx, &self.camera);

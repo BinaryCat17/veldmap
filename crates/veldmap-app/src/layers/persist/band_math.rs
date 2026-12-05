@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::tile::BandKey;
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::clamp_opacity;
 
@@ -14,7 +13,7 @@ use super::super::band_math::BandMathStyleSpec;
 use super::super::crs_override::CrsOverride;
 use super::super::dem_mosaic::DemMosaicPreset;
 use super::remote::SavedRemoteAssetRef;
-use super::{BandKeyWire, default_one_f32, default_true};
+use super::{BandKeyWire, default_one_f32, default_true, is_default_opacity, is_true};
 
 /// Constituent local, sanitized remote, or virtual `DemMosaic` band operand
 /// inside [`SavedBandMathEntry`] or [`super::SavedTimelineEpochSource`].
@@ -24,11 +23,7 @@ pub(crate) enum SavedBandAssetSource {
     Local {
         label: String,
         path: PathBuf,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_lossy_opt"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         crs_override: Option<CrsOverride>,
         #[serde(flatten)]
         band: BandKeyWire,
@@ -42,7 +37,7 @@ pub(crate) enum SavedBandAssetSource {
     },
     DemMosaic {
         label: String,
-        #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         preset: Option<DemMosaicPreset>,
     },
 }
@@ -107,9 +102,12 @@ pub(crate) struct SavedBandMathEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     pub(crate) title: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
+    )]
     pub(crate) opacity: f32,
     pub(crate) bands: Vec<SavedBandAssetSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,7 +139,7 @@ impl SavedBandMathEntry {
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
         self.style.sanitize();
-        if self.bands.len() != self.style.mode.required_bands() {
+        if self.bands.len() != self.style.resolved_mode().required_bands() {
             return false;
         }
         if !self.bands.iter_mut().all(SavedBandAssetSource::sanitize) {
@@ -153,7 +151,7 @@ impl SavedBandMathEntry {
             self.qa = None;
         }
         if self.title.trim().is_empty() {
-            self.title = self.style.recipe_label.clone();
+            self.title = self.style.resolved_recipe_label();
         }
         true
     }

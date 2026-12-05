@@ -151,7 +151,9 @@ impl TimelineLayerData {
                 ScratchDemand::temporal_diff(1, false, false, false)
             }
             Some(ReadyComparePair::CrossFadeBandSet { qa_a, qa_b }) => {
-                ScratchDemand::band_math_rgb_cross_fade(
+                let n = bm_style.map_or(3, BandMathStyle::required_bands);
+                ScratchDemand::band_math_cross_fade(
+                    n,
                     self.qa_mask_enabled() && (qa_a.is_some() || qa_b.is_some()),
                 )
             }
@@ -208,7 +210,7 @@ impl TimelineLayerData {
         if let Some(content) = self.any_ready_content() {
             return content.supports_cross_fade(self.band_math_style.as_ref());
         }
-        self.band_math_style.as_ref().is_none_or(|s| !s.is_scalar())
+        true
     }
 
     fn pick_default_ref_idx(&self) -> usize {

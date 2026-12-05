@@ -372,7 +372,7 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
 
 #[test]
 fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
-    use crate::layers::style::{LayerStyleSpec, StretchPreset};
+    use crate::layers::style::{LayerStyleSpec, StretchPreset, TrackStyleSpec};
     use crate::render::CategoricalPaletteId;
     use veldmap_core::tile::{BandKey, PixelFormat};
     use veldmap_raster::{BandStats, DISPLAY_STREAM_SPEC, stream_spec_for_band};
@@ -405,7 +405,9 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
             opacity: 1.0,
             crs_override: None,
             style: Some(LayerStyleSpec {
-                categorical_palette: Some(CategoricalPaletteId::SourceColorMap),
+                track: Some(TrackStyleSpec::Categorical {
+                    palette: Some(CategoricalPaletteId::SourceColorMap),
+                }),
                 ..LayerStyleSpec::default()
             }),
             local_lens: None,
@@ -771,7 +773,7 @@ fn u16_relief_layer_with_gutter_zero_fallback_preserves_r32f_on_nodata_override(
 
     use crate::layers::asset::LayerOrigin;
     use crate::layers::layer::{SingleRasterPartsInput, build_single_raster_parts};
-    use crate::layers::{LayerStyleSpec, SingleRasterEdit, TrackKind};
+    use crate::layers::{LayerStyleSpec, ReliefStyleSpec, SingleRasterEdit, TrackStyleSpec};
 
     let source = U16StubSource::arc(41, Some(0.0), true);
     let mut layer = OverlayLayer::from_source(
@@ -785,7 +787,7 @@ fn u16_relief_layer_with_gutter_zero_fallback_preserves_r32f_on_nodata_override(
             crs_override: None,
             style: Some(LayerStyleSpec {
                 band_index: Some(0),
-                track: Some(TrackKind::Relief),
+                track: Some(TrackStyleSpec::Relief(ReliefStyleSpec::default())),
                 ..LayerStyleSpec::default()
             }),
             local_lens: None,
@@ -836,7 +838,7 @@ fn u16_relief_layer_with_gutter_zero_fallback_preserves_r32f_on_nodata_override(
             crs_override: None,
             style: Some(LayerStyleSpec {
                 band_index: Some(0),
-                track: Some(TrackKind::Relief),
+                track: Some(TrackStyleSpec::Relief(ReliefStyleSpec::default())),
                 nodata_override: ov,
                 ..LayerStyleSpec::default()
             }),
@@ -853,7 +855,7 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
 
     use crate::layers::asset::LayerOrigin;
     use crate::layers::layer::{SingleRasterPartsInput, build_single_raster_parts};
-    use crate::layers::{LayerStyleSpec, TrackKind};
+    use crate::layers::{LayerStyleSpec, TrackStyleSpec};
 
     let source = U16StubSource::arc(42, Some(0.0), false);
     let sequence = [
@@ -864,7 +866,15 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
         (NodataOverride::Disabled, PixelFormat::R16Uint, true),
     ];
 
-    for track in [Some(TrackKind::Scientific), None] {
+    let sci_track = TrackStyleSpec::Scientific {
+        stretch_preset: None,
+        stretch_min: None,
+        stretch_max: None,
+        custom_stretch_range: false,
+        colormap: None,
+        invert_colormap: false,
+    };
+    for track in [Some(sci_track), None] {
         let (mut mutated_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
             name: "s2_b04".to_owned(),
             origin: LayerOrigin::Local {
@@ -874,8 +884,8 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
             frame: utm_frame(10.0),
             crs_override: None,
             style: Some(LayerStyleSpec {
-                band_index: track.map(|_| 0),
-                track,
+                band_index: track.as_ref().map(|_| 0),
+                track: track.clone(),
                 nodata_override: NodataOverride::Source,
                 ..LayerStyleSpec::default()
             }),
@@ -906,8 +916,8 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
                 frame: utm_frame(10.0),
                 crs_override: None,
                 style: Some(LayerStyleSpec {
-                    band_index: track.map(|_| 0),
-                    track,
+                    band_index: track.as_ref().map(|_| 0),
+                    track: track.clone(),
                     nodata_override: ov,
                     ..LayerStyleSpec::default()
                 }),
@@ -923,7 +933,10 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
 
     // Also verify Display and Categorical tracks produce identical single-hashed
     // specs between build_single_raster_parts and set_nodata_override.
-    for track in [TrackKind::Display, TrackKind::Categorical] {
+    for track in [
+        TrackStyleSpec::Display,
+        TrackStyleSpec::Categorical { palette: None },
+    ] {
         let ov = NodataOverride::Value(0.0);
         let (mut mutated_asset, _) = build_single_raster_parts(SingleRasterPartsInput {
             name: "s2_b04".to_owned(),
@@ -935,7 +948,7 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
             crs_override: None,
             style: Some(LayerStyleSpec {
                 band_index: Some(0),
-                track: Some(track),
+                track: Some(track.clone()),
                 nodata_override: NodataOverride::Source,
                 ..LayerStyleSpec::default()
             }),
@@ -955,7 +968,7 @@ fn build_single_raster_parts_and_set_nodata_override_produce_identical_specs() {
             crs_override: None,
             style: Some(LayerStyleSpec {
                 band_index: Some(0),
-                track: Some(track),
+                track: Some(track.clone()),
                 nodata_override: ov,
                 ..LayerStyleSpec::default()
             }),

@@ -45,6 +45,8 @@ use veldmap_raster::ExternalBandMeta;
 
 pub(crate) use crate::band_math::BandMathMode;
 pub(crate) use asset::StacCogAuthMode;
+#[cfg(test)]
+pub(crate) use band_math::BandMathDisplaySpec;
 pub(crate) use band_math::{
     BandChannelSample, BandMathReadout, BandMathStyleSpec, BandMathSummary,
 };
@@ -74,11 +76,11 @@ pub(crate) use persist::{
 };
 pub(crate) use persist::{
     SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
-    default_one_f32, default_true,
+    default_one_f32, default_true, is_default_opacity, is_true,
 };
-#[cfg(test)]
-pub(crate) use style::ReliefStyleSpec;
 pub(crate) use style::{LayerBandOption, LayerStyleSpec, StretchPreset, TrackKind};
+#[cfg(test)]
+pub(crate) use style::{ReliefStyleSpec, TrackStyleSpec};
 pub(crate) use summary::{
     CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
     SingleRasterSummary, find_primary_temporal_layer,

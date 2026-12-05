@@ -31,7 +31,7 @@ fn core_domain_types_serde_roundtrip() {
 }
 
 #[test]
-fn scene_clock_and_nodata_wire_roundtrip() {
+fn scene_clock_and_nodata_wire_roundtrip_uses_clean_iso_dates() {
     let mut clock = SceneClock::from_utc_date(UtcDate::new(2025, 8, 15).unwrap());
     clock.set_mode(SceneTemporalMode::cloud_free_composite(21));
     clock.pin_comparison(SceneEpochComparison::from_dates(
@@ -48,22 +48,46 @@ fn scene_clock_and_nodata_wire_roundtrip() {
         !j.contains("auto_stream_paused"),
         "ephemeral auto_stream_paused must not appear in serialized SceneClockWire JSON: {j}"
     );
+    assert!(
+        !j.contains("unix_secs"),
+        "SceneClockWire must not emit opaque unix_secs integers: {j}"
+    );
+    assert!(j.contains(r#""active_date":"2025-08-15""#), "json={j}");
+    assert!(
+        j.contains(r#""compare_dates":{"a":"2025-06-01","b":"2025-08-15"}"#),
+        "json={j}"
+    );
+
     let b: SceneClockWire = serde_json::from_str(&j).unwrap();
     let restored = SceneClock::from(&b);
     assert!(!restored.auto_stream_paused());
-    assert_eq!(restored.active_unix_secs(), clock.active_unix_secs());
+    assert_eq!(restored.active_date(), clock.active_date());
     assert_eq!(restored.mode(), clock.mode());
     assert_eq!(restored.comparison(), clock.comparison());
+
+    // Default 14-day cloud-free composite omits `mode` for lean JSON and restores identically.
+    let mut live_clock = SceneClock::from_utc_date(UtcDate::new(2025, 9, 10).unwrap());
+    live_clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+    let live_wire = SceneClockWire::from(&live_clock);
+    let live_json = serde_json::to_string(&live_wire).unwrap();
+    assert_eq!(live_json, r#"{"active_date":"2025-09-10"}"#);
+    let live_restored =
+        SceneClock::from(&serde_json::from_str::<SceneClockWire>(&live_json).unwrap());
+    assert_eq!(live_restored.active_date(), live_clock.active_date());
+    assert_eq!(live_restored.mode(), live_clock.mode());
+    assert_eq!(live_restored.comparison(), None);
+
+    // Explicit SinglePass persists its mode and round-trips cleanly.
+    let single_clock = SceneClock::from_utc_date(UtcDate::new(2025, 9, 10).unwrap());
+    let single_json = serde_json::to_string(&SceneClockWire::from(&single_clock)).unwrap();
+    let single_restored =
+        SceneClock::from(&serde_json::from_str::<SceneClockWire>(&single_json).unwrap());
+    assert_eq!(single_restored.mode(), SceneTemporalMode::SinglePass);
 
     let nd = NodataOverride::Value(-9999.0);
     let j = serde_json::to_string(&nd).unwrap();
     let b: NodataOverride = serde_json::from_str(&j).unwrap();
     assert_eq!(b, NodataOverride::Value(-9999.0));
-
-    // Forward-compat unknown mode degrades to Source.
-    let unknown: NodataOverride =
-        serde_json::from_str(r#"{"mode":"future_range","min":0}"#).unwrap();
-    assert_eq!(unknown, NodataOverride::Source);
 }
 
 #[test]
@@ -91,85 +115,7 @@ fn empty_and_partial_scene_clock_wire_fall_back_to_recent_live_never_2024() {
     assert!((from_mode_only.active_date().days_since(expected_live)).abs() <= 1);
     assert_eq!(from_mode_only.mode(), SceneTemporalMode::SinglePass);
 
-    // 3. Unknown future mode falls back cleanly to `recent_live()`'s composite mode.
-    let future_mode: SceneClockWire =
-        serde_json::from_str(r#"{"mode":{"mode":"future_ai_blend","k":3}}"#).unwrap();
-    let from_future = SceneClock::from(&future_mode);
-    assert_eq!(
-        from_future.mode(),
-        SceneTemporalMode::CloudFreeComposite { window_days: 14 }
-    );
-
-    // 4. Corrupt primitive mode MUST still fail deserialization.
+    // 3. Malformed mode MUST fail deserialization cleanly.
     assert!(serde_json::from_str::<SceneClockWire>(r#"{"mode":123}"#).is_err());
     assert!(serde_json::from_str::<SceneClockWire>(r#"{"mode":"single_pass"}"#).is_err());
-}
-
-#[test]
-fn lossy_deserializers_warn_on_unknown_and_reject_primitive_mismatches() {
-    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum SampleStrEnum {
-        #[default]
-        Alpha,
-        Beta,
-    }
-
-    #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-    #[serde(tag = "mode", rename_all = "snake_case")]
-    enum SampleTaggedEnum {
-        #[default]
-        Single,
-        Pair {
-            count: u32,
-        },
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct Harness {
-        #[serde(default, deserialize_with = "deserialize_lossy_opt")]
-        opt_enum: Option<SampleStrEnum>,
-        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
-        str_enum: SampleStrEnum,
-        #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
-        tagged_enum: SampleTaggedEnum,
-    }
-
-    // Valid values parse cleanly.
-    let ok: Harness = serde_json::from_str(
-        r#"{"opt_enum":"beta","str_enum":"beta","tagged_enum":{"mode":"pair","count":2}}"#,
-    )
-    .unwrap();
-    assert_eq!(ok.opt_enum, Some(SampleStrEnum::Beta));
-    assert_eq!(ok.str_enum, SampleStrEnum::Beta);
-    assert_eq!(ok.tagged_enum, SampleTaggedEnum::Pair { count: 2 });
-
-    // Unknown string/object variants fall back cleanly; null opt_enum becomes None.
-    let unknown: Harness = serde_json::from_str(
-        r#"{"opt_enum":"future_variant","str_enum":"future_variant","tagged_enum":{"mode":"future_mode","x":1}}"#,
-    )
-    .unwrap();
-    assert_eq!(unknown.opt_enum, None);
-    assert_eq!(unknown.str_enum, SampleStrEnum::Alpha);
-    assert_eq!(unknown.tagged_enum, SampleTaggedEnum::Single);
-
-    let null_opt: Harness = serde_json::from_str(r#"{"opt_enum":null}"#).unwrap();
-    assert_eq!(null_opt.opt_enum, None);
-
-    // Primitive type mismatches MUST error on all three helpers.
-    for corrupt in [
-        r#"{"opt_enum":123}"#,
-        r#"{"opt_enum":true}"#,
-        r#"{"opt_enum":[1,2]}"#,
-        r#"{"str_enum":123}"#,
-        r#"{"str_enum":{"a":1}}"#,
-        r#"{"tagged_enum":123}"#,
-        r#"{"tagged_enum":false}"#,
-        r#"{"tagged_enum":["pair"]}"#,
-    ] {
-        assert!(
-            serde_json::from_str::<Harness>(corrupt).is_err(),
-            "corrupt payload must fail deserialization: {corrupt}"
-        );
-    }
 }

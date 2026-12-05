@@ -669,3 +669,54 @@ fn bookmarks_popover_stays_fixed_width_even_with_long_typed_input_and_long_label
         "bookmarks popover must stay inside viewport: {popup_rect:?}"
     );
 }
+
+#[test]
+fn file_menu_displays_new_workspace_shortcut_hints_and_emits_actions() {
+    let empty = Vec::new();
+    let status = OnlineGeocodeStatus::default();
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = TopBarState::default();
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    let run = |ui: &mut egui::Ui, state: &mut TopBarState| {
+        show_top_bar(
+            ui.ctx(),
+            vp_rect,
+            TopBarInputs {
+                adapter_label: "Test GPU",
+                visible_source_count: 1,
+                total_source_count: 1,
+                raster_layer_count: 1,
+                unavailable_layer_count: 0,
+                layers_open: false,
+                inspector_open: false,
+                settings_open: false,
+                help_open: false,
+                recent_files: &[],
+                bookmarks: &[],
+                omnibar: test_omnibar_inputs(&empty, false, false, &status, None),
+            },
+            state,
+        )
+    };
+
+    let _ = harness.run_two_frames(|ui| run(ui, &mut state));
+    let _ = harness.click_text("File ▾", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let menu_frame = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(
+        &menu_frame.output.shapes,
+        "New Workspace"
+    ));
+    assert!(output_contains_text(&menu_frame.output.shapes, "Ctrl+O"));
+    assert!(output_contains_text(&menu_frame.output.shapes, "Ctrl+S"));
+    assert!(output_contains_text(&menu_frame.output.shapes, "Ctrl+Q"));
+    assert!(output_contains_text(&menu_frame.output.shapes, "Quit"));
+
+    let clicked = harness.click_text("New Workspace", |ui| {
+        run(ui, &mut state).0.into_iter().next()
+    });
+    assert!(matches!(clicked, Some(TopBarAction::NewWorkspace)));
+}

@@ -33,7 +33,7 @@ impl VectorFormatKind {
             Self::GeoJson => "GeoJSON",
             Self::GeoPackage => "GeoPackage",
             Self::Shapefile => "Shapefile",
-            Self::DrawnAoi => "Drawn AOI (session only)",
+            Self::DrawnAoi => "Drawn AOI (inline draft)",
         }
     }
 }

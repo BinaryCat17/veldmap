@@ -6,7 +6,6 @@
 use serde::{Deserialize, Serialize};
 use veldmap_net::sanitize_url_for_persistence;
 use veldmap_raster::ExternalBandMeta;
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use super::super::asset::StacCogAuthMode;
 
@@ -17,7 +16,7 @@ use super::super::asset::StacCogAuthMode;
 #[serde(default)]
 pub(crate) struct SavedRemoteAssetRef {
     pub(crate) url: String,
-    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_mode: Option<StacCogAuthMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) external_bands: Vec<ExternalBandMeta>,

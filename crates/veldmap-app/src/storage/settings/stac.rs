@@ -8,8 +8,6 @@ use veldmap_net::{
     sanitize_url_for_display,
 };
 
-use veldmap_storage::wire::deserialize_lossy_str_default;
-
 use super::{ProfileCollection, SettingsProfile};
 
 /// Authentication mechanism for custom STAC API catalogs and their COG assets.
@@ -45,7 +43,7 @@ pub(crate) struct StacProfile {
     pub(crate) name: String,
     pub(crate) endpoint: String,
     pub(crate) collection: String,
-    #[serde(deserialize_with = "deserialize_lossy_str_default")]
+    #[serde(default)]
     pub(crate) auth_kind: StacAuthKind,
     pub(crate) auth_header_name: String,
     pub(crate) auth_secret: String,

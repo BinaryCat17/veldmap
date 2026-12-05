@@ -228,6 +228,13 @@ impl DialogHost {
         self.project_load_seq.load(Ordering::Acquire)
     }
 
+    /// Advance the project-load sequence counter so any in-flight background
+    /// `.veldmap.json` load (including a slow CLI startup load) is ignored on
+    /// completion.
+    pub(super) fn cancel_pending_project_loads(&self) {
+        self.project_load_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Load a `.veldmap.json` project file off the UI thread (used for
     /// drag-and-drop, Recent Files, Open Path prompt, and CLI startup args
     /// without blocking on or racing with native OS dialog state).
@@ -292,18 +299,20 @@ impl DialogHost {
     }
 
     /// Spawn a non-blocking native multi-file open dialog for GeoTIFF, PNG,
-    /// JPEG, GeoJSON, GeoPackage, and Shapefile files, parented to `frame`.
+    /// JPEG, GeoJSON, GeoPackage, Shapefile, and `.veldmap.json` project files,
+    /// parented to `frame`.
     pub(super) fn spawn_open_files(&self, frame: &eframe::Frame) -> Result<(), DialogSpawnError> {
         self.run_exclusive_dialog("veldmap-file-dialog", || {
             let fut = rfd::AsyncFileDialog::new()
                 .set_parent(frame)
-                .set_title("Open Raster or Vector")
+                .set_title("Open Files or VeldMap Project")
                 .add_filter(
-                    "Geospatial Rasters & Vectors",
+                    "Geospatial Rasters, Vectors & Projects",
                     &[
                         "tif", "tiff", "png", "jpg", "jpeg", "geojson", "json", "gpkg", "shp",
                     ],
                 )
+                .add_filter("VeldMap Project (*.veldmap.json)", &["json"])
                 .add_filter("GeoTIFF / COG", &["tif", "tiff"])
                 .add_filter("Images (with world file)", &["png", "jpg", "jpeg"])
                 .add_filter(

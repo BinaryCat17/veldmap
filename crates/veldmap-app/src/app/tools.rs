@@ -1,5 +1,6 @@
-//! Exclusive viewport tool transitions (`Navigate`, `DrawAoiBox`, `Measure`,
-//! `Swipe`), workbench tab management, and Settings modal toggles for
+//! Authoritative exclusive viewport tool state machine ([`ActiveTool`]:
+//! `Navigate`, `PickPixel`, `DrawStacBox`, `Measure`, `EditVector`), Compare
+//! Mode coordination, workbench tab management, and Settings modal toggles for
 //! [`VeldmapApp`].
 
 use veldmap_core::geo::GeoPoint;
@@ -20,6 +21,20 @@ use crate::vectors::{VectorEdit, VectorEditTool, VectorFormatKind, VectorLayerId
 use super::VeldmapApp;
 use super::swipe::SwipeState;
 use super::viewport_input::ViewportToolMode;
+
+/// Single authoritative exclusive interaction tool on the 3D globe viewport.
+///
+/// Guarantees that `Navigate`, `PickPixel`, `DrawStacBox`, `Measure`, and
+/// `EditVector` are strictly mutually exclusive with zero multi-boolean drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ActiveTool {
+    #[default]
+    Navigate,
+    PickPixel,
+    DrawStacBox,
+    Measure,
+    EditVector,
+}
 
 /// Return `true` when `id` is a `CatalogMosaic` or `Timeline` currently in a
 /// non-swipe dual-epoch comparison mode (`ScalarDiff` or `CrossFade`), so
@@ -159,31 +174,53 @@ fn enter_edit_vector_mode(scene: &mut SceneState) {
 }
 
 /// Tear down every exclusive viewport interaction tool in scene/swipe/viewport
-/// state other than `keep`, clearing `click_inspect_state` whenever entering
-/// an exclusive viewport tool (`Measure` / `EditVector` / `Swipe` / `DrawAoiBox`).
+/// state other than `keep` (and synchronize [`ActiveTool`] + `picking_pixel_point`),
+/// clearing `click_inspect_state` whenever entering an exclusive tool or swipe.
 /// Returns `true` if an active swipe session was deactivated.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure tool-state transition helper shared by VeldmapApp and unit contract tests"
+)]
 fn teardown_exclusive_scene_tools_except(
+    active_tool: &mut ActiveTool,
+    picking_pixel_point: &mut bool,
     scene: &mut SceneState,
     swipe: &mut SwipeState,
-    draw_aoi_active: &mut bool,
     viewport: &mut super::viewport_input::ViewportInteraction,
     restore_tracker: &mut super::restore_tracker::SessionRestoreTracker,
     keep: ViewportToolMode,
+    keep_pick_pixel: bool,
 ) -> bool {
-    if keep != ViewportToolMode::Navigate {
+    if keep != ViewportToolMode::Navigate || keep_pick_pixel {
         scene.clear_click_inspect();
     }
+    if !keep_pick_pixel {
+        *picking_pixel_point = false;
+        if *active_tool == ActiveTool::PickPixel {
+            *active_tool = ActiveTool::Navigate;
+        }
+    }
     if keep != ViewportToolMode::DrawAoiBox {
-        *draw_aoi_active = false;
+        if *active_tool == ActiveTool::DrawStacBox {
+            *active_tool = ActiveTool::Navigate;
+        }
         viewport.cancel_aoi_drag();
         scene.mutate_stac(StacSession::clear_aoi_preview);
     }
     if keep != ViewportToolMode::Measure {
+        if *active_tool == ActiveTool::Measure {
+            *active_tool = ActiveTool::Navigate;
+        }
         scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
     }
-    if keep != ViewportToolMode::EditVector && scene.vector_edit().is_active() {
-        stop_editing_and_discard_empty_drawn_aoi(scene);
-        viewport.cancel_edit_drag();
+    if keep != ViewportToolMode::EditVector {
+        if *active_tool == ActiveTool::EditVector {
+            *active_tool = ActiveTool::Navigate;
+        }
+        if scene.vector_edit().is_active() {
+            stop_editing_and_discard_empty_drawn_aoi(scene);
+            viewport.cancel_edit_drag();
+        }
     }
     if keep != ViewportToolMode::Swipe && swipe.is_active() {
         deactivate_swipe_scene_state(scene, swipe);
@@ -193,6 +230,77 @@ fn teardown_exclusive_scene_tools_except(
     } else {
         false
     }
+}
+
+/// Pure single-entry transition across all five [`ActiveTool`] variants
+/// (`Navigate`, `PickPixel`, `DrawStacBox`, `Measure`, `EditVector`), tearing
+/// down every conflicting tool and any active Swipe curtain.
+/// Returns `true` if an active swipe session was deactivated.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure ActiveTool transition helper shared by VeldmapApp and unit contract tests"
+)]
+fn transition_active_tool_state(
+    active_tool: &mut ActiveTool,
+    picking_pixel_point: &mut bool,
+    scene: &mut SceneState,
+    swipe: &mut SwipeState,
+    viewport: &mut super::viewport_input::ViewportInteraction,
+    restore_tracker: &mut super::restore_tracker::SessionRestoreTracker,
+    target: ActiveTool,
+    explicit_measure_mode: Option<MeasureMode>,
+) -> bool {
+    let keep = match target {
+        ActiveTool::Navigate | ActiveTool::PickPixel => ViewportToolMode::Navigate,
+        ActiveTool::DrawStacBox => ViewportToolMode::DrawAoiBox,
+        ActiveTool::Measure => ViewportToolMode::Measure,
+        ActiveTool::EditVector => ViewportToolMode::EditVector,
+    };
+    let deactivated_swipe = teardown_exclusive_scene_tools_except(
+        active_tool,
+        picking_pixel_point,
+        scene,
+        swipe,
+        viewport,
+        restore_tracker,
+        keep,
+        target == ActiveTool::PickPixel,
+    );
+    match target {
+        ActiveTool::Navigate => {
+            *active_tool = ActiveTool::Navigate;
+        }
+        ActiveTool::PickPixel => {
+            *active_tool = ActiveTool::PickPixel;
+            *picking_pixel_point = true;
+        }
+        ActiveTool::DrawStacBox => {
+            *active_tool = ActiveTool::DrawStacBox;
+        }
+        ActiveTool::Measure => {
+            match explicit_measure_mode {
+                Some(mode) => {
+                    scene.mutate_measure(|m| m.set_mode(mode));
+                }
+                None if !scene.measure().is_active() => {
+                    scene.mutate_measure(MeasureSession::toggle);
+                }
+                None => {}
+            }
+            *active_tool = if scene.measure().is_active() {
+                ActiveTool::Measure
+            } else {
+                ActiveTool::Navigate
+            };
+        }
+        ActiveTool::EditVector => {
+            if !scene.vector_edit().is_active() {
+                enter_edit_vector_mode(scene);
+            }
+            *active_tool = ActiveTool::EditVector;
+        }
+    }
+    deactivated_swipe
 }
 
 impl VeldmapApp {
@@ -216,27 +324,64 @@ impl VeldmapApp {
         }
     }
 
-    /// Currently active exclusive viewport interaction tool.
-    pub(super) fn active_viewport_tool(&self) -> ViewportToolMode {
-        if self.draw_aoi_active {
-            ViewportToolMode::DrawAoiBox
-        } else if self.scene.vector_edit().is_active() {
-            ViewportToolMode::EditVector
-        } else if self.scene.measure().is_active() {
-            ViewportToolMode::Measure
-        } else if self.swipe.is_active() {
-            ViewportToolMode::Swipe
-        } else {
-            ViewportToolMode::Navigate
+    /// Authoritative active interaction tool on the globe viewport.
+    pub(super) fn active_tool(&self) -> ActiveTool {
+        match self.active_tool {
+            ActiveTool::EditVector if !self.scene.vector_edit().is_active() => ActiveTool::Navigate,
+            ActiveTool::Measure if !self.scene.measure().is_active() => ActiveTool::Navigate,
+            other => other,
         }
     }
 
-    /// Clear AOI box drawing state, active drag, and live preview without
-    /// disturbing an unrelated active measurement session.
+    /// Currently active exclusive viewport pointer mode, derived directly from
+    /// [`Self::active_tool`] and Compare Swipe state.
+    pub(super) fn active_viewport_tool(&self) -> ViewportToolMode {
+        match self.active_tool() {
+            ActiveTool::DrawStacBox => ViewportToolMode::DrawAoiBox,
+            ActiveTool::EditVector => ViewportToolMode::EditVector,
+            ActiveTool::Measure => ViewportToolMode::Measure,
+            ActiveTool::PickPixel => ViewportToolMode::Navigate,
+            ActiveTool::Navigate => {
+                if self.swipe.is_active() {
+                    ViewportToolMode::Swipe
+                } else {
+                    ViewportToolMode::Navigate
+                }
+            }
+        }
+    }
+
+    /// Clear STAC AOI box drawing state, active drag, and live preview without
+    /// disturbing an unrelated active tool.
     pub(super) fn deactivate_draw_aoi(&mut self) {
-        self.draw_aoi_active = false;
+        if self.active_tool == ActiveTool::DrawStacBox {
+            self.active_tool = ActiveTool::Navigate;
+        }
         self.viewport.cancel_aoi_drag();
         self.scene.mutate_stac(StacSession::clear_aoi_preview);
+    }
+
+    /// Arm or disarm Inspector → Analytics → 1D Pixel map picking via the
+    /// authoritative [`ActiveTool`] state machine.
+    pub(super) fn set_pixel_pick_armed(&mut self, armed: bool) {
+        if armed {
+            self.set_active_tool(ActiveTool::PickPixel, None);
+        } else {
+            if self.active_tool == ActiveTool::PickPixel {
+                self.active_tool = ActiveTool::Navigate;
+            }
+            self.panels.inspector.analytics.picking_pixel_point = false;
+        }
+    }
+
+    /// Synchronize [`ActiveTool::PickPixel`] when Inspector UI logic clears
+    /// `picking_pixel_point` (e.g. after layer reconciliation).
+    pub(super) fn sync_pixel_pick_from_ui(&mut self) {
+        if self.active_tool == ActiveTool::PickPixel
+            && !self.panels.inspector.analytics.picking_pixel_point
+        {
+            self.active_tool = ActiveTool::Navigate;
+        }
     }
 
     /// Tear down every exclusive viewport interaction tool other than `keep`.
@@ -246,21 +391,53 @@ impl VeldmapApp {
         persist_swipe_exit: bool,
     ) {
         let deactivated_swipe = teardown_exclusive_scene_tools_except(
+            &mut self.active_tool,
+            &mut self.panels.inspector.analytics.picking_pixel_point,
             &mut self.scene,
             &mut self.swipe,
-            &mut self.draw_aoi_active,
             &mut self.viewport,
             &mut self.restore_tracker,
             keep,
+            false,
         );
         if keep != ViewportToolMode::Navigate {
             self.click_inspect_anchor = None;
-            self.panels.inspector.analytics.picking_pixel_point = false;
         }
         if keep != ViewportToolMode::EditVector {
             self.panels.vector_editor.attributes_open = false;
         }
         if deactivated_swipe && persist_swipe_exit {
+            self.persist_session_snapshot(&[]);
+        }
+    }
+
+    /// Single authoritative transition across [`ActiveTool`] (`Navigate`,
+    /// `PickPixel`, `DrawStacBox`, `Measure`, `EditVector`).
+    pub(super) fn set_active_tool(
+        &mut self,
+        tool: ActiveTool,
+        explicit_measure_mode: Option<MeasureMode>,
+    ) {
+        let was_editing = self.scene.vector_edit().is_active();
+        let deactivated_swipe = transition_active_tool_state(
+            &mut self.active_tool,
+            &mut self.panels.inspector.analytics.picking_pixel_point,
+            &mut self.scene,
+            &mut self.swipe,
+            &mut self.viewport,
+            &mut self.restore_tracker,
+            tool,
+            explicit_measure_mode,
+        );
+        if tool != ActiveTool::Navigate {
+            self.click_inspect_anchor = None;
+        }
+        if tool != ActiveTool::EditVector {
+            self.panels.vector_editor.attributes_open = false;
+        } else if !was_editing {
+            self.panels.vector_editor.invalidate_drafts();
+        }
+        if deactivated_swipe {
             self.persist_session_snapshot(&[]);
         }
     }
@@ -350,33 +527,15 @@ impl VeldmapApp {
         tool: ViewportToolMode,
         explicit_measure_mode: Option<MeasureMode>,
     ) {
-        self.teardown_exclusive_tools_except(tool, true);
         match tool {
-            ViewportToolMode::Navigate => {
-                if self.is_compare_mode_active() {
-                    let _ = self.exit_compare_mode();
-                }
+            ViewportToolMode::Navigate => self.set_active_tool(ActiveTool::Navigate, None),
+            ViewportToolMode::DrawAoiBox => self.set_active_tool(ActiveTool::DrawStacBox, None),
+            ViewportToolMode::EditVector => self.set_active_tool(ActiveTool::EditVector, None),
+            ViewportToolMode::Measure => {
+                self.set_active_tool(ActiveTool::Measure, explicit_measure_mode);
             }
-            ViewportToolMode::DrawAoiBox => {
-                self.draw_aoi_active = true;
-            }
-            ViewportToolMode::EditVector => {
-                if !self.scene.vector_edit().is_active() {
-                    enter_edit_vector_mode(&mut self.scene);
-                    self.panels.vector_editor.invalidate_drafts();
-                }
-            }
-            ViewportToolMode::Measure => match explicit_measure_mode {
-                Some(mode) => {
-                    self.scene.mutate_measure(|m| m.set_mode(mode));
-                }
-                None => {
-                    if !self.scene.measure().is_active() {
-                        self.scene.mutate_measure(MeasureSession::toggle);
-                    }
-                }
-            },
             ViewportToolMode::Swipe => {
+                self.teardown_exclusive_tools_except(ViewportToolMode::Swipe, true);
                 let entries = self.scene.overlays().layer_list_entries();
                 if !entries.is_empty() {
                     self.restore_tracker.clear_pending_swipe();
@@ -414,10 +573,10 @@ impl VeldmapApp {
 
     /// Toggle the lightweight Boundary Editor window/tool on or off.
     pub(super) fn toggle_vector_editor(&mut self) {
-        if self.scene.vector_edit().is_active() {
-            self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        if self.active_tool() == ActiveTool::EditVector {
+            self.set_active_tool(ActiveTool::Navigate, None);
         } else {
-            self.set_viewport_tool(ViewportToolMode::EditVector, None);
+            self.set_active_tool(ActiveTool::EditVector, None);
         }
     }
 
@@ -430,8 +589,10 @@ impl VeldmapApp {
         };
         self.teardown_exclusive_tools_except(keep, true);
         self.scene.clear_click_inspect();
+        self.click_inspect_anchor = None;
         let effective_tool = initial_vector_edit_tool(self.scene.vectors(), id, tool);
         self.scene.start_editing_vector_layer(id, effective_tool);
+        self.active_tool = ActiveTool::EditVector;
         self.panels.vector_editor.invalidate_drafts();
     }
 
@@ -440,7 +601,9 @@ impl VeldmapApp {
     pub(super) fn create_and_edit_vector_layer(&mut self, tool: VectorEditTool) {
         self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, true);
         self.scene.clear_click_inspect();
+        self.click_inspect_anchor = None;
         let _ = self.scene.create_and_edit_vector_layer(tool);
+        self.active_tool = ActiveTool::EditVector;
         self.panels.vector_editor.invalidate_drafts();
     }
 
@@ -454,10 +617,10 @@ impl VeldmapApp {
     }
 
     /// Enable or disable interactive AOI box drawing, enforcing mutual
-    /// exclusion with geodesic measurement, boundary editing, and swipe.
+    /// exclusion with geodesic measurement, boundary editing, pixel picking, and swipe.
     pub(super) fn set_draw_aoi_active(&mut self, active: bool) {
         if active {
-            self.set_viewport_tool(ViewportToolMode::DrawAoiBox, None);
+            self.set_active_tool(ActiveTool::DrawStacBox, None);
         } else {
             self.deactivate_draw_aoi();
         }
@@ -465,16 +628,16 @@ impl VeldmapApp {
 
     /// Toggle interactive STAC AOI box drawing on or off.
     pub(super) fn toggle_draw_aoi(&mut self) {
-        self.set_draw_aoi_active(!self.draw_aoi_active);
+        self.set_draw_aoi_active(self.active_tool != ActiveTool::DrawStacBox);
     }
 
     /// Return `true` when Inspector → Analytics → 1D Pixel has armed direct
     /// map point picking.
     pub(super) fn is_pixel_pick_armed(&self) -> bool {
-        self.panels.inspector.open
+        self.active_tool == ActiveTool::PickPixel
+            && self.panels.inspector.open
             && self.panels.inspector.tab == InspectorTab::Analytics
             && self.panels.inspector.analytics.mode == AnalyticsMode::PixelSeries
-            && self.panels.inspector.analytics.picking_pixel_point
             && self.panels.inspector.analytics.selected_layer.is_some()
     }
 
@@ -489,7 +652,7 @@ impl VeldmapApp {
     /// highlight on the globe.
     pub(super) fn close_inspector(&mut self) {
         self.panels.inspector.open = false;
-        self.panels.inspector.analytics.picking_pixel_point = false;
+        self.set_pixel_pick_armed(false);
         self.scene.mutate_analytics(|a| a.clear_highlight());
     }
 
@@ -670,8 +833,9 @@ mod tool_state_contract_tests {
     use crate::vectors::VectorEditTool;
 
     use super::{
-        deactivate_swipe_scene_state, enter_edit_vector_mode, initial_vector_edit_tool,
+        ActiveTool, deactivate_swipe_scene_state, enter_edit_vector_mode, initial_vector_edit_tool,
         stop_editing_and_discard_empty_drawn_aoi, teardown_exclusive_scene_tools_except,
+        transition_active_tool_state,
     };
 
     struct TestSceneHarness {
@@ -773,8 +937,9 @@ mod tool_state_contract_tests {
     #[test]
     fn teardown_exclusive_tools_clears_click_inspect_state_when_entering_exclusive_tool() {
         let mut h = TestSceneHarness::new("tools-clear-inspect");
+        let mut active_tool = ActiveTool::Navigate;
+        let mut picking_pixel_point = false;
         let mut swipe = SwipeState::default();
-        let mut draw_aoi_active = false;
         let mut viewport = ViewportInteraction::default();
         let mut restore_tracker = SessionRestoreTracker::default();
 
@@ -789,18 +954,127 @@ mod tool_state_contract_tests {
             assert!(h.scene.click_inspect_state().is_some());
 
             let _ = teardown_exclusive_scene_tools_except(
+                &mut active_tool,
+                &mut picking_pixel_point,
                 &mut h.scene,
                 &mut swipe,
-                &mut draw_aoi_active,
                 &mut viewport,
                 &mut restore_tracker,
                 tool,
+                false,
             );
             assert!(
                 h.scene.click_inspect_state().is_none(),
                 "entering exclusive tool {tool:?} must clear click_inspect_state"
             );
         }
+    }
+
+    #[test]
+    fn active_tool_enforces_strict_mutual_exclusion_across_all_five_tools() {
+        use crate::measure::MeasureMode;
+
+        let mut h = TestSceneHarness::new("tools-active-tool-exclusivity");
+        let mut active_tool = ActiveTool::Navigate;
+        let mut picking_pixel = false;
+        let mut swipe = SwipeState::default();
+        let mut viewport = ViewportInteraction::default();
+        let mut restore_tracker = SessionRestoreTracker::default();
+
+        // Enter PickPixel -> sets picking_pixel_point and clears click inspect.
+        h.scene
+            .start_click_inspect(GeoPoint::new(47.2, 39.7), 100.0, None);
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::PickPixel,
+            None,
+        );
+        assert_eq!(active_tool, ActiveTool::PickPixel);
+        assert!(picking_pixel);
+        assert!(h.scene.click_inspect_state().is_none());
+        assert!(!h.scene.measure().is_active());
+        assert!(!h.scene.vector_edit().is_active());
+
+        // Transition PickPixel -> DrawStacBox disarms PickPixel cleanly.
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::DrawStacBox,
+            None,
+        );
+        assert_eq!(active_tool, ActiveTool::DrawStacBox);
+        assert!(!picking_pixel);
+
+        // Transition DrawStacBox -> Measure (Area).
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::Measure,
+            Some(MeasureMode::Area),
+        );
+        assert_eq!(active_tool, ActiveTool::Measure);
+        assert!(h.scene.measure().is_active());
+        assert!(!picking_pixel);
+
+        // Transition Measure -> EditVector turns off Measure and starts EditVector.
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::EditVector,
+            None,
+        );
+        assert_eq!(active_tool, ActiveTool::EditVector);
+        assert!(h.scene.vector_edit().is_active());
+        assert!(!h.scene.measure().is_active());
+
+        // Transition EditVector -> PickPixel exits EditVector (discarding empty ghost AOI) and arms PickPixel.
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::PickPixel,
+            None,
+        );
+        assert_eq!(active_tool, ActiveTool::PickPixel);
+        assert!(picking_pixel);
+        assert!(!h.scene.vector_edit().is_active());
+        assert_eq!(h.scene.vectors().len(), 0);
+
+        // Transition PickPixel -> Navigate leaves everything cleanly reset.
+        transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::Navigate,
+            None,
+        );
+        assert_eq!(active_tool, ActiveTool::Navigate);
+        assert!(!picking_pixel);
+        assert!(!h.scene.measure().is_active());
+        assert!(!h.scene.vector_edit().is_active());
     }
 
     #[test]
@@ -919,5 +1193,95 @@ mod tool_state_contract_tests {
             "0-feature dirty DrawnAoi must NOT be auto-discarded on Edit exit"
         );
         assert!(h.scene.vectors().table(dirty_id).is_some());
+    }
+
+    #[test]
+    fn fade_and_diff_stay_active_across_measure_pick_pixel_edit_and_navigate_while_swipe_yields() {
+        use veldmap_core::clock::UtcDate;
+
+        use crate::layers::{
+            CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
+            CatalogMosaicOpenRequest, OverlayEdit,
+        };
+        use crate::measure::MeasureMode;
+
+        let mut h = TestSceneHarness::new("tools-fade-diff-coherence");
+        let layer_id = h
+            .scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open catalog mosaic");
+        let d_a = UtcDate::new(2025, 6, 1).expect("d_a");
+        let d_b = UtcDate::new(2025, 7, 1).expect("d_b");
+        assert!(h.scene.pin_scene_clock_comparison(d_a, d_b));
+
+        let mut active_tool = ActiveTool::Navigate;
+        let mut picking_pixel = false;
+        let mut swipe = SwipeState::default();
+        let mut viewport = ViewportInteraction::default();
+        let mut restore_tracker = SessionRestoreTracker::default();
+
+        // 1. CrossFade and ScalarDiff stay intact when entering Measure, PickPixel,
+        //    EditVector, and returning to Navigate.
+        for mode in [
+            CatalogMosaicCompareMode::CrossFade { blend_t: 0.5 },
+            CatalogMosaicCompareMode::ScalarDiff,
+        ] {
+            assert!(h.scene.edit_overlay(
+                layer_id,
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(mode)),
+            ));
+            for (target, m_mode) in [
+                (ActiveTool::Measure, Some(MeasureMode::Distance)),
+                (ActiveTool::PickPixel, None),
+                (ActiveTool::EditVector, None),
+                (ActiveTool::Navigate, None),
+            ] {
+                let deactivated_swipe = transition_active_tool_state(
+                    &mut active_tool,
+                    &mut picking_pixel,
+                    &mut h.scene,
+                    &mut swipe,
+                    &mut viewport,
+                    &mut restore_tracker,
+                    target,
+                    m_mode,
+                );
+                assert!(!deactivated_swipe);
+                assert!(
+                    h.scene.scene_clock().comparison().is_some(),
+                    "comparison dates must stay pinned while using {target:?} over {mode:?}"
+                );
+                assert!(
+                    super::layer_has_non_swipe_comparison(&h.scene, layer_id),
+                    "{mode:?} must stay active across {target:?}"
+                );
+            }
+        }
+
+        // 2. Active Swipe curtain still yields cleanly when entering Measure or Navigate.
+        assert!(h.scene.edit_overlay(
+            layer_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::EpochSwipe
+            )),
+        ));
+        swipe.activate_intra_layer(layer_id);
+        assert!(swipe.is_active());
+        let deactivated = transition_active_tool_state(
+            &mut active_tool,
+            &mut picking_pixel,
+            &mut h.scene,
+            &mut swipe,
+            &mut viewport,
+            &mut restore_tracker,
+            ActiveTool::Measure,
+            Some(MeasureMode::Distance),
+        );
+        assert!(deactivated);
+        assert!(!swipe.is_active());
+        assert_eq!(h.scene.scene_clock().comparison(), None);
     }
 }

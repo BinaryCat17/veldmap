@@ -40,8 +40,6 @@ pub(crate) struct AppStorage {
     paths: Option<StoragePaths>,
     settings: AppSettings,
     session: AppSession,
-    settings_read_only: bool,
-    session_read_only: bool,
     disk_cache: Option<Arc<TileDiskCache>>,
     catalog_cache: Option<Arc<CatalogDiskCache>>,
     disk_worker: Option<DiskCacheWorker>,
@@ -70,31 +68,15 @@ impl AppStorage {
 
         let persistence_faults = Arc::new(PersistenceFaults::default());
 
-        let (settings, settings_read_only) = match resolved_paths.as_ref() {
-            Some(p) => {
-                let loaded = AppSettings::load_or_default_checked(p);
-                if let Some(found) = loaded.unsupported_future_version {
-                    persistence_faults.add_schema_warning(format!(
-                        "settings.json uses schema v{found} (this VeldMap supports v1); using defaults without modifying the file"
-                    ));
-                }
-                (loaded.value, loaded.unsupported_future_version.is_some())
-            }
-            None => (AppSettings::default(), false),
-        };
+        let settings = resolved_paths
+            .as_ref()
+            .map(AppSettings::load_or_default)
+            .unwrap_or_default();
 
-        let (session, session_read_only) = match resolved_paths.as_ref() {
-            Some(p) => {
-                let loaded = AppSession::load_or_default_checked(p);
-                if let Some(found) = loaded.unsupported_future_version {
-                    persistence_faults.add_schema_warning(format!(
-                        "session.json uses schema v{found} (this VeldMap supports v1); using defaults without modifying the file"
-                    ));
-                }
-                (loaded.value, loaded.unsupported_future_version.is_some())
-            }
-            None => (AppSession::default(), false),
-        };
+        let session = resolved_paths
+            .as_ref()
+            .map(AppSession::load_or_default)
+            .unwrap_or_default();
 
         let disk_cache = resolved_paths.as_ref().and_then(|p| {
             match TileDiskCache::open(p.tile_cache_db_path(), settings.disk_cache_max_bytes()) {
@@ -135,8 +117,6 @@ impl AppStorage {
             paths: resolved_paths,
             settings,
             session,
-            settings_read_only,
-            session_read_only,
             disk_cache,
             catalog_cache,
             disk_worker,
@@ -204,9 +184,6 @@ impl AppStorage {
     }
 
     fn save_session(&self) {
-        if self.session_read_only {
-            return;
-        }
         self.persist_with_fallback(
             "session",
             |worker| worker.request_save_session(self.session.clone()),
@@ -276,9 +253,6 @@ impl AppStorage {
     /// [`worker::DiskCacheWorker`], falling back to direct write only if the
     /// worker is unavailable.
     fn save_settings(&self) {
-        if self.settings_read_only {
-            return;
-        }
         self.persist_with_fallback(
             "user settings",
             |worker| worker.request_save_settings(self.settings.clone()),

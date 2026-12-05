@@ -1,4 +1,3 @@
-use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::tile::BandKey;
 use veldmap_storage::test_support::TestTempDir;
@@ -6,10 +5,11 @@ use veldmap_storage::test_support::TestTempDir;
 use super::*;
 use crate::band_math::BandMathMode;
 use crate::layers::{
-    BandKeyWire, BandMathStyleSpec, SavedBandAssetSource, SavedBandMathEntry, SavedRemoteAssetRef,
-    SavedRemoteCogEntry, StacCogAuthMode,
+    BandKeyWire, BandMathDisplaySpec, BandMathStyleSpec, SavedBandAssetSource, SavedBandMathEntry,
+    SavedRemoteAssetRef, SavedRemoteCogEntry, StacCogAuthMode,
 };
 use crate::storage::session::{SavedSwipeState, SavedVectorEntry};
+use crate::vectors::VectorStyle;
 
 #[test]
 fn project_path_detection_distinguishes_veldmap_project_from_generic_json() {
@@ -60,16 +60,12 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
     let local_vec = proj_dir.join("aoi.geojson");
 
     let mut proj = ProjectFile::default();
-    proj.open_layers.push(SavedLayerEntry::with_style(
-        local_tif.clone(),
-        true,
-        0.9,
-        None,
-        None,
-    ));
+    let mut l0 = SavedLayerEntry::with_style(local_tif.clone(), true, 0.9, None, None);
+    l0.set_id(Some("layer-1".to_owned()));
+    proj.open_layers.push(l0);
     proj.open_layers
         .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
-            id: None,
+            id: Some("layer-2".to_owned()),
             remote: SavedRemoteAssetRef {
                 url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
                 auth_mode: Some(StacCogAuthMode::FromSearchResult),
@@ -90,7 +86,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         }));
     proj.open_layers
         .push(SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
-            id: None,
+            id: Some("layer-3".to_owned()),
             title: "Mixed NDVI".to_owned(),
             visible: true,
             opacity: 1.0,
@@ -116,42 +112,49 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
             qa: None,
             style: BandMathStyleSpec {
                 recipe_id: Some("ndvi".to_owned()),
-                mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
-                recipe_label: "NDVI".to_owned(),
-                output_unit: None,
-                requires_vertical_metres: false,
-                colormap: crate::colormap::ColormapId::RdYlGn,
-                invert_colormap: false,
-                stretch_min: -0.2,
-                stretch_max: 0.85,
-                default_scalar_range: (-0.2, 0.85),
-                rgb_min: [0.0; 3],
-                rgb_max: [0.35; 3],
-                default_rgb_range: ([0.0; 3], [0.35; 3]),
-                rgb_gamma: 1.0,
-                qa_schema: QaMaskSchema::sentinel2_scl(),
-                qa_mask_enabled: false,
-                qa_mask_bits: 0,
-                qa_dilation_px: 1,
+                mode: Some(BandMathMode::scalar(
+                    BandExpr::normalized_diff(0, 1),
+                    DiffSign::PostMinusPre,
+                )),
+                display: Some(BandMathDisplaySpec::Scalar {
+                    colormap: Some(crate::colormap::ColormapId::RdYlGn),
+                    invert_colormap: false,
+                    stretch_min: Some(-0.2),
+                    stretch_max: Some(0.85),
+                }),
+                qa_mask_enabled: Some(false),
+                ..BandMathStyleSpec::default()
             },
         })));
-    proj.open_vectors.push(SavedVectorEntry {
+    proj.open_vectors.push(SavedVectorEntry::File {
         path: local_vec.clone(),
+        layer_name: None,
         visible: true,
         opacity: 0.7,
         outline_only: true,
-        ..SavedVectorEntry::default()
+        style: VectorStyle::default(),
     });
-    proj.swipe = Some(SavedSwipeState::between_layers(0.35, Some(0), Some(2)));
+    proj.swipe = Some(SavedSwipeState::between_layers(
+        0.35,
+        Some("layer-1".to_owned()),
+        Some("layer-3".to_owned()),
+    ));
 
     proj.save_to(&proj_path).expect("save project");
     let raw = std::fs::read_to_string(&proj_path).expect("read raw project");
 
     // Secret hygiene: no userinfo, query tokens, or signatures on disk.
-    for forbidden in ["supersecret", "deadbeef", "sig=", "token=abc", "api:key"] {
+    for forbidden in [
+        "supersecret",
+        "deadbeef",
+        "sig=",
+        "token=abc",
+        "api:key",
+        "_layer_index",
+    ] {
         assert!(
             !raw.contains(forbidden),
-            "leaked secret '{forbidden}' into project file: {raw}"
+            "forbidden token '{forbidden}' in project file: {raw}"
         );
     }
     assert!(raw.contains(r#""kind": "local_raster""#));
@@ -163,8 +166,15 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
     let loaded = ProjectFile::load_from(&proj_path).expect("load project");
     assert_eq!(loaded.open_layers.len(), 3);
     assert_eq!(loaded.open_vectors.len(), 1);
-    assert!(loaded.open_vectors[0].outline_only);
-    assert_eq!(loaded.open_vectors[0].path, lexical_clean(&local_vec));
+    match &loaded.open_vectors[0] {
+        SavedVectorEntry::File {
+            path, outline_only, ..
+        } => {
+            assert!(*outline_only);
+            assert_eq!(path, &lexical_clean(&local_vec));
+        }
+        other => panic!("expected File vector, got {other:?}"),
+    }
     assert_eq!(loaded.swipe, proj.swipe);
 
     match &loaded.open_layers[0] {
@@ -235,29 +245,24 @@ fn project_file_sanitizes_xyz_overlays_preserving_placeholders_and_benign_query_
 }
 
 #[test]
-fn project_file_v1_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserves_optional_fields()
-{
-    let tmp = TestTempDir::new("project-v1-forward");
-    let proj_path = tmp.path().join("forward.veldmap.json");
+fn project_file_v1_validates_id_swipe_vector_layer_name_and_version_errors() {
+    let tmp = TestTempDir::new("project-v1-id-swipe");
+    let proj_path = tmp.path().join("clean.veldmap.json");
     let raw = r#"{
         "version": 1,
         "open_layers": [
-            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/a.zarr" },
             {
                 "kind": "catalog_mosaic",
-                "provider_id": "earth_search_v1",
-                "collection": "sentinel-2-l2a",
-                "sensor_profile_id": "sentinel2_l2a",
+                "id": "s2-live",
                 "title": "S2 Mosaic",
-                "visible": true,
-                "opacity": 1.0
+                "sensor_profile_id": "sentinel-2-l2a"
             }
         ],
         "open_vectors": [
             {
+                "source": "file",
                 "path": "cadastre.gpkg",
                 "layer_name": "  parcels_2026  ",
-                "visible": true,
                 "opacity": 0.9
             }
         ],
@@ -265,28 +270,34 @@ fn project_file_v1_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserv
             "active": true,
             "split_t": 0.45,
             "mode": "intra_layer_epochs",
-            "target_layer_index": 1,
+            "target_layer_id": "s2-live",
             "swapped": true
         }
     }"#;
     std::fs::write(&proj_path, raw).expect("write project json");
 
-    let loaded = ProjectFile::load_from(&proj_path).expect("load forward-compat project");
+    let loaded = ProjectFile::load_from(&proj_path).expect("load clean project");
     assert_eq!(loaded.version, WORKSPACE_SCHEMA_VERSION);
     assert_eq!(loaded.open_layers.len(), 1);
     match &loaded.open_layers[0] {
         SavedLayerEntry::CatalogMosaic(e) => {
-            assert_eq!(e.sensor_profile_id.as_deref(), Some("sentinel2_l2a"));
+            assert_eq!(e.sensor_profile_id.as_deref(), Some("sentinel-2-l2a"));
         }
         other => panic!("expected CatalogMosaic, got {other:?}"),
     }
-    assert_eq!(
-        loaded.open_vectors[0].layer_name.as_deref(),
-        Some("parcels_2026")
-    );
+    match &loaded.open_vectors[0] {
+        SavedVectorEntry::File { layer_name, .. } => {
+            assert_eq!(layer_name.as_deref(), Some("parcels_2026"));
+        }
+        other => panic!("expected File vector, got {other:?}"),
+    }
     assert_eq!(
         loaded.swipe,
-        Some(SavedSwipeState::intra_layer_epochs(0.45, 0, true))
+        Some(SavedSwipeState::intra_layer_epochs(
+            0.45,
+            "s2-live".to_owned(),
+            true
+        ))
     );
 
     // Reject missing "version" and "version": 0 cleanly.

@@ -3,7 +3,7 @@
 //! `veldmap_core::expr::BandExpr`, `DiffSign`, `QaMaskSchema`, and
 //! `ProductRecipe`.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use veldmap_core::domain::{
     DEFAULT_QA_DILATION_PX, ProductRecipe, QaMaskSchema, RecipeKind, clamp_qa_dilation_px,
     default_ndvi_recipe, find_product_recipe,
@@ -11,7 +11,6 @@ use veldmap_core::domain::{
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::{CullFrustum, FootprintBounds};
 use veldmap_core::tile::StreamKey;
-use veldmap_storage::wire::{deserialize_lossy_opt, deserialize_lossy_tagged_default};
 
 use crate::band_math::{BandMathMode, clamp_rgb_gamma, colormap_id_from_name};
 use crate::colormap::ColormapId;
@@ -53,90 +52,116 @@ pub(super) fn qa_cpu_maskable_nodata_value(
         .filter(|&nd| schema.covers_nodata(nd, mask_bits))
 }
 
-fn deserialize_band_math_colormap<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ColormapId, D::Error> {
-    Ok(deserialize_lossy_opt(deserializer)?.unwrap_or(ColormapId::RdYlGn))
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
-fn deserialize_default_scalar_range<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<(f64, f64), D::Error> {
-    Ok(Option::<(f64, f64)>::deserialize(deserializer)?.unwrap_or((f64::NAN, f64::NAN)))
-}
-
-fn default_qa_dilation_px() -> u8 {
-    DEFAULT_QA_DILATION_PX
-}
-
-fn deserialize_qa_schema<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<QaMaskSchema, D::Error> {
-    Ok(deserialize_lossy_opt::<D, QaMaskSchema>(deserializer)?
-        .unwrap_or_else(QaMaskSchema::sentinel2_scl))
-}
-
-/// Canonical persisted style descriptor for [`BandMathStyle`] (analogous to
-/// [`super::LayerStyleSpec`]), round-tripping arbitrary
-/// [`veldmap_core::expr::BandExpr`], [`DiffSign`], [`QaMaskSchema`], stretch
-/// ranges, colormaps, and gamma directly in `v1` `WorkspaceSnapshot`.
+/// Discriminated display stretch/colormap parameters on [`BandMathStyleSpec`]:
+/// scalar recipes persist only scalar colormap/stretch overrides; RGB
+/// composites persist only RGB stretch/gamma overrides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum BandMathDisplaySpec {
+    Scalar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colormap: Option<ColormapId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        invert_colormap: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch_min: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stretch_max: Option<f64>,
+    },
+    Rgb {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb_min: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb_max: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb_gamma: Option<f32>,
+    },
+}
+
+impl BandMathDisplaySpec {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Scalar {
+                colormap,
+                invert_colormap,
+                stretch_min,
+                stretch_max,
+            } => {
+                colormap.is_none()
+                    && !*invert_colormap
+                    && stretch_min.is_none()
+                    && stretch_max.is_none()
+            }
+            Self::Rgb {
+                rgb_min,
+                rgb_max,
+                rgb_gamma,
+            } => rgb_min.is_none() && rgb_max.is_none() && rgb_gamma.is_none(),
+        }
+    }
+
+    fn sanitize(&mut self) {
+        match self {
+            Self::Scalar {
+                stretch_min,
+                stretch_max,
+                ..
+            } => {
+                *stretch_min = stretch_min.filter(|v| v.is_finite());
+                *stretch_max = stretch_max.filter(|v| v.is_finite());
+            }
+            Self::Rgb {
+                rgb_min,
+                rgb_max,
+                rgb_gamma,
+            } => {
+                if let Some(lo) = rgb_min
+                    && !lo.iter().all(|v| v.is_finite())
+                {
+                    *rgb_min = None;
+                }
+                if let Some(hi) = rgb_max
+                    && !hi.iter().all(|v| v.is_finite())
+                {
+                    *rgb_max = None;
+                }
+                *rgb_gamma = rgb_gamma.map(clamp_rgb_gamma);
+            }
+        }
+    }
+}
+
+/// Sparse persisted style descriptor for [`BandMathStyle`]: resolves built-in
+/// recipes & QA schemas by ID (`"sentinel2_scl"`, `"landsat_qa_pixel"`), omits
+/// derived `default_*_range` bounds, and separates scalar vs RGB display
+/// overrides via [`BandMathDisplaySpec`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BandMathStyleSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recipe_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
-    pub(crate) mode: BandMathMode,
-    pub(crate) recipe_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<BandMathMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recipe_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_unit: Option<String>,
-    #[serde(default)]
-    pub(crate) requires_vertical_metres: bool,
-    #[serde(deserialize_with = "deserialize_band_math_colormap")]
-    pub(crate) colormap: ColormapId,
-    pub(crate) invert_colormap: bool,
-    pub(crate) stretch_min: f64,
-    pub(crate) stretch_max: f64,
-    #[serde(deserialize_with = "deserialize_default_scalar_range")]
-    pub(crate) default_scalar_range: (f64, f64),
-    pub(crate) rgb_min: [f64; 3],
-    pub(crate) rgb_max: [f64; 3],
-    pub(crate) default_rgb_range: ([f64; 3], [f64; 3]),
-    pub(crate) rgb_gamma: f32,
-    #[serde(
-        default = "QaMaskSchema::sentinel2_scl",
-        deserialize_with = "deserialize_qa_schema"
-    )]
-    pub(crate) qa_schema: QaMaskSchema,
-    pub(crate) qa_mask_enabled: bool,
-    pub(crate) qa_mask_bits: u32,
-    #[serde(default = "default_qa_dilation_px")]
-    pub(crate) qa_dilation_px: u8,
-}
-
-impl Default for BandMathStyleSpec {
-    fn default() -> Self {
-        Self {
-            recipe_id: Some("ndvi".to_owned()),
-            mode: BandMathMode::default(),
-            recipe_label: "NDVI".to_owned(),
-            output_unit: None,
-            requires_vertical_metres: false,
-            colormap: ColormapId::RdYlGn,
-            invert_colormap: false,
-            stretch_min: -0.2,
-            stretch_max: 0.9,
-            default_scalar_range: (-0.2, 0.9),
-            rgb_min: [0.0; 3],
-            rgb_max: [0.35; 3],
-            default_rgb_range: ([0.0; 3], [0.35; 3]),
-            rgb_gamma: 1.0,
-            qa_schema: QaMaskSchema::sentinel2_scl(),
-            qa_mask_enabled: false,
-            qa_mask_bits: 0,
-            qa_dilation_px: DEFAULT_QA_DILATION_PX,
-        }
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requires_vertical_metres: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display: Option<BandMathDisplaySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qa_schema_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qa_mask_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qa_mask_bits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) qa_dilation_px: Option<u8>,
 }
 
 fn resolve_band_math_output_units_str(
@@ -156,38 +181,137 @@ fn resolve_band_math_output_units_str(
         .flatten()
 }
 
+fn recipe_mode(recipe: &ProductRecipe) -> BandMathMode {
+    match &recipe.kind {
+        RecipeKind::Scalar {
+            expr, diff_sign, ..
+        } => BandMathMode::scalar(expr.clone(), *diff_sign),
+        RecipeKind::Rgb { .. } => BandMathMode::Rgb,
+    }
+}
+
 impl BandMathStyleSpec {
-    /// Normalize non-finite numeric fields, trim string fields, and populate
-    /// missing `recipe_label` from the recipe registry or formula.
+    /// Resolve the active [`QaMaskSchema`] from [`Self::qa_schema_id`] (falling
+    /// back to Sentinel-2 SCL when omitted or unknown).
+    pub(crate) fn qa_schema(&self) -> QaMaskSchema {
+        self.qa_schema_id
+            .as_deref()
+            .and_then(QaMaskSchema::by_id)
+            .unwrap_or_else(QaMaskSchema::sentinel2_scl)
+    }
+
+    /// Resolve the effective [`BandMathMode`] from explicit [`Self::mode`] or
+    /// the built-in [`ProductRecipe`] referenced by [`Self::recipe_id`].
+    pub(crate) fn resolved_mode(&self) -> BandMathMode {
+        if let Some(mode) = &self.mode {
+            return mode.clone();
+        }
+        if let Some(rid) = self.recipe_id.as_deref()
+            && let Some(recipe) = find_product_recipe(rid)
+        {
+            return recipe_mode(&recipe);
+        }
+        BandMathMode::default()
+    }
+
+    /// Resolve the effective short display label for this style.
+    pub(crate) fn resolved_recipe_label(&self) -> String {
+        if let Some(label) = self
+            .recipe_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return label.to_owned();
+        }
+        if let Some(rid) = self.recipe_id.as_deref()
+            && let Some(recipe) = find_product_recipe(rid)
+        {
+            return recipe.short_label;
+        }
+        match self.resolved_mode() {
+            BandMathMode::Scalar { expr, .. } => expr.format_expr(),
+            BandMathMode::Rgb => "RGB Composite".to_owned(),
+        }
+    }
+
+    /// Resolve the effective explicit output unit (from override or built-in recipe).
+    pub(crate) fn resolved_output_unit(&self) -> Option<String> {
+        if let Some(unit) = self.output_unit.as_deref() {
+            return Some(unit.to_owned());
+        }
+        let recipe = self.recipe_id.as_deref().and_then(find_product_recipe)?;
+        match recipe.kind {
+            RecipeKind::Scalar { output_unit, .. } => output_unit,
+            RecipeKind::Rgb { .. } => None,
+        }
+    }
+
+    /// Resolve whether inputs must be converted to vertical metres.
+    pub(crate) fn resolved_requires_vertical_metres(&self) -> bool {
+        if let Some(v) = self.requires_vertical_metres {
+            return v;
+        }
+        let Some(recipe) = self.recipe_id.as_deref().and_then(find_product_recipe) else {
+            return false;
+        };
+        match recipe.kind {
+            RecipeKind::Scalar {
+                requires_vertical_metres,
+                ..
+            } => requires_vertical_metres,
+            RecipeKind::Rgb { .. } => false,
+        }
+    }
+
+    /// Resolve whether QA cloud masking is enabled when a QA asset is present.
+    pub(crate) fn resolved_qa_mask_enabled(&self) -> bool {
+        if let Some(enabled) = self.qa_mask_enabled {
+            return enabled;
+        }
+        self.recipe_id
+            .as_deref()
+            .and_then(find_product_recipe)
+            .is_none_or(|r| r.use_qa_mask)
+    }
+
+    /// Resolve the effective QA bitmask against [`Self::qa_schema`].
+    pub(crate) fn resolved_qa_mask_bits(&self) -> u32 {
+        if let Some(bits) = self.qa_mask_bits {
+            return bits;
+        }
+        let schema = self.qa_schema();
+        self.recipe_id
+            .as_deref()
+            .and_then(find_product_recipe)
+            .map_or_else(
+                || schema.default_masked_bits(),
+                |r| r.default_qa_mask_bits(&schema),
+            )
+    }
+
+    /// Resolve the effective active QA bitmask (`Some(bits)` only when QA
+    /// masking is enabled and `bits != 0`).
+    pub(crate) fn active_qa_mask_bits(&self) -> Option<u32> {
+        let bits = self.resolved_qa_mask_bits();
+        (self.resolved_qa_mask_enabled() && bits != 0).then_some(bits)
+    }
+
+    /// Resolve the clamped QA dilation radius in pixels.
+    pub(crate) fn resolved_qa_dilation_px(&self) -> u8 {
+        self.qa_dilation_px
+            .map_or(DEFAULT_QA_DILATION_PX, clamp_qa_dilation_px)
+    }
+
+    /// Normalize non-finite numeric fields and trim optional strings.
     pub(crate) fn sanitize(&mut self) {
-        let defaults = Self::default();
-        if !self.stretch_min.is_finite() {
-            self.stretch_min = defaults.stretch_min;
-        }
-        if !self.stretch_max.is_finite() {
-            self.stretch_max = defaults.stretch_max;
-        }
-        if !self.default_scalar_range.0.is_finite() || !self.default_scalar_range.1.is_finite() {
-            self.default_scalar_range = (self.stretch_min, self.stretch_max);
-        }
-        for i in 0..3 {
-            if !self.rgb_min[i].is_finite() {
-                self.rgb_min[i] = defaults.rgb_min[i];
-            }
-            if !self.rgb_max[i].is_finite() {
-                self.rgb_max[i] = defaults.rgb_max[i];
-            }
-            if !self.default_rgb_range.0[i].is_finite() {
-                self.default_rgb_range.0[i] = defaults.default_rgb_range.0[i];
-            }
-            if !self.default_rgb_range.1[i].is_finite() {
-                self.default_rgb_range.1[i] = defaults.default_rgb_range.1[i];
-            }
-        }
-        self.rgb_gamma = clamp_rgb_gamma(self.rgb_gamma);
-        self.qa_dilation_px = clamp_qa_dilation_px(self.qa_dilation_px);
         self.recipe_id = self
             .recipe_id
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.recipe_label = self
+            .recipe_label
             .take()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
@@ -196,26 +320,31 @@ impl BandMathStyleSpec {
             .take()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        if self.recipe_label.trim().is_empty() {
-            self.recipe_label = self
-                .recipe_id
-                .as_deref()
-                .and_then(find_product_recipe)
-                .map(|r| r.short_label)
-                .unwrap_or_else(|| match &self.mode {
-                    BandMathMode::Scalar { expr, .. } => expr.format_expr(),
-                    BandMathMode::Rgb => "RGB Composite".to_owned(),
-                });
+        self.qa_schema_id = self
+            .qa_schema_id
+            .take()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "sentinel2_scl" && QaMaskSchema::by_id(s).is_some());
+        if let Some(display) = &mut self.display {
+            display.sanitize();
+            if display.is_empty() {
+                self.display = None;
+            }
         }
+        self.qa_dilation_px = self
+            .qa_dilation_px
+            .map(clamp_qa_dilation_px)
+            .filter(|&px| px != DEFAULT_QA_DILATION_PX);
     }
 
     /// Resolve the canonical output physical unit string from an optional
     /// reference band's native unit (matching [`BandMathStyle::resolve_output_units_str`]).
     pub(super) fn resolve_output_units_str(&self, ref_band_units: Option<&str>) -> Option<String> {
+        let output_unit = self.resolved_output_unit();
         resolve_band_math_output_units_str(
-            self.output_unit.as_deref(),
-            self.requires_vertical_metres,
-            self.mode.preserves_band_units(),
+            output_unit.as_deref(),
+            self.resolved_requires_vertical_metres(),
+            self.resolved_mode().preserves_band_units(),
             ref_band_units,
         )
     }
@@ -413,93 +542,209 @@ impl BandMathStyle {
         }
     }
 
-    /// Reconstruct a live [`BandMathStyle`] from a saved [`BandMathStyleSpec`],
-    /// sanitizing non-finite or inverted ranges while preserving valid values.
+    /// Reconstruct a live [`BandMathStyle`] from a saved sparse
+    /// [`BandMathStyleSpec`], deriving `default_scalar_range` /
+    /// `default_rgb_range` from the active [`ProductRecipe`] or mode defaults.
     pub(super) fn from_spec(spec: &BandMathStyleSpec, has_qa: bool) -> Self {
+        let qa_schema = spec.qa_schema();
         let mut style = if let Some(rid) = spec.recipe_id.as_deref()
             && let Some(recipe) = find_product_recipe(rid)
         {
-            Self::from_recipe(&recipe, Some(spec.qa_schema.clone()), has_qa)
+            Self::from_recipe(&recipe, Some(qa_schema.clone()), has_qa)
         } else {
             Self::for_custom(
-                spec.mode.clone(),
-                spec.recipe_label.clone(),
-                Some(spec.qa_schema.clone()),
+                spec.resolved_mode(),
+                spec.resolved_recipe_label(),
+                Some(qa_schema.clone()),
                 has_qa,
                 None,
             )
         };
         style.recipe_id = spec.recipe_id.clone();
-        style.mode = spec.mode.clone();
-        style.compiled_expr = style.mode.compile_scalar();
-        if !spec.recipe_label.trim().is_empty() {
-            style.recipe_label = spec.recipe_label.trim().to_owned();
+        if let Some(mode) = &spec.mode {
+            style.mode = mode.clone();
+            style.compiled_expr = style.mode.compile_scalar();
         }
-        style.output_unit = spec.output_unit.clone();
-        style.requires_vertical_metres = spec.requires_vertical_metres;
-        style.colormap = spec.colormap;
-        style.invert_colormap = spec.invert_colormap;
-        if spec.default_scalar_range.0.is_finite()
-            && spec.default_scalar_range.1.is_finite()
-            && spec.default_scalar_range.1 > spec.default_scalar_range.0
+        if let Some(label) = spec
+            .recipe_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            style.default_scalar_range = spec.default_scalar_range;
+            style.recipe_label = label.to_owned();
         }
-        if spec.stretch_min.is_finite()
-            && spec.stretch_max.is_finite()
-            && spec.stretch_max > spec.stretch_min
-        {
-            style.stretch_min = spec.stretch_min;
-            style.stretch_max = spec.stretch_max;
+        if let Some(unit) = &spec.output_unit {
+            style.output_unit = Some(unit.clone());
         }
-        if spec.rgb_min.iter().all(|v| v.is_finite())
-            && spec.rgb_max.iter().all(|v| v.is_finite())
-            && (0..3).all(|i| spec.rgb_max[i] > spec.rgb_min[i])
-        {
-            style.rgb_min = spec.rgb_min;
-            style.rgb_max = spec.rgb_max;
+        if let Some(req_vm) = spec.requires_vertical_metres {
+            style.requires_vertical_metres = req_vm;
         }
-        if spec.default_rgb_range.0.iter().all(|v| v.is_finite())
-            && spec.default_rgb_range.1.iter().all(|v| v.is_finite())
-            && (0..3).all(|i| spec.default_rgb_range.1[i] > spec.default_rgb_range.0[i])
-        {
-            style.default_rgb_range = spec.default_rgb_range;
+        match &spec.display {
+            Some(BandMathDisplaySpec::Scalar {
+                colormap,
+                invert_colormap,
+                stretch_min,
+                stretch_max,
+            }) => {
+                if let Some(cm) = *colormap {
+                    style.colormap = cm;
+                }
+                style.invert_colormap = *invert_colormap;
+                let lo = stretch_min.unwrap_or(style.stretch_min);
+                let hi = stretch_max.unwrap_or(style.stretch_max);
+                if lo.is_finite() && hi.is_finite() && hi > lo {
+                    style.stretch_min = lo;
+                    style.stretch_max = hi;
+                }
+            }
+            Some(BandMathDisplaySpec::Rgb {
+                rgb_min,
+                rgb_max,
+                rgb_gamma,
+            }) => {
+                let lo = rgb_min.unwrap_or(style.rgb_min);
+                let hi = rgb_max.unwrap_or(style.rgb_max);
+                if lo.iter().all(|v| v.is_finite())
+                    && hi.iter().all(|v| v.is_finite())
+                    && (0..3).all(|i| hi[i] > lo[i])
+                {
+                    style.rgb_min = lo;
+                    style.rgb_max = hi;
+                }
+                if let Some(gamma) = *rgb_gamma
+                    && gamma.is_finite()
+                    && gamma > 0.0
+                {
+                    style.rgb_gamma = clamp_rgb_gamma(gamma);
+                }
+            }
+            None => {}
         }
-        if spec.rgb_gamma.is_finite() && spec.rgb_gamma > 0.0 {
-            style.rgb_gamma = clamp_rgb_gamma(spec.rgb_gamma);
+        style.qa_schema = qa_schema;
+        if let Some(enabled) = spec.qa_mask_enabled {
+            style.qa_mask_enabled = has_qa && enabled;
         }
-        style.qa_schema = spec.qa_schema.clone();
-        style.qa_mask_enabled = has_qa && spec.qa_mask_enabled;
-        style.qa_mask_bits = spec.qa_mask_bits;
-        style.qa_dilation_px = clamp_qa_dilation_px(spec.qa_dilation_px);
+        if let Some(bits) = spec.qa_mask_bits {
+            style.qa_mask_bits = bits;
+        }
+        if let Some(dilation) = spec.qa_dilation_px {
+            style.qa_dilation_px = clamp_qa_dilation_px(dilation);
+        }
         style
     }
 
-    pub(super) fn to_spec(&self) -> BandMathStyleSpec {
+    /// Return `true` when every persisted style field matches the unmodified
+    /// defaults for `recipe_id` and `qa_schema` (so `CatalogMosaic` entries can
+    /// omit `style` completely).
+    pub(super) fn matches_recipe_defaults(
+        &self,
+        recipe_id: &str,
+        qa_schema: Option<QaMaskSchema>,
+        has_qa: bool,
+    ) -> bool {
+        let expected = Self::from_recipe_id(recipe_id, qa_schema, has_qa);
+        self.recipe_id == expected.recipe_id
+            && self.mode == expected.mode
+            && self.recipe_label == expected.recipe_label
+            && self.output_unit == expected.output_unit
+            && self.requires_vertical_metres == expected.requires_vertical_metres
+            && self.colormap == expected.colormap
+            && self.invert_colormap == expected.invert_colormap
+            && (self.stretch_min - expected.stretch_min).abs() <= 1e-12
+            && (self.stretch_max - expected.stretch_max).abs() <= 1e-12
+            && (0..3).all(|i| {
+                (self.rgb_min[i] - expected.rgb_min[i]).abs() <= 1e-12
+                    && (self.rgb_max[i] - expected.rgb_max[i]).abs() <= 1e-12
+            })
+            && (self.rgb_gamma - expected.rgb_gamma).abs() <= 1e-6
+            && self.qa_schema.id() == expected.qa_schema.id()
+            && self.qa_mask_enabled == expected.qa_mask_enabled
+            && self.qa_mask_bits == expected.qa_mask_bits
+            && self.qa_dilation_px == expected.qa_dilation_px
+    }
+
+    /// Serialize this style sparsely against the active built-in
+    /// [`ProductRecipe`] (or custom mode) defaults for `has_qa`, omitting
+    /// default fields and never emitting opposite-mode display fields or inline
+    /// [`QaMaskSchema`] definitions.
+    pub(super) fn to_spec(&self, has_qa: bool) -> BandMathStyleSpec {
+        let recipe = self.recipe_id.as_deref().and_then(find_product_recipe);
+        let baseline = match &recipe {
+            Some(r) => Self::from_recipe(r, Some(self.qa_schema.clone()), has_qa),
+            None => Self::for_custom(
+                self.mode.clone(),
+                "",
+                Some(self.qa_schema.clone()),
+                has_qa,
+                None,
+            ),
+        };
+        let mode = if recipe.is_some() && self.mode == baseline.mode {
+            None
+        } else {
+            Some(self.mode.clone())
+        };
+        let recipe_label = if recipe.is_some() && self.recipe_label == baseline.recipe_label {
+            None
+        } else {
+            let trimmed = self.recipe_label.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let output_unit = (self.output_unit != baseline.output_unit)
+            .then(|| self.output_unit.clone())
+            .flatten();
+        let requires_vertical_metres = (self.requires_vertical_metres
+            != baseline.requires_vertical_metres)
+            .then_some(self.requires_vertical_metres);
+        let display = if self.mode.is_scalar() {
+            let candidate = BandMathDisplaySpec::Scalar {
+                colormap: (self.colormap != baseline.colormap).then_some(self.colormap),
+                invert_colormap: self.invert_colormap,
+                stretch_min: ((self.stretch_min - baseline.stretch_min).abs() > 1e-12)
+                    .then_some(self.stretch_min),
+                stretch_max: ((self.stretch_max - baseline.stretch_max).abs() > 1e-12)
+                    .then_some(self.stretch_max),
+            };
+            (!candidate.is_empty()).then_some(candidate)
+        } else {
+            let candidate = BandMathDisplaySpec::Rgb {
+                rgb_min: ((0..3).any(|i| (self.rgb_min[i] - baseline.rgb_min[i]).abs() > 1e-12))
+                    .then_some(self.rgb_min),
+                rgb_max: ((0..3).any(|i| (self.rgb_max[i] - baseline.rgb_max[i]).abs() > 1e-12))
+                    .then_some(self.rgb_max),
+                rgb_gamma: ((self.rgb_gamma - baseline.rgb_gamma).abs() > 1e-6)
+                    .then_some(self.rgb_gamma),
+            };
+            (!candidate.is_empty()).then_some(candidate)
+        };
+        let qa_schema_id =
+            (self.qa_schema.id() != "sentinel2_scl").then(|| self.qa_schema.id().to_owned());
+        let qa_mask_enabled =
+            (self.qa_mask_enabled != baseline.qa_mask_enabled).then_some(self.qa_mask_enabled);
+        let qa_mask_bits =
+            (self.qa_mask_bits != baseline.qa_mask_bits).then_some(self.qa_mask_bits);
+        let qa_dilation_px =
+            (self.qa_dilation_px != DEFAULT_QA_DILATION_PX).then_some(self.qa_dilation_px);
         BandMathStyleSpec {
             recipe_id: self.recipe_id.clone(),
-            mode: self.mode.clone(),
-            recipe_label: self.recipe_label.clone(),
-            output_unit: self.output_unit.clone(),
-            requires_vertical_metres: self.requires_vertical_metres,
-            colormap: self.colormap,
-            invert_colormap: self.invert_colormap,
-            stretch_min: self.stretch_min,
-            stretch_max: self.stretch_max,
-            default_scalar_range: self.default_scalar_range,
-            rgb_min: self.rgb_min,
-            rgb_max: self.rgb_max,
-            default_rgb_range: self.default_rgb_range,
-            rgb_gamma: self.rgb_gamma,
-            qa_schema: self.qa_schema.clone(),
-            qa_mask_enabled: self.qa_mask_enabled,
-            qa_mask_bits: self.qa_mask_bits,
-            qa_dilation_px: self.qa_dilation_px,
+            mode,
+            recipe_label,
+            output_unit,
+            requires_vertical_metres,
+            display,
+            qa_schema_id,
+            qa_mask_enabled,
+            qa_mask_bits,
+            qa_dilation_px,
         }
     }
 
     pub(super) fn recipe_id(&self) -> Option<&str> {
         self.recipe_id.as_deref()
+    }
+
+    pub(super) const fn mode(&self) -> &BandMathMode {
+        &self.mode
     }
 
     pub(super) fn required_bands(&self) -> usize {
@@ -745,6 +990,17 @@ impl BandMathStyle {
         {
             self.rgb_min = min;
             self.rgb_max = max;
+            self.default_rgb_range = (min, max);
+        }
+    }
+
+    /// Restore the RGB stretch reset baseline (`default_rgb_range`) without
+    /// overwriting the active user-configured `rgb_min` / `rgb_max`.
+    pub(super) fn set_default_rgb_reset_range(&mut self, min: [f64; 3], max: [f64; 3]) {
+        if min.iter().all(|v| v.is_finite())
+            && max.iter().all(|v| v.is_finite())
+            && (0..3).all(|i| max[i] > min[i])
+        {
             self.default_rgb_range = (min, max);
         }
     }
@@ -1191,5 +1447,59 @@ mod tests {
         assert_eq!(rgb.rgb_min(), [0.0; 3]);
         assert_eq!(rgb.rgb_max(), [255.0; 3]);
         assert_eq!(rgb.rgb_gamma(), 1.0);
+    }
+
+    #[test]
+    fn custom_band_math_and_no_qa_recipe_round_trip_with_exact_has_qa_baseline() {
+        use veldmap_core::expr::BandExpr;
+
+        // 1. Custom BandExpr with has_qa = true and user-disabled QA mask:
+        //    to_spec(true) MUST persist `qa_mask_enabled = Some(false)` so
+        //    reloading with `has_qa = true` keeps QA disabled!
+        let expr = BandExpr::normalized_diff(0, 1);
+        let mut custom_off = BandMathStyle::for_custom(
+            BandMathMode::scalar(expr.clone(), DiffSign::PostMinusPre),
+            "Custom Index",
+            Some(QaMaskSchema::sentinel2_scl()),
+            true,
+            None,
+        );
+        assert!(custom_off.qa_mask_enabled());
+        assert!(custom_off.set_qa_mask_enabled(false));
+
+        let spec_off = custom_off.to_spec(true);
+        assert_eq!(spec_off.qa_mask_enabled, Some(false));
+        assert!(!spec_off.resolved_qa_mask_enabled());
+        let json_off = serde_json::to_string(&spec_off).expect("serialize custom off");
+        let decoded_off: BandMathStyleSpec =
+            serde_json::from_str(&json_off).expect("deserialize custom off");
+        let restored_off = BandMathStyle::from_spec(&decoded_off, true);
+        assert!(
+            !restored_off.qa_mask_enabled(),
+            "custom BandExpr with has_qa=true and qa_mask_enabled=false must stay disabled after round-trip"
+        );
+
+        // 2. Custom BandExpr with has_qa = true and untouched default QA enabled:
+        //    to_spec(true) omits `qa_mask_enabled` cleanly and reloads as enabled.
+        let custom_on = BandMathStyle::for_custom(
+            BandMathMode::scalar(expr, DiffSign::PostMinusPre),
+            "Custom Index",
+            Some(QaMaskSchema::sentinel2_scl()),
+            true,
+            None,
+        );
+        let spec_on = custom_on.to_spec(true);
+        assert_eq!(spec_on.qa_mask_enabled, None);
+        assert!(spec_on.resolved_qa_mask_enabled());
+        let restored_on = BandMathStyle::from_spec(&spec_on, true);
+        assert!(restored_on.qa_mask_enabled());
+
+        // 3. Built-in recipe without QA (`has_qa = false`) omits `qa_mask_enabled` cleanly.
+        let ndvi_no_qa = BandMathStyle::from_recipe_id("ndvi", None, false);
+        assert!(!ndvi_no_qa.qa_mask_enabled());
+        let spec_no_qa = ndvi_no_qa.to_spec(false);
+        assert_eq!(spec_no_qa.qa_mask_enabled, None);
+        let restored_no_qa = BandMathStyle::from_spec(&spec_no_qa, false);
+        assert!(!restored_no_qa.qa_mask_enabled());
     }
 }

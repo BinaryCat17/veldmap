@@ -234,7 +234,7 @@ impl SceneContent {
         match self {
             Self::Single(asset) => asset.meta().spec.format == PixelFormat::Rgba8UnormSrgb,
             Self::BandSet { bands, .. } => {
-                bands.len() >= 3 && band_math_style.is_some_and(|s| !s.is_scalar())
+                band_math_style.is_some_and(|s| bands.len() >= s.required_bands())
             }
         }
     }

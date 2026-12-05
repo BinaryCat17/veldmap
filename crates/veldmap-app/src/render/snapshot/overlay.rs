@@ -552,9 +552,25 @@ impl DrawTemporalDiffLayer {
     }
 }
 
-/// Source track backing a 0%-bleed-through dual-epoch RGB cross-fade layer.
+/// Source track backing a 0%-bleed-through dual-epoch cross-fade layer (scalar
+/// indices, physical RGB composites, or direct display rasters).
 #[derive(Clone, Debug)]
 pub enum DrawTemporalCrossFadeSource {
+    /// Scalar `BandMath` (`1..=4` `R32Float` input bands + colormap LUT +
+    /// optional tri-state `R8Uint` QA mask) cross-fade (`rgba_targets = 2`),
+    /// baking Epoch A into `rgba_views[0]` and Epoch B into `rgba_views[1]`
+    /// via `ScalarExprBake` and presenting via `scratch_present.wgsl` with QA
+    /// matte sentinel decoding.
+    BandMathScalar {
+        expr: Box<CompiledBandExpr>,
+        colormap: ColormapId,
+        invert_colormap: bool,
+        stretch_min: f32,
+        stretch_max: f32,
+        qa_mask: DrawQaMaskConfig,
+        epoch_a: Vec<DrawBandEpoch>,
+        epoch_b: Vec<DrawBandEpoch>,
+    },
     /// 3-band physical RGB `BandMath` cross-fade (`float_bands = 3`,
     /// `rgba_targets = 2`, optional tri-state `R8Uint` QA mask), baking Epoch A
     /// into `rgba_views[0]` and Epoch B into `rgba_views[1]` for unified
@@ -598,16 +614,17 @@ impl DrawDisplayMosaicLayer {
     }
 }
 
-/// Iterate active warp-mesh patch sets across both epochs of a 3-band
-/// `BandMathRgb` cross-fade source, skipping any scene lacking 3 bands.
-pub(in crate::render) fn active_rgb_cross_fade_patch_sets<'a>(
+/// Iterate active warp-mesh patch sets across both epochs of a `band_count`-band
+/// `BandMath` cross-fade source, skipping any scene lacking `band_count` bands.
+pub(in crate::render) fn active_band_cross_fade_patch_sets<'a>(
     epoch_a: &'a [DrawBandEpoch],
     epoch_b: &'a [DrawBandEpoch],
+    band_count: usize,
     qa_mask_enabled: bool,
 ) -> impl Iterator<Item = WarpPatchSetRef<'a>> {
-    active_epochs_patch_sets(epoch_a, 3, qa_mask_enabled).chain(active_epochs_patch_sets(
+    active_epochs_patch_sets(epoch_a, band_count, qa_mask_enabled).chain(active_epochs_patch_sets(
         epoch_b,
-        3,
+        band_count,
         qa_mask_enabled,
     ))
 }
@@ -727,6 +744,17 @@ impl DrawOverlayContent {
                 }
             }
             Self::TemporalCrossFade(cf) => match &cf.source {
+                DrawTemporalCrossFadeSource::BandMathScalar {
+                    expr,
+                    qa_mask,
+                    epoch_a,
+                    epoch_b,
+                    ..
+                } => {
+                    let n = expr.required_bands();
+                    visit_epochs(epoch_a, n, mrt_a, qa_mask.enabled, visit);
+                    visit_epochs(epoch_b, n, mrt_b, qa_mask.enabled, visit);
+                }
                 DrawTemporalCrossFadeSource::BandMathRgb {
                     qa_mask,
                     epoch_a,
@@ -808,6 +836,25 @@ impl DrawOverlayContent {
                 )
             }
             Self::TemporalCrossFade(cf) => match &cf.source {
+                DrawTemporalCrossFadeSource::BandMathScalar {
+                    expr,
+                    qa_mask,
+                    epoch_a,
+                    epoch_b,
+                    ..
+                } => {
+                    let n = expr.required_bands();
+                    let ready_a = epoch_a.iter().filter(|e| e.has_bands(n)).count();
+                    let ready_b = epoch_b.iter().filter(|e| e.has_bands(n)).count();
+                    if ready_a == 0 && ready_b == 0 {
+                        return ScratchDemand::NONE;
+                    }
+                    let needs_u8_mask = epoch_a
+                        .iter()
+                        .chain(epoch_b.iter())
+                        .any(|e| e.has_bands(n) && e.has_active_qa(qa_mask.enabled));
+                    ScratchDemand::band_math_cross_fade(n, needs_u8_mask)
+                }
                 DrawTemporalCrossFadeSource::BandMathRgb {
                     qa_mask,
                     epoch_a,
@@ -823,7 +870,7 @@ impl DrawOverlayContent {
                         .iter()
                         .chain(epoch_b.iter())
                         .any(|e| e.has_bands(3) && e.has_active_qa(qa_mask.enabled));
-                    ScratchDemand::band_math_rgb_cross_fade(needs_u8_mask)
+                    ScratchDemand::band_math_cross_fade(3, needs_u8_mask)
                 }
                 DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
                     if epoch_a.iter().all(WarpPatchSet::is_empty)

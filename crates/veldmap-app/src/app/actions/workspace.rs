@@ -255,12 +255,17 @@ impl VeldmapApp {
 
     pub(in crate::app) fn apply_top_bar_actions(
         &mut self,
+        ctx: &eframe::egui::Context,
         actions: Vec<TopBarAction>,
         frame: &eframe::Frame,
     ) -> bool {
         let mut needs_repaint = false;
         for action in actions {
             match action {
+                TopBarAction::NewWorkspace => {
+                    self.request_new_workspace();
+                    needs_repaint = true;
+                }
                 TopBarAction::Workspace(cmd) => {
                     needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
@@ -292,6 +297,10 @@ impl VeldmapApp {
                 TopBarAction::OpenExportPngModal => {
                     let caption = self.default_export_caption();
                     self.png_export.open_modal(caption);
+                    needs_repaint = true;
+                }
+                TopBarAction::Quit => {
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
                     needs_repaint = true;
                 }
                 TopBarAction::ToggleLayersPanel => {

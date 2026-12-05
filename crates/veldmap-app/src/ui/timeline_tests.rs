@@ -442,11 +442,11 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
         ));
         assert!(output_contains_text(
             &cmp_settled.output.shapes,
-            "A: 2024-07-05"
+            "A (Left): 2024-07-05"
         ));
         assert!(output_contains_text(
             &cmp_settled.output.shapes,
-            "B: 2024-07-15"
+            "B (Right): 2024-07-15"
         ));
         assert!(!output_contains_text(&cmp_settled.output.shapes, "Swipe"));
         assert!(!output_contains_text(&cmp_settled.output.shapes, "Fade"));
@@ -761,7 +761,7 @@ fn timeline_pre_post_focus_updates_date_pill_emits_epoch_a_and_clouds_popover_st
     let mut state = TimelineState::default();
 
     // 1. Focus Epoch A -> Row 1 date pill immediately shows `A: 2024-07-05 ▾` (NOT Epoch B!).
-    let _ = harness.click_text("A: 2024-07-05", |ui| {
+    let _ = harness.click_text("A (Left): 2024-07-05", |ui| {
         let _ = show_timeline(
             ui.ctx(),
             vp_rect,

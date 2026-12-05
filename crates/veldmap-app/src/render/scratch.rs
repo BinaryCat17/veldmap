@@ -107,12 +107,20 @@ impl ScratchDemand {
         }
     }
 
-    /// Dual-epoch 3-band `BandMathRgb` cross-fade scratch demand (always bakes
-    /// Epoch A → `rgba_views[0]` and Epoch B → `rgba_views[1]` and presents via
-    /// `scratch_present.wgsl`).
-    pub(crate) const fn band_math_rgb_cross_fade(needs_u8_mask: bool) -> Self {
+    /// Dual-epoch Band Math cross-fade scratch demand (`1..=4` `R32Float` input
+    /// bands for scalar or 3-band RGB, optional tri-state `R8Uint` mask, and
+    /// `2` `Rgba8UnormSrgb` targets baking Epoch A → `rgba_views[0]` and
+    /// Epoch B → `rgba_views[1]` for unified `scratch_present.wgsl` compositing).
+    pub(crate) const fn band_math_cross_fade(required_bands: usize, needs_u8_mask: bool) -> Self {
+        let fb = if required_bands < 1 {
+            1
+        } else if required_bands > 4 {
+            4
+        } else {
+            required_bands
+        };
         Self {
-            float_bands: 3,
+            float_bands: fb,
             needs_u8_mask,
             needs_epoch_a_qa_matte: false,
             rgba_targets: 2,

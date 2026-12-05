@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::domain::find_product_recipe;
-use veldmap_storage::wire::{deserialize_lossy_opt, deserialize_lossy_tagged_default};
 
 use crate::{clamp_opacity, clamp_unit_ratio};
 
@@ -16,7 +15,7 @@ use super::super::style::LayerStyleSpec;
 use super::super::timeline::TimelineCompareMode;
 use super::band_math::SavedBandAssetSource;
 use super::remote::SavedRemoteAssetRef;
-use super::{SavedDiffStyle, default_one_f32, default_true};
+use super::{SavedDiffStyle, default_one_f32, default_true, is_default_opacity, is_true};
 
 /// Saved epoch source inside [`SavedTimelineEpoch`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,11 +23,7 @@ use super::{SavedDiffStyle, default_one_f32, default_true};
 pub(crate) enum SavedTimelineEpochSource {
     LocalSingle {
         path: PathBuf,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_lossy_opt"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         crs_override: Option<CrsOverride>,
     },
     RemoteSingle {
@@ -96,9 +91,12 @@ pub(crate) struct SavedTimelineEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     pub(crate) title: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
+    )]
     pub(crate) opacity: f32,
     pub(crate) epochs: Vec<SavedTimelineEpoch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +107,7 @@ pub(crate) struct SavedTimelineEntry {
     pub(crate) single_style: Option<LayerStyleSpec>,
     #[serde(default)]
     pub(crate) active_idx: usize,
-    #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
+    #[serde(default)]
     pub(crate) compare: TimelineCompareMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_cloud_cover: Option<f32>,
@@ -182,7 +180,7 @@ impl SavedTimelineEntry {
         let required_bm_bands = self
             .band_math_style
             .as_ref()
-            .map(|s| s.mode.required_bands())
+            .map(|s| s.resolved_mode().required_bands())
             .or_else(|| {
                 self.recipe_id
                     .as_deref()

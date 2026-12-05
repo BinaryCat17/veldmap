@@ -134,15 +134,15 @@ fn finish_single_epoch_draw<'layers>(
     }
 }
 
-struct TimelineDrawPair<'layers> {
-    layer_id: u64,
-    opacity: f32,
-    single_style: Option<&'layers LayerStyle>,
-    bm_style: Option<&'layers BandMathStyle>,
-    ref_content: &'layers SceneContent,
-    ref_plan: PreparedEpochPlan,
-    active_content: &'layers SceneContent,
-    active_plan: PreparedEpochPlan,
+pub(super) struct TimelineDrawPair<'layers> {
+    pub(super) layer_id: u64,
+    pub(super) opacity: f32,
+    pub(super) single_style: Option<&'layers LayerStyle>,
+    pub(super) bm_style: Option<&'layers BandMathStyle>,
+    pub(super) ref_content: &'layers SceneContent,
+    pub(super) ref_plan: PreparedEpochPlan,
+    pub(super) active_content: &'layers SceneContent,
+    pub(super) active_plan: PreparedEpochPlan,
 }
 
 fn finish_timeline_scalar_diff<'layers>(
@@ -291,7 +291,7 @@ fn finish_timeline_scalar_diff<'layers>(
     }
 }
 
-fn finish_timeline_cross_fade<'layers>(
+pub(super) fn finish_timeline_cross_fade<'layers>(
     pair: TimelineDrawPair<'layers>,
     blend_t: f32,
     ctx: &mut LayerFrameCtx<'_, 'layers>,
@@ -344,25 +344,50 @@ fn finish_timeline_cross_fade<'layers>(
                 qa_b,
                 ctx,
             );
-            let rgb_input_is_srgb =
-                band_source_is_srgb_u8(BandEpochSource::Assets(bands_b_assets), style)
-                    && band_source_is_srgb_u8(BandEpochSource::Assets(bands_a_assets), style);
-            (ready_a || ready_b).then(|| DrawOverlayLayer {
+            let srgb_a = band_source_is_srgb_u8(BandEpochSource::Assets(bands_a_assets), style);
+            let srgb_b = band_source_is_srgb_u8(BandEpochSource::Assets(bands_b_assets), style);
+            match (ready_a, ready_b) {
+                (false, false) => return None,
+                (false, true) => {
+                    return Some(build_band_math_draw_layer(
+                        layer_id, opacity, style, srgb_b, epoch_b,
+                    ));
+                }
+                (true, false) => {
+                    return Some(build_band_math_draw_layer(
+                        layer_id, opacity, style, srgb_a, epoch_a,
+                    ));
+                }
+                (true, true) => {}
+            }
+            let source = if style.is_scalar() {
+                let expr = style.compiled_expr()?;
+                DrawTemporalCrossFadeSource::BandMathScalar {
+                    expr: Box::new(expr),
+                    colormap: style.colormap(),
+                    invert_colormap: style.invert_colormap(),
+                    stretch_min: style.stretch_min() as f32,
+                    stretch_max: style.stretch_max() as f32,
+                    qa_mask: style.draw_qa_mask(),
+                    epoch_a: vec![epoch_a],
+                    epoch_b: vec![epoch_b],
+                }
+            } else {
+                DrawTemporalCrossFadeSource::BandMathRgb {
+                    rgb_min: style.rgb_min().map(|v| v as f32),
+                    rgb_max: style.rgb_max().map(|v| v as f32),
+                    rgb_gamma: style.rgb_gamma(),
+                    rgb_input_is_srgb: srgb_b && srgb_a,
+                    qa_mask: style.draw_qa_mask(),
+                    epoch_a: vec![epoch_a],
+                    epoch_b: vec![epoch_b],
+                }
+            };
+            Some(DrawOverlayLayer {
                 layer_id,
                 opacity,
                 content: DrawOverlayContent::TemporalCrossFade(Box::new(
-                    DrawTemporalCrossFadeLayer {
-                        blend_t,
-                        source: DrawTemporalCrossFadeSource::BandMathRgb {
-                            rgb_min: style.rgb_min().map(|v| v as f32),
-                            rgb_max: style.rgb_max().map(|v| v as f32),
-                            rgb_gamma: style.rgb_gamma(),
-                            rgb_input_is_srgb,
-                            qa_mask: style.draw_qa_mask(),
-                            epoch_a: vec![epoch_a],
-                            epoch_b: vec![epoch_b],
-                        },
-                    },
+                    DrawTemporalCrossFadeLayer { blend_t, source },
                 )),
             })
         }
@@ -374,19 +399,28 @@ fn finish_timeline_cross_fade<'layers>(
         ) if can_fade => {
             let epoch_a = finish_single_asset(asset_a, plan_a, ctx);
             let epoch_b = finish_single_asset(asset_b, plan_b, ctx);
-            (!epoch_a.is_empty() || !epoch_b.is_empty()).then(|| DrawOverlayLayer {
-                layer_id,
-                opacity,
-                content: DrawOverlayContent::TemporalCrossFade(Box::new(
-                    DrawTemporalCrossFadeLayer {
-                        blend_t,
-                        source: DrawTemporalCrossFadeSource::DirectDisplay {
-                            epoch_a: vec![epoch_a],
-                            epoch_b: vec![epoch_b],
+            match (epoch_a.is_empty(), epoch_b.is_empty()) {
+                (true, true) => None,
+                (true, false) => {
+                    build_direct_draw_layer(layer_id, opacity, asset_b, single_style?, epoch_b)
+                }
+                (false, true) => {
+                    build_direct_draw_layer(layer_id, opacity, asset_a, single_style?, epoch_a)
+                }
+                (false, false) => Some(DrawOverlayLayer {
+                    layer_id,
+                    opacity,
+                    content: DrawOverlayContent::TemporalCrossFade(Box::new(
+                        DrawTemporalCrossFadeLayer {
+                            blend_t,
+                            source: DrawTemporalCrossFadeSource::DirectDisplay {
+                                epoch_a: vec![epoch_a],
+                                epoch_b: vec![epoch_b],
+                            },
                         },
-                    },
-                )),
-            })
+                    )),
+                }),
+            }
         }
         (_, _, active_c, active_p) => finish_single_epoch_draw(
             layer_id,

@@ -62,10 +62,13 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
                     } else {
                         egui::Color32::TRANSPARENT
                     };
+                    // Keep an identical 1 pt stroke width on inactive tabs
+                    // (transparent) so switching active segments never shifts
+                    // neighboring button rects by 2 pt.
                     let stroke = if active {
                         egui::Stroke::new(1.0, theme::ACTIVE_BORDER)
                     } else {
-                        egui::Stroke::NONE
+                        egui::Stroke::new(1.0, egui::Color32::TRANSPARENT)
                     };
                     let text_color = if active {
                         theme::TEXT_PRIMARY

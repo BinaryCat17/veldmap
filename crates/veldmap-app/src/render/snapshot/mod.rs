@@ -21,7 +21,7 @@ pub use overlay::{
     DrawTemporalEpochSwipeLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams,
     WarpPatchSet,
 };
-pub(super) use overlay::{OverlayPatchSet, WarpPatchSetRef, active_rgb_cross_fade_patch_sets};
+pub(super) use overlay::{OverlayPatchSet, WarpPatchSetRef, active_band_cross_fade_patch_sets};
 
 /// Strategy resolving the finest cached GPU carrier tile and composed UV
 /// sub-rectangle for a visible quadtree texture tile.

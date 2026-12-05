@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::tile::BandKey;
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::colormap::ColormapId;
 
@@ -39,6 +38,14 @@ pub(crate) fn default_true() -> bool {
 
 pub(crate) fn default_one_f32() -> f32 {
     1.0
+}
+
+pub(crate) fn is_true(v: &bool) -> bool {
+    *v
+}
+
+pub(crate) fn is_default_opacity(v: &f32) -> bool {
+    (*v - 1.0).abs() <= 1e-6
 }
 
 fn default_diff_min() -> f64 {
@@ -106,7 +113,7 @@ impl BandKeyWire {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedDiffStyle {
-    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diff_colormap: Option<ColormapId>,
     #[serde(default)]
     pub(crate) diff_invert_colormap: bool,
@@ -400,7 +407,7 @@ impl OverlayLayer {
                         })
                         .collect(),
                     qa: bm.qa.as_ref().map(RasterAsset::to_saved_band_asset),
-                    style: bm.style.to_spec(),
+                    style: bm.style.to_spec(bm.qa.is_some()),
                 })))
             }
             LayerKind::Timeline(tl) => {
@@ -411,21 +418,28 @@ impl OverlayLayer {
                 self.is_visible(),
                 self.opacity(),
             ))),
-            LayerKind::CatalogMosaic(cm) => Some(SavedLayerEntry::CatalogMosaic(Box::new(
-                SavedCatalogMosaicEntry {
-                    id: None,
-                    title: self.name().to_owned(),
-                    sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
-                    lens: Some(cm.lens().clone()),
-                    visible: self.is_visible(),
-                    opacity: self.opacity(),
-                    max_cloud_cover: cm.max_cloud_cover(),
-                    compare: Some(cm.compare()),
-                    style: Some(cm.band_math_style().to_spec()),
-                    qa_snow_user_overridden: Some(cm.qa_snow_user_overridden()),
-                    diff: SavedDiffStyle::from_domain(cm.diff_style()),
-                },
-            ))),
+            LayerKind::CatalogMosaic(cm) => {
+                let lens = cm.lens().clone();
+                let compare = cm.compare();
+                Some(SavedLayerEntry::CatalogMosaic(Box::new(
+                    SavedCatalogMosaicEntry {
+                        id: None,
+                        title: self.name().to_owned(),
+                        sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
+                        lens: (lens != super::mosaic::CatalogMosaicLens::TrueColor).then_some(lens),
+                        visible: self.is_visible(),
+                        opacity: self.opacity(),
+                        max_cloud_cover: cm.max_cloud_cover(),
+                        compare: (compare != super::mosaic::CatalogMosaicCompareMode::Single)
+                            .then_some(compare),
+                        style: (!cm.is_style_default())
+                            .then(|| cm.band_math_style().to_spec(cm.has_qa_support())),
+                        qa_snow_user_overridden: cm.qa_snow_user_overridden().then_some(true),
+                        diff: (!cm.is_diff_default())
+                            .then(|| SavedDiffStyle::from_domain(cm.diff_style())),
+                    },
+                )))
+            }
         }
     }
 }

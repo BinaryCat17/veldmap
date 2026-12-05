@@ -20,12 +20,11 @@ use super::settings::AppSettings;
 struct PersistenceFaultInner {
     settings: Option<String>,
     session: Option<String>,
-    schema_warnings: Vec<String>,
 }
 
 /// Lock-free fast-path tracker for `settings.json` / `session.json`
-/// persistence failures and newer-schema read-only warnings, kept separate from
-/// [`DiskCacheStatus::notice`] so opening the Settings window never clears them.
+/// persistence failures, kept separate from [`DiskCacheStatus::notice`] so
+/// opening the Settings window never clears them.
 #[derive(Default)]
 pub(super) struct PersistenceFaults {
     has_fault: AtomicBool,
@@ -34,7 +33,7 @@ pub(super) struct PersistenceFaults {
 
 impl PersistenceFaults {
     fn has_any(inner: &PersistenceFaultInner) -> bool {
-        inner.settings.is_some() || inner.session.is_some() || !inner.schema_warnings.is_empty()
+        inner.settings.is_some() || inner.session.is_some()
     }
 
     fn update_slot(
@@ -53,12 +52,6 @@ impl PersistenceFaults {
         true
     }
 
-    pub(super) fn add_schema_warning(&self, warning: String) {
-        let mut guard = lock_unpoisoned(&self.inner);
-        guard.schema_warnings.push(warning);
-        self.has_fault.store(true, Ordering::Release);
-    }
-
     pub(super) fn set_settings_result(&self, err: Option<String>) -> bool {
         self.update_slot(err, |inner| &mut inner.settings)
     }
@@ -72,10 +65,6 @@ impl PersistenceFaults {
             return None;
         }
         let guard = lock_unpoisoned(&self.inner);
-        let mut messages = Vec::new();
-        for warn in &guard.schema_warnings {
-            messages.push(warn.clone());
-        }
         let mut save_parts = Vec::with_capacity(2);
         if let Some(s) = &guard.settings {
             save_parts.push(format!("settings ({s})"));
@@ -84,15 +73,10 @@ impl PersistenceFaults {
             save_parts.push(format!("session ({sess})"));
         }
         match save_parts.as_slice() {
-            [] => {}
-            [a] => messages.push(format!("Failed to save {a}")),
-            [a, b] => messages.push(format!("Failed to save {a} and {b}")),
+            [] => None,
+            [a] => Some(format!("Failed to save {a}")),
+            [a, b] => Some(format!("Failed to save {a} and {b}")),
             _ => unreachable!(),
-        }
-        if messages.is_empty() {
-            None
-        } else {
-            Some(messages.join(" · "))
         }
     }
 
@@ -103,7 +87,6 @@ impl PersistenceFaults {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.settings = None;
         guard.session = None;
-        guard.schema_warnings.clear();
         self.has_fault.store(false, Ordering::Release);
     }
 }

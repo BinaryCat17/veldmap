@@ -131,7 +131,10 @@ fn vector_layer_stack_handles_ordering_visibility_opacity_palette_and_remove() {
     assert_eq!(stack.draw_layers().len(), VECTOR_PALETTE.len() - 1);
     assert!(stack.set_opacity(second_id, f32::NAN));
     let persisted: Vec<_> = stack.saved_entries_iter().collect();
-    assert_eq!(persisted[1].opacity, 1.0);
+    assert!(matches!(
+        persisted[1],
+        VectorPersistEntry::File { opacity, .. } if (opacity - 1.0).abs() <= f32::EPSILON
+    ));
 
     // Remove returns true once, false for missing IDs, preserving order of remaining layers.
     assert!(stack.remove(first_id));
@@ -181,11 +184,11 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
     }
 
     // In-memory drawn polygon is visible for analytics & STAC AOI, uses
-    // monotonic naming across deletions, and never persists to session.json.
+    // monotonic naming across deletions, and persists inline as an InlineDraft!
     let name1 = stack.alloc_drawn_aoi_name();
     let (drawn1, _) = stack.push_in_memory_polygon(name1.clone(), GeoJsonGeometry::Polygon(p1));
     assert_eq!(name1, "Drawn AOI #1");
-    assert!(!stack.is_persisted(drawn1));
+    assert!(stack.is_persisted(drawn1));
     assert_eq!(stack.polygon_aoi_options().len(), 2);
     assert_eq!(stack.polygon_aoi_options()[0].polygon_count, 3);
     assert_eq!(stack.polygon_aoi_options()[1].polygon_count, 1);
@@ -193,7 +196,13 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
         stack.combined_polygon_geometry(drawn1).map(|(_, c)| c),
         Some(1)
     );
-    assert_eq!(stack.saved_entries_iter().count(), 1);
+    let saved_entries: Vec<_> = stack.saved_entries_iter().collect();
+    assert_eq!(saved_entries.len(), 2);
+    assert!(matches!(
+        &saved_entries[1],
+        VectorPersistEntry::InlineDraft { name, geojson, .. }
+            if *name == "Drawn AOI #1" && geojson.contains("\"Polygon\"")
+    ));
 
     assert!(stack.remove(drawn1));
     let name2 = stack.alloc_drawn_aoi_name();
@@ -714,7 +723,10 @@ fn unified_click_feature_ref_selection_highlight_and_layer_persistence() {
     // Persisted entries include the file path.
     let saved: Vec<_> = mgr.saved_entries_iter().collect();
     assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].path, path.as_path());
+    assert!(matches!(
+        saved[0],
+        VectorPersistEntry::File { path: p, .. } if p == path.as_path()
+    ));
 
     // Clicking inside Field F-101 (42.032..42.040, -93.635..-93.621) yields a
     // hit carrying FeatureRef { layer_id, row_index: 0 }.
@@ -814,8 +826,14 @@ fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
         Some(override_colors.as_slice())
     );
     let saved_after: Vec<_> = mgr.saved_entries_iter().collect();
-    assert!(saved_after[0].outline_only);
-    assert!(saved_after[0].style.is_default());
+    assert!(matches!(
+        saved_after[0],
+        VectorPersistEntry::File {
+            outline_only: true,
+            style,
+            ..
+        } if style.is_default()
+    ));
 
     // Re-applying identical colors is a no-op (preserving style_rev == 2).
     assert!(!mgr.set_analytics_color_override(
@@ -1022,6 +1040,70 @@ fn parcel_table_view_supports_over_5000_rows_lazily_without_truncation() {
         vec![5_432]
     );
     assert_eq!(view.take_rows(16).len(), 16);
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+}
+
+#[test]
+fn unpersisted_vector_predicates_treat_inline_drafts_and_oversized_aois_consistently() {
+    let shutdown = CancelToken::new();
+    let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
+
+    // 1. Small in-memory DrawnAoi (<= 256 features, <= 256 KiB): auto-persisted inline!
+    let poly = GeoJsonGeometry::Polygon(make_rect_poly(47.0, 8.0, 0.1, 0.1));
+    let (small_id, _, _) = mgr.add_drawn_polygon(poly);
+    assert!(mgr.can_persist_inline(small_id));
+    assert!(
+        !mgr.has_unpersisted_vector_edits(),
+        "small inline DrawnAoi must NOT trigger unpersisted warnings before or after reload"
+    );
+    assert!(mgr.unpersisted_vector_names().is_empty());
+    assert_eq!(mgr.first_unpersisted_vector_id(), None);
+
+    // 2. Oversized DrawnAoi (> 256 features): cannot persist inline -> MUST trigger
+    //    unpersisted predicates, names, and Ctrl+S Save-As routing!
+    let big_id = mgr.create_editable_layer(None, CrsSpec::wgs84());
+    let mut big_builder = FeatureTableBuilder::new(CrsSpec::wgs84(), Vec::new()).expect("builder");
+    for i in 0..260usize {
+        big_builder
+            .push_row(
+                Some(format!("pt_{i}")),
+                Some(format!("Pt {i}")),
+                Some(GeoJsonGeometry::Point(GeoPoint::new(
+                    47.0 + (i as f64) * 1e-4,
+                    8.0,
+                ))),
+                Vec::new(),
+            )
+            .expect("push pt");
+    }
+    assert!(mgr.replace_layer_table(big_id, big_builder.finish(), true));
+    assert!(!mgr.can_persist_inline(big_id));
+    assert!(mgr.has_unsaved_drawn_aoi());
+    assert!(mgr.has_unpersisted_vector_edits());
+    assert_eq!(mgr.first_unpersisted_vector_id(), Some(big_id));
+    assert_eq!(mgr.unpersisted_vector_names().len(), 1);
+
+    // 3. Clean file-backed layer does not add to unpersisted list; dirtying it does.
+    let file_table = make_test_polygon_table(
+        CrsSpec::wgs84(),
+        &[("F-1", "Field 1", "Arable", 42.0, -93.6, 0.01, 0.01)],
+    );
+    let (file_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/parcels.geojson"),
+        file_table.clone(),
+        true,
+        1.0,
+        false,
+        VectorStyle::default(),
+    );
+    assert!(!mgr.has_dirty_file_backed_layers());
+    assert_eq!(mgr.unpersisted_vector_names().len(), 1);
+    assert!(mgr.replace_layer_table(file_id, file_table, true));
+    assert!(mgr.has_dirty_file_backed_layers());
+    assert_eq!(mgr.unpersisted_vector_names().len(), 2);
 
     shutdown.cancel();
     mgr.begin_shutdown();

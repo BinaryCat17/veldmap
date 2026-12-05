@@ -164,6 +164,17 @@ impl QaMaskSchema {
         }
     }
 
+    /// Resolve a built-in QA mask schema by its stable machine identifier
+    /// (`"sentinel2_scl"` or `"landsat_qa_pixel"`).
+    #[must_use]
+    pub fn by_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "sentinel2_scl" => Some(Self::sentinel2_scl()),
+            "landsat_qa_pixel" => Some(Self::landsat_qa_pixel()),
+            _ => None,
+        }
+    }
+
     /// Stable machine identifier (e.g. `"sentinel2_scl"`, `"landsat_qa_pixel"`).
     #[must_use]
     pub fn id(&self) -> &str {

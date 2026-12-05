@@ -1443,3 +1443,488 @@ fn prepare_catalog_mosaic_enforces_aggregate_vram_cap_across_9_ready_tiles() {
         "aggregate visible bytes across 9 ready MGRS tiles ({total_bytes} B) must fit inside appetite_bytes ({appetite_bytes} B)"
     );
 }
+
+fn make_cross_fade_mosaic(lens: CatalogMosaicLens, blend_t: f32) -> CatalogTemporalMosaic {
+    let date_a = UtcDate::new(2025, 6, 15).expect("date a");
+    let date_b = UtcDate::new(2025, 7, 15).expect("date b");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+    CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens,
+            qa_mask_enabled: false,
+            compare: CatalogMosaicCompareMode::CrossFade { blend_t },
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    )
+}
+
+fn make_synthetic_asset_with_format(
+    key: &str,
+    max_level: u8,
+    relaid: u64,
+    format: PixelFormat,
+) -> RasterAsset {
+    let width = 512u32 << max_level;
+    let height = 512u32 << max_level;
+    let source = SyntheticPyramidSource::new(key, width, height, max_level);
+    let spec = TileStreamSpec {
+        band: BandKey::Index(0),
+        format,
+        gutter: 0,
+        decode_rev: 0,
+    };
+    let meta = source.pyramid_meta(spec).expect("meta");
+    let frame = Frame::quad([(47.0, 8.0), (47.0, 9.0), (46.0, 9.0), (46.0, 8.0)]).expect("frame");
+    let geo = GeoBinding::new(frame, width, height, max_level, None, relaid);
+    RasterAsset::new(
+        key.to_owned(),
+        LayerOrigin::Local {
+            path: PathBuf::from(format!("{key}.tif")),
+        },
+        source,
+        geo,
+        meta,
+    )
+}
+
+fn upload_rgba_tile(
+    gpu_cache: &mut GpuTileCache,
+    gpu: &(wgpu::Device, wgpu::Queue),
+    asset: &RasterAsset,
+    level: u8,
+    cell: (u32, u32),
+    rgba: [u8; 4],
+) -> TileKey {
+    let (device, queue) = gpu;
+    let key = asset.meta().tile_key(level, cell.0, cell.1);
+    let mut bytes = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..16 {
+        bytes.extend_from_slice(&rgba);
+    }
+    let decoded =
+        DecodedTile::try_new(4, 4, PixelFormat::Rgba8UnormSrgb, bytes).expect("decoded rgba");
+    gpu_cache
+        .upload_and_insert(device, queue, key, &decoded)
+        .expect("upload rgba tile");
+    key
+}
+
+fn upload_r8u_tile(
+    gpu_cache: &mut GpuTileCache,
+    gpu: &(wgpu::Device, wgpu::Queue),
+    asset: &RasterAsset,
+    level: u8,
+    cell: (u32, u32),
+    val: u8,
+) -> TileKey {
+    let (device, queue) = gpu;
+    let key = asset.meta().tile_key(level, cell.0, cell.1);
+    let bytes = vec![val; 16];
+    let decoded = DecodedTile::try_new(4, 4, PixelFormat::R8Uint, bytes).expect("decoded r8u");
+    gpu_cache
+        .upload_and_insert(device, queue, key, &decoded)
+        .expect("upload r8u tile");
+    key
+}
+
+#[test]
+fn catalog_mosaic_cross_fade_holds_epoch_b_while_a_loads_and_syncs_per_tile_deltas() {
+    let Some(gpu) = shared_test_gpu_device() else {
+        return;
+    };
+
+    use crate::render::DrawTemporalCrossFadeSource;
+
+    let mut mosaic = make_cross_fade_mosaic(CatalogMosaicLens::analytical("ndvi"), 0.5);
+    let stream_kind = CatalogStreamKind::BandMath("ndvi".to_owned());
+    let key_t1_a = CatalogSceneSlotKey {
+        item_id: "S2_CF_T1_A".to_owned(),
+        stream_kind: stream_kind.clone(),
+    };
+    let key_t1_b = CatalogSceneSlotKey {
+        item_id: "S2_CF_T1_B".to_owned(),
+        stream_kind: stream_kind.clone(),
+    };
+    let key_t2_a = CatalogSceneSlotKey {
+        item_id: "S2_CF_T2_A".to_owned(),
+        stream_kind: stream_kind.clone(),
+    };
+    let key_t2_b = CatalogSceneSlotKey {
+        item_id: "S2_CF_T2_B".to_owned(),
+        stream_kind,
+    };
+
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+
+    // Tile 1 (32TLS): Epoch B has full lean ladder {5, 2, 0}; Epoch A starts empty (loading).
+    let t1_a_nir = make_synthetic_asset("cf-t1-a-nir", 5, 200);
+    let t1_a_red = make_synthetic_asset("cf-t1-a-red", 5, 201);
+    let t1_b_nir = make_synthetic_asset("cf-t1-b-nir", 5, 202);
+    let t1_b_red = make_synthetic_asset("cf-t1-b-red", 5, 203);
+    for lvl in [5u8, 2, 0] {
+        upload_f32_tile(&mut gpu_cache, gpu, &t1_b_nir, lvl, (0, 0), 0.7);
+        upload_f32_tile(&mut gpu_cache, gpu, &t1_b_red, lvl, (0, 0), 0.1);
+    }
+
+    // Tile 2 (32TLT): Epoch B is sharp @ level 0; Epoch A has NO uploaded tiles yet.
+    let t2_a_nir = make_synthetic_asset("cf-t2-a-nir", 5, 204);
+    let t2_a_red = make_synthetic_asset("cf-t2-a-red", 5, 205);
+    let t2_b_nir = make_synthetic_asset("cf-t2-b-nir", 5, 206);
+    let t2_b_red = make_synthetic_asset("cf-t2-b-red", 5, 207);
+    upload_f32_tile(&mut gpu_cache, gpu, &t2_b_nir, 0, (0, 0), 0.65);
+    upload_f32_tile(&mut gpu_cache, gpu, &t2_b_red, 0, (0, 0), 0.15);
+
+    mosaic.insert_test_ready_scene(
+        true,
+        key_t1_a.clone(),
+        SceneContent::BandSet {
+            bands: vec![t1_a_nir, t1_a_red],
+            qa: None,
+        },
+        make_prov("S2_CF_T1_A", "2025-06-15", "32TLS"),
+    );
+    mosaic.insert_test_ready_scene(
+        false,
+        key_t1_b.clone(),
+        SceneContent::BandSet {
+            bands: vec![t1_b_nir, t1_b_red],
+            qa: None,
+        },
+        make_prov("S2_CF_T1_B", "2025-07-15", "32TLS"),
+    );
+    mosaic.insert_test_ready_scene(
+        true,
+        key_t2_a.clone(),
+        SceneContent::BandSet {
+            bands: vec![t2_a_nir, t2_a_red],
+            qa: None,
+        },
+        make_prov("S2_CF_T2_A", "2025-06-15", "32TLT"),
+    );
+    mosaic.insert_test_ready_scene(
+        false,
+        key_t2_b.clone(),
+        SceneContent::BandSet {
+            bands: vec![t2_b_nir, t2_b_red],
+            qa: None,
+        },
+        make_prov("S2_CF_T2_B", "2025-07-15", "32TLT"),
+    );
+
+    let build_plan = |cm: &CatalogTemporalMosaic, key: &CatalogSceneSlotKey| {
+        let SceneContent::BandSet { bands, .. } = &cm.ready_slot(key).expect("slot").content else {
+            panic!("expected BandSet");
+        };
+        PreparedEpochPlan::BandMath {
+            bands: bands
+                .iter()
+                .map(|a| PreparedBandPlan::single(make_plan(a, 0, vec![(0, 0)])))
+                .collect(),
+            qa: None,
+        }
+    };
+
+    let no_in_flight = HashSet::new();
+
+    // 1. While Epoch A has NO ready tiles, CrossFade MUST fall back cleanly to single-epoch
+    //    BandMath Epoch B (NO blank or 50%-ghost TemporalCrossFade!).
+    let plan_loading = PreparedCatalogMosaicPlan {
+        settled: true,
+        epoch_a: vec![
+            (key_t1_a.clone(), build_plan(&mosaic, &key_t1_a)),
+            (key_t2_a.clone(), build_plan(&mosaic, &key_t2_a)),
+        ],
+        epoch_b: vec![
+            (key_t1_b.clone(), build_plan(&mosaic, &key_t1_b)),
+            (key_t2_b.clone(), build_plan(&mosaic, &key_t2_b)),
+        ],
+    };
+    let mut carriers = HashSet::new();
+    let mut work = Vec::new();
+    let mut ctx = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut carriers,
+        scheduled_work: &mut work,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let out_loading = finish_catalog_mosaic_layer(1, 1.0, &mosaic, plan_loading, &mut ctx)
+        .expect("CrossFade must hold opaque Epoch B while Epoch A is loading");
+    assert!(
+        matches!(out_loading.content, DrawOverlayContent::BandMath(_)),
+        "CrossFade with empty Epoch A must emit single-epoch BandMath (zero 50%-ghost flash)"
+    );
+
+    // 2. Upload level 2 for Tile 1 Epoch A (Tile 2 Epoch A still loading!):
+    //    - Tile 1 syncs BOTH Epoch A and Epoch B to carrier_level == 2 (shared_deltas),
+    //    - Tile 2 (not ready in Epoch A) mirrors sharp level-0 Epoch B into Epoch A
+    //      so Tile 2 renders 100% opaque Epoch B instead of a 50%-transparent ghost!
+    let (t1_a_nir_ref, t1_a_red_ref) = match &mosaic.ready_slot(&key_t1_a).expect("t1_a").content {
+        SceneContent::BandSet { bands, .. } => (&bands[0], &bands[1]),
+        _ => panic!("expected BandSet"),
+    };
+    upload_f32_tile(&mut gpu_cache, gpu, t1_a_nir_ref, 2, (0, 0), 0.3);
+    upload_f32_tile(&mut gpu_cache, gpu, t1_a_red_ref, 2, (0, 0), 0.2);
+
+    let plan_synced = PreparedCatalogMosaicPlan {
+        settled: true,
+        epoch_a: vec![
+            (key_t1_a.clone(), build_plan(&mosaic, &key_t1_a)),
+            (key_t2_a.clone(), build_plan(&mosaic, &key_t2_a)),
+        ],
+        epoch_b: vec![
+            (key_t1_b.clone(), build_plan(&mosaic, &key_t1_b)),
+            (key_t2_b.clone(), build_plan(&mosaic, &key_t2_b)),
+        ],
+    };
+    let mut carriers2 = HashSet::new();
+    let mut work2 = Vec::new();
+    let mut ctx2 = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut carriers2,
+        scheduled_work: &mut work2,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let out_synced = finish_catalog_mosaic_layer(1, 1.0, &mosaic, plan_synced, &mut ctx2)
+        .expect("CrossFade with Tile 1 synced must emit TemporalCrossFade");
+    let DrawOverlayContent::TemporalCrossFade(cf) = out_synced.content else {
+        panic!("expected TemporalCrossFade once Tile 1 is synced");
+    };
+    let DrawTemporalCrossFadeSource::BandMathScalar {
+        epoch_a, epoch_b, ..
+    } = cf.source
+    else {
+        panic!("expected BandMathScalar CrossFade");
+    };
+    assert_eq!(epoch_a.len(), 2);
+    assert_eq!(epoch_b.len(), 2);
+    // Tile 1 clamped to synchronized carrier_level 2 in BOTH Epoch A and Epoch B!
+    assert_eq!(
+        epoch_a[0].bands[0].pieces[0].warp.patches[0].carrier_level,
+        2
+    );
+    assert_eq!(
+        epoch_b[0].bands[0].pieces[0].warp.patches[0].carrier_level,
+        2
+    );
+    // Tile 2 mirrors sharp level-0 Epoch B into Epoch A (same source key & level 0).
+    assert_eq!(
+        epoch_a[1].bands[0].pieces[0].warp.patches[0].carrier_level,
+        0
+    );
+    assert_eq!(
+        epoch_b[1].bands[0].pieces[0].warp.patches[0].carrier_level,
+        0
+    );
+    assert_eq!(
+        epoch_a[1].bands[0].pieces[0].warp.patches[0]
+            .mesh_key
+            .source,
+        epoch_b[1].bands[0].pieces[0].warp.patches[0]
+            .mesh_key
+            .source,
+        "unready Tile 2 in Epoch A must fall back to Epoch B cleanly"
+    );
+
+    // 3. DirectDisplay (Visual) CrossFade also holds Epoch B when Epoch A is loading
+    //    and transitions to TemporalCrossFade(DirectDisplay) once both have tiles.
+    let mut vis_mosaic = make_cross_fade_mosaic(CatalogMosaicLens::TrueColor, 0.5);
+    let vis_kind = CatalogStreamKind::Visual;
+    let vk_a = CatalogSceneSlotKey {
+        item_id: "S2_VIS_A".to_owned(),
+        stream_kind: vis_kind.clone(),
+    };
+    let vk_b = CatalogSceneSlotKey {
+        item_id: "S2_VIS_B".to_owned(),
+        stream_kind: vis_kind,
+    };
+    let vis_a = make_synthetic_asset_with_format("cf-vis-a", 4, 210, PixelFormat::Rgba8UnormSrgb);
+    let vis_b = make_synthetic_asset_with_format("cf-vis-b", 4, 211, PixelFormat::Rgba8UnormSrgb);
+    upload_rgba_tile(&mut gpu_cache, gpu, &vis_b, 0, (0, 0), [40, 120, 60, 255]);
+    vis_mosaic.insert_test_ready_scene(
+        true,
+        vk_a.clone(),
+        SceneContent::Single(Box::new(vis_a)),
+        make_prov("S2_VIS_A", "2025-06-15", "32TLS"),
+    );
+    vis_mosaic.insert_test_ready_scene(
+        false,
+        vk_b.clone(),
+        SceneContent::Single(Box::new(vis_b)),
+        make_prov("S2_VIS_B", "2025-07-15", "32TLS"),
+    );
+    let build_vis_plan = |cm: &CatalogTemporalMosaic, key: &CatalogSceneSlotKey| {
+        let SceneContent::Single(asset) = &cm.ready_slot(key).expect("slot").content else {
+            panic!("expected Single");
+        };
+        PreparedEpochPlan::Single(make_plan(asset, 0, vec![(0, 0)]))
+    };
+    let vplan1 = PreparedCatalogMosaicPlan {
+        settled: true,
+        epoch_a: vec![(vk_a.clone(), build_vis_plan(&vis_mosaic, &vk_a))],
+        epoch_b: vec![(vk_b.clone(), build_vis_plan(&vis_mosaic, &vk_b))],
+    };
+    let mut vc1 = HashSet::new();
+    let mut vw1 = Vec::new();
+    let mut vctx1 = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut vc1,
+        scheduled_work: &mut vw1,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let vout1 = finish_catalog_mosaic_layer(2, 1.0, &vis_mosaic, vplan1, &mut vctx1)
+        .expect("Visual CrossFade must hold Epoch B while Epoch A is loading");
+    assert!(
+        matches!(vout1.content, DrawOverlayContent::Direct { .. }),
+        "Visual CrossFade with empty Epoch A must emit Direct single-epoch Epoch B"
+    );
+
+    let SceneContent::Single(vis_a_ref) = &vis_mosaic.ready_slot(&vk_a).expect("va").content else {
+        panic!("expected Single");
+    };
+    upload_rgba_tile(
+        &mut gpu_cache,
+        gpu,
+        vis_a_ref,
+        0,
+        (0, 0),
+        [120, 90, 40, 255],
+    );
+    let vplan2 = PreparedCatalogMosaicPlan {
+        settled: true,
+        epoch_a: vec![(vk_a.clone(), build_vis_plan(&vis_mosaic, &vk_a))],
+        epoch_b: vec![(vk_b.clone(), build_vis_plan(&vis_mosaic, &vk_b))],
+    };
+    let mut vc2 = HashSet::new();
+    let mut vw2 = Vec::new();
+    let mut vctx2 = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut vc2,
+        scheduled_work: &mut vw2,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let vout2 = finish_catalog_mosaic_layer(2, 1.0, &vis_mosaic, vplan2, &mut vctx2)
+        .expect("Visual CrossFade with both epochs ready must emit TemporalCrossFade");
+    assert!(matches!(
+        vout2.content,
+        DrawOverlayContent::TemporalCrossFade(_)
+    ));
+}
+
+#[test]
+fn timeline_cross_fade_holds_single_ready_epoch_until_qa_mask_is_ready() {
+    let Some(gpu) = shared_test_gpu_device() else {
+        return;
+    };
+
+    use super::timeline::{TimelineDrawPair, finish_timeline_cross_fade};
+
+    let style = BandMathStyle::from_recipe_id("ndvi", None, true);
+    assert!(style.qa_mask_enabled());
+
+    let a_nir = make_synthetic_asset("tl-cf-a-nir", 2, 220);
+    let a_red = make_synthetic_asset("tl-cf-a-red", 2, 221);
+    let a_qa = make_synthetic_asset_with_format("tl-cf-a-qa", 2, 222, PixelFormat::R8Uint);
+    let b_nir = make_synthetic_asset("tl-cf-b-nir", 2, 223);
+    let b_red = make_synthetic_asset("tl-cf-b-red", 2, 224);
+    let b_qa = make_synthetic_asset_with_format("tl-cf-b-qa", 2, 225, PixelFormat::R8Uint);
+
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    // Epoch A has optical bands ready, but QA mask is NOT uploaded yet (`!ready_a`).
+    upload_f32_tile(&mut gpu_cache, gpu, &a_nir, 0, (0, 0), 0.4);
+    upload_f32_tile(&mut gpu_cache, gpu, &a_red, 0, (0, 0), 0.2);
+    // Epoch B has BOTH optical bands AND QA mask uploaded (`ready_b`).
+    upload_f32_tile(&mut gpu_cache, gpu, &b_nir, 0, (0, 0), 0.7);
+    upload_f32_tile(&mut gpu_cache, gpu, &b_red, 0, (0, 0), 0.1);
+    upload_r8u_tile(&mut gpu_cache, gpu, &b_qa, 0, (0, 0), 4);
+
+    let ref_content = SceneContent::BandSet {
+        bands: vec![a_nir, a_red],
+        qa: Some(Box::new(a_qa)),
+    };
+    let active_content = SceneContent::BandSet {
+        bands: vec![b_nir, b_red],
+        qa: Some(Box::new(b_qa)),
+    };
+    let make_band_plan = |content: &SceneContent| {
+        let SceneContent::BandSet { bands, qa } = content else {
+            panic!("expected BandSet");
+        };
+        PreparedEpochPlan::BandMath {
+            bands: bands
+                .iter()
+                .map(|a| PreparedBandPlan::single(make_plan(a, 0, vec![(0, 0)])))
+                .collect(),
+            qa: qa.as_deref().map(|q| make_plan(q, 0, vec![(0, 0)])),
+        }
+    };
+
+    let no_in_flight = HashSet::new();
+    let mut c1 = HashSet::new();
+    let mut w1 = Vec::new();
+    let mut ctx1 = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut c1,
+        scheduled_work: &mut w1,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let out1 = finish_timeline_cross_fade(
+        TimelineDrawPair {
+            layer_id: 7,
+            opacity: 1.0,
+            single_style: None,
+            bm_style: Some(&style),
+            ref_content: &ref_content,
+            ref_plan: make_band_plan(&ref_content),
+            active_content: &active_content,
+            active_plan: make_band_plan(&active_content),
+        },
+        0.5,
+        &mut ctx1,
+    )
+    .expect("must fall back cleanly to ready Epoch B");
+    assert!(
+        matches!(out1.content, DrawOverlayContent::BandMath(_)),
+        "Timeline CrossFade must NEVER emit unready Epoch A (missing QA tile); must fall back to single-epoch BandMath"
+    );
+
+    // Once Epoch A's QA mask arrives (`ready_a && ready_b`), emits TemporalCrossFade cleanly.
+    let SceneContent::BandSet { qa: Some(qa_a), .. } = &ref_content else {
+        panic!("expected qa");
+    };
+    upload_r8u_tile(&mut gpu_cache, gpu, qa_a, 0, (0, 0), 4);
+    let mut c2 = HashSet::new();
+    let mut w2 = Vec::new();
+    let mut ctx2 = LayerFrameCtx {
+        gpu_cache: &mut gpu_cache,
+        carrier_keys: &mut c2,
+        scheduled_work: &mut w2,
+        auto_streaming_halted: false,
+        in_flight_streams: &no_in_flight,
+    };
+    let out2 = finish_timeline_cross_fade(
+        TimelineDrawPair {
+            layer_id: 7,
+            opacity: 1.0,
+            single_style: None,
+            bm_style: Some(&style),
+            ref_content: &ref_content,
+            ref_plan: make_band_plan(&ref_content),
+            active_content: &active_content,
+            active_plan: make_band_plan(&active_content),
+        },
+        0.5,
+        &mut ctx2,
+    )
+    .expect("must emit TemporalCrossFade once both epochs and QA masks are ready");
+    assert!(matches!(
+        out2.content,
+        DrawOverlayContent::TemporalCrossFade(_)
+    ));
+}

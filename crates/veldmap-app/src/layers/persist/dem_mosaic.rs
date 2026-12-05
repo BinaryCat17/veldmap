@@ -1,13 +1,12 @@
 //! Persisted global virtual DEM mosaic layer entry (`"kind": "dem_mosaic"`).
 
 use serde::{Deserialize, Serialize};
-use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::clamp_opacity;
 
 use super::super::dem_mosaic::{DemMosaicPreset, sanitize_dem_mosaic_base_url};
 use super::super::style::ReliefStyleSpec;
-use super::{default_one_f32, default_true};
+use super::{default_one_f32, default_true, is_default_opacity, is_true};
 
 /// Persisted global virtual DEM mosaic entry (`"kind": "dem_mosaic"`) shared
 /// between `session.json` and portable `.veldmap.json` project files.
@@ -16,21 +15,24 @@ use super::{default_one_f32, default_true};
 pub(crate) struct SavedDemMosaicEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
-    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preset: Option<DemMosaicPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) custom_base_url: Option<String>,
     pub(crate) title: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) visible: bool,
-    #[serde(default = "default_one_f32")]
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_opacity"
+    )]
     pub(crate) opacity: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ReliefStyleSpec::is_default")]
     pub(crate) relief: ReliefStyleSpec,
     /// Whether this DEM mosaic acts as an independent Terrain Drape modifier
     /// (pinned strictly above optical/analytical Lenses in `DrawSnapshot`
     /// assembly). Defaults to `true` for global DEM overlays.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) terrain_drape: bool,
 }
 

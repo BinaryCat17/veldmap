@@ -498,7 +498,7 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
     );
 
     // Mismatched saved style (NDWI style supplied for NDVI recipe) falls back to NDVI's default style.
-    let mismatched_style = BandMathStyle::from_recipe_id("ndwi", None, false).to_spec();
+    let mismatched_style = BandMathStyle::from_recipe_id("ndwi", None, false).to_spec(false);
     let _ = mgr
         .set_local_lens(
             lid,
@@ -697,10 +697,26 @@ fn local_lens_true_color_defaults_stretch_to_0_255_for_unscaled_u8_bands() {
         .single_asset()
         .expect("single asset");
     assert!(asset.is_unscaled_u8_srgb_band());
-    let lens = LocalLensState::from_asset(asset, LocalLensSpec::for_recipe("true_color"))
+    let mut lens = LocalLensState::from_asset(asset, LocalLensSpec::for_recipe("true_color"))
         .expect("true_color local lens");
     assert_eq!(lens.style.rgb_min(), [0.0, 0.0, 0.0]);
     assert_eq!(lens.style.rgb_max(), [255.0, 255.0, 255.0]);
+
+    // Round-trip with a custom RGB stretch must preserve the custom range AND
+    // restore default_rgb_range = [0..255] so ResetStretch snaps back to 0..255.
+    assert!(lens.apply_band_math_edit(BandMathEdit::SetRgbStretch {
+        min: [12.0; 3],
+        max: [210.0; 3],
+        gamma: 1.2,
+    }));
+    let saved_spec = lens.to_spec();
+    let mut restored =
+        LocalLensState::from_asset(asset, saved_spec).expect("restore true_color local lens");
+    assert_eq!(restored.style.rgb_min(), [12.0; 3]);
+    assert_eq!(restored.style.rgb_max(), [210.0; 3]);
+    assert!(restored.apply_band_math_edit(BandMathEdit::ResetStretch));
+    assert_eq!(restored.style.rgb_min(), [0.0; 3]);
+    assert_eq!(restored.style.rgb_max(), [255.0; 3]);
 
     shutdown.cancel();
     mgr.begin_shutdown();

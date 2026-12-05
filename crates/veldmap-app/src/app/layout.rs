@@ -41,12 +41,17 @@ use crate::ui::tools::band_math_builder::show_band_math_dialog;
 use crate::ui::tools::stac::show_stac_dialog;
 use crate::ui::tools::vector_editor::{show_feature_properties_card, show_unsaved_changes_modal};
 use crate::ui::top_bar::{self, TopBarInputs};
-use crate::vectors::VectorEditTool;
+use crate::vectors::{EditSavePolicy, VectorEditTool, VectorFormatKind};
 
 use super::VeldmapApp;
+use super::close_guard::PendingDestructiveAction;
 use super::png_export;
+use super::tools::ActiveTool;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
-use super::viewport_input::{ViewportInputCtx, ViewportToolMode, timeline_step_action_from_input};
+use super::viewport_input::{
+    CtrlSSaveTarget, DesktopFileShortcut, ViewportInputCtx, ViewportToolMode,
+    desktop_file_shortcut_from_input, resolve_ctrl_s_save_target, timeline_step_action_from_input,
+};
 
 /// Frame geometry and swipe metadata produced by [`VeldmapApp::show_globe_viewport`]
 /// and consumed immediately after `CentralPanel` by floating dark-glass chrome.
@@ -224,16 +229,16 @@ impl VeldmapApp {
             export_geotiff_open: self.panels.export_geotiff.open,
             settings_open: self.panels.settings.is_open(),
             quick_help_open: self.panels.quick_help_open,
-            // While `draw_aoi_active == true`, STAC is auto-collapsed so Esc cancels
-            // `DrawAoiBox` first and immediately restores the STAC dialog.
-            stac_dialog_open: self.panels.stac_dialog_open && !self.draw_aoi_active,
+            // While `ActiveTool::DrawStacBox`, STAC is auto-collapsed so Esc cancels
+            // `DrawStacBox` first and immediately restores the STAC dialog.
+            stac_dialog_open: self.panels.stac_dialog_open
+                && self.active_tool() != ActiveTool::DrawStacBox,
             band_math_dialog_open: self.panels.band_math_builder.open,
             feature_properties_open: self.scene.vector_edit().is_active()
                 && self.panels.vector_editor.attributes_open,
             omnibar_popup_open: self.panels.top_bar.omnibar.popup_open,
-            viewport_tool_active: self.active_viewport_tool() != ViewportToolMode::Navigate
-                || self.is_compare_mode_active()
-                || self.is_pixel_pick_armed(),
+            viewport_tool_active: self.active_tool() != ActiveTool::Navigate
+                || self.is_compare_mode_active(),
             click_inspect_open: self.scene.click_inspect_state().is_some(),
         }
     }
@@ -278,8 +283,8 @@ impl VeldmapApp {
                 self.panels.top_bar.omnibar.close_popup();
             }
             EscapeDismissTarget::ViewportTool => {
-                if self.is_pixel_pick_armed() {
-                    self.panels.inspector.analytics.picking_pixel_point = false;
+                if self.active_tool() == ActiveTool::PickPixel {
+                    self.set_pixel_pick_armed(false);
                 } else if self.scene.vector_edit().is_active()
                     && self.scene.vector_edit().is_dragging_vertex()
                 {
@@ -291,8 +296,10 @@ impl VeldmapApp {
                 {
                     self.scene
                         .mutate_vector_edit(|ed, vecs| ed.cancel_draft(vecs));
-                } else {
+                } else if self.active_tool() != ActiveTool::Navigate {
                     self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                } else if self.is_compare_mode_active() {
+                    let _ = self.exit_compare_mode();
                 }
             }
             EscapeDismissTarget::ClickInspect => {
@@ -359,7 +366,7 @@ impl VeldmapApp {
             },
             &mut self.panels.top_bar,
         );
-        let repaint = self.apply_top_bar_actions(top_bar_actions, frame);
+        let repaint = self.apply_top_bar_actions(ctx, top_bar_actions, frame);
         (repaint, bar_rect)
     }
 
@@ -421,21 +428,25 @@ impl VeldmapApp {
             }
         }
         if let Some(pending) = self.close_guard.pending() {
-            let dirty_names: Vec<String> = match pending.target_vector_id() {
-                Some(id) => self
+            let dirty_names: Vec<String> = match pending {
+                PendingDestructiveAction::RemoveVectorLayer { id } => self
                     .scene
                     .vectors()
-                    .is_layer_dirty(id)
+                    .is_layer_dirty(*id)
                     .then(|| {
                         self.scene
                             .vectors()
-                            .layer_name(id)
+                            .layer_name(*id)
                             .unwrap_or("Vector layer")
                             .to_owned()
                     })
                     .into_iter()
                     .collect(),
-                None => self.scene.vectors().dirty_layer_names(),
+                PendingDestructiveAction::NewWorkspace
+                | PendingDestructiveAction::CloseApp
+                | PendingDestructiveAction::ApplyProject { .. } => {
+                    self.scene.vectors().unpersisted_vector_names()
+                }
             };
             if dirty_names.is_empty() && !self.close_guard.is_resuming_after_save() {
                 self.close_guard.cancel();
@@ -679,6 +690,7 @@ impl VeldmapApp {
         }
         let prev_open = self.panels.stac_dialog_open;
         let vector_summaries = self.scene.vectors().summaries();
+        let draw_aoi_active = self.active_tool() == ActiveTool::DrawStacBox;
         let (stac_actions, panel_rect) = {
             let stac_view = self
                 .scene
@@ -690,7 +702,7 @@ impl VeldmapApp {
                 &mut self.panels.stac_dialog_open,
                 &stac_view,
                 &vector_summaries,
-                self.draw_aoi_active,
+                draw_aoi_active,
                 &mut self.panels.stac,
             )
         };
@@ -853,9 +865,10 @@ impl VeldmapApp {
             &mut self.panels.inspector,
         );
         let mut needs_repaint = self.apply_inspector_actions(actions, frame);
+        self.sync_pixel_pick_from_ui();
         if self.panels.inspector.tab != prev_tab {
             if self.panels.inspector.tab != InspectorTab::Analytics {
-                self.panels.inspector.analytics.picking_pixel_point = false;
+                self.set_pixel_pick_armed(false);
             }
             needs_repaint |= self.sync_analytics_choropleth();
         }
@@ -926,7 +939,7 @@ impl VeldmapApp {
                 active_tool: active_rail,
                 swipe_enabled: self.scene.overlays().layer_count() > 0
                     || compare_bar_mode.is_some(),
-                has_unsaved_edits: self.scene.vectors().has_dirty_layers(),
+                has_unsaved_edits: self.scene.vectors().has_unpersisted_vector_edits(),
             },
         );
         let right_col_left = col_rects
@@ -1422,7 +1435,7 @@ impl VeldmapApp {
                                 is_catalog = true;
                                 supports_scalar_diff =
                                     cm.lens.is_analytical() && cm.band_math.is_scalar;
-                                supports_cross_fade = !supports_scalar_diff;
+                                supports_cross_fade = true;
                                 if let Some(ref d) = cm.epoch_a_date {
                                     a_label = d.clone();
                                 }
@@ -1457,6 +1470,7 @@ impl VeldmapApp {
                         mode: hud::CompareDatesMode::Swipe {
                             left_label,
                             right_label,
+                            swapped,
                         },
                     });
                 }
@@ -1476,7 +1490,7 @@ impl VeldmapApp {
         match &comparing.kind {
             LayerSummaryKind::CatalogMosaic(cm) => {
                 let supports_scalar_diff = cm.lens.is_analytical() && cm.band_math.is_scalar;
-                let supports_cross_fade = !supports_scalar_diff;
+                let supports_cross_fade = true;
                 let date_a = cm.epoch_a_date.clone().unwrap_or(default_a);
                 let date_b = cm.epoch_b_date.clone();
                 let mode = match cm.compare {
@@ -1496,6 +1510,7 @@ impl VeldmapApp {
                         hud::CompareDatesMode::Swipe {
                             left_label: date_a,
                             right_label: date_b,
+                            swapped: false,
                         }
                     }
                 };
@@ -1538,6 +1553,7 @@ impl VeldmapApp {
                         hud::CompareDatesMode::Swipe {
                             left_label: date_a,
                             right_label: date_b,
+                            swapped: false,
                         }
                     }
                 };
@@ -1588,9 +1604,15 @@ impl VeldmapApp {
                     }
                 }
                 let (left_label, right_label) = if swapped {
-                    (b_label, a_label)
+                    (
+                        format!("B (Left): {b_label}"),
+                        format!("A (Right): {a_label}"),
+                    )
                 } else {
-                    (a_label, b_label)
+                    (
+                        format!("A (Left): {a_label}"),
+                        format!("B (Right): {b_label}"),
+                    )
                 };
                 hud::SwipeHudMode::IntraLayerEpochs {
                     left_label,
@@ -1600,7 +1622,11 @@ impl VeldmapApp {
         }
     }
 
-    pub(super) fn handle_global_input_and_drops(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn handle_global_input_and_drops(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+    ) -> bool {
         // Advance active quaternion camera flights (cap dt to 50 ms so a
         // frame hitch never jumps abruptly through a 0.6 s flight).
         let dt_s = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.05);
@@ -1635,6 +1661,65 @@ impl VeldmapApp {
             })
         {
             self.panels.top_bar.omnibar.request_focus = true;
+            active = true;
+        }
+
+        let any_blocking_modal_open = close_guard_open
+            || self.panels.crs_picker.is_open()
+            || self.png_export.is_modal_open()
+            || self.panels.export_geotiff.open
+            || self.panels.settings.is_open()
+            || self.panels.quick_help_open;
+
+        // Standard desktop file/window shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Q`)
+        // when no text input, popup menu, or blocking modal owns focus.
+        if let Some(shortcut) = desktop_file_shortcut_from_input(ctx, any_blocking_modal_open) {
+            match shortcut {
+                DesktopFileShortcut::OpenFiles => {
+                    self.trigger_native_open_dialog(frame);
+                }
+                DesktopFileShortcut::Save => {
+                    let editing = self.scene.vector_edit().is_active();
+                    let target_id = self.scene.vector_edit().target_layer_id();
+                    let is_file_backed = target_id.is_some_and(|id| {
+                        self.scene
+                            .vectors()
+                            .layer_meta(id)
+                            .is_some_and(|(path, _, _, _)| !path.as_os_str().is_empty())
+                    });
+                    let in_place_allowed = editing
+                        && matches!(
+                            self.scene.vector_editor_summary().save_policy,
+                            EditSavePolicy::InPlaceAllowed { .. }
+                        );
+                    let can_persist_inline =
+                        target_id.is_some_and(|id| self.scene.vectors().can_persist_inline(id));
+                    match resolve_ctrl_s_save_target(
+                        editing,
+                        target_id,
+                        is_file_backed,
+                        in_place_allowed,
+                        can_persist_inline,
+                    ) {
+                        CtrlSSaveTarget::ActiveVectorInPlace => {
+                            self.save_active_vector_in_place(ctx);
+                        }
+                        CtrlSSaveTarget::ActiveVectorSaveAs(id) => {
+                            self.trigger_save_vector_layer_dialog(
+                                id,
+                                VectorFormatKind::GeoPackage,
+                                frame,
+                            );
+                        }
+                        CtrlSSaveTarget::Project => {
+                            self.trigger_save_project_dialog(frame);
+                        }
+                    }
+                }
+                DesktopFileShortcut::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             active = true;
         }
 
@@ -1706,15 +1791,21 @@ impl VeldmapApp {
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
                 }) {
                     let summary = self.scene.vector_editor_summary();
+                    let mut mutated = false;
                     if summary.can_delete_selected_vertex {
-                        let _ = self
-                            .scene
-                            .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs));
+                        mutated = matches!(
+                            self.scene
+                                .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs)),
+                            Ok(true)
+                        );
                     } else if summary.selected_row.is_some() {
-                        let _ = self
+                        mutated = self
                             .scene
                             .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
                         self.panels.vector_editor.invalidate_drafts();
+                    }
+                    if mutated {
+                        self.persist_if_inline_draft_target();
                     }
                     active = true;
                 } else if ctx.input(|i| {
@@ -1722,7 +1813,9 @@ impl VeldmapApp {
                         && !i.modifiers.shift
                         && i.key_pressed(egui::Key::Z)
                 }) {
-                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs));
+                    if self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs)) {
+                        self.persist_if_inline_draft_target();
+                    }
                     self.panels.vector_editor.invalidate_drafts();
                     active = true;
                 } else if ctx.input(|i| {
@@ -1730,7 +1823,9 @@ impl VeldmapApp {
                         && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
                             || i.key_pressed(egui::Key::Y))
                 }) {
-                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs));
+                    if self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs)) {
+                        self.persist_if_inline_draft_target();
+                    }
                     self.panels.vector_editor.invalidate_drafts();
                     active = true;
                 }

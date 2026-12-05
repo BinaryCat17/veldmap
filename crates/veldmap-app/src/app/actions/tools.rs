@@ -66,6 +66,7 @@ impl VeldmapApp {
                     self.scene.mutate_measure(|m| m.clear());
                     self.set_viewport_tool(ViewportToolMode::Navigate, None);
                     let (vec_id, name, _) = self.scene.add_drawn_polygon_aoi(poly);
+                    self.persist_session_snapshot(&[]);
                     self.open_analytics_zonal(Some(vec_id));
                     self.set_status_notice(format!("Saved '{name}' for Zonal Stats."));
                 }
@@ -129,18 +130,11 @@ impl VeldmapApp {
         for action in actions {
             match action {
                 AnalyticsUiAction::ModeChanged => {
-                    self.panels.inspector.analytics.picking_pixel_point = false;
+                    self.set_pixel_pick_armed(false);
                     needs_repaint |= self.scene.mutate_analytics(|a| a.clear_highlight());
                 }
                 AnalyticsUiAction::SetPickPoint(armed) => {
-                    if armed {
-                        self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                        self.scene.clear_click_inspect();
-                        self.click_inspect_anchor = None;
-                        self.panels.inspector.analytics.picking_pixel_point = true;
-                    } else {
-                        self.panels.inspector.analytics.picking_pixel_point = false;
-                    }
+                    self.set_pixel_pick_armed(armed);
                     needs_repaint = true;
                 }
                 AnalyticsUiAction::RunZonal {
@@ -220,6 +214,7 @@ impl VeldmapApp {
                 });
                 if changed {
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                 }
                 changed
             }
@@ -257,6 +252,7 @@ impl VeldmapApp {
                 });
                 if finished {
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                 }
                 changed
             }
@@ -270,7 +266,7 @@ impl VeldmapApp {
                 screen_pos,
             } => {
                 if self.is_pixel_pick_armed() {
-                    self.panels.inspector.analytics.picking_pixel_point = false;
+                    self.set_pixel_pick_armed(false);
                     if let Some(layer_id) = self.panels.inspector.analytics.selected_layer {
                         self.open_analytics_pixel(layer_id, clicked_pt);
                     }
@@ -316,9 +312,24 @@ impl VeldmapApp {
         }
     }
 
+    pub(in crate::app) fn persist_if_inline_draft_target(&mut self) {
+        if let Some(layer_id) = self.scene.vector_edit().target_layer_id()
+            && self
+                .scene
+                .vectors()
+                .layer_meta(layer_id)
+                .is_some_and(|(path, fmt, _, _)| {
+                    fmt == VectorFormatKind::DrawnAoi && path.as_os_str().is_empty()
+                })
+        {
+            self.persist_session_snapshot(&[]);
+        }
+    }
+
     /// Sync Inspector AOI & Table layer pickers right after finishing a drawn
     /// vector feature so newly drawn AOI polygons are immediately selectable
-    /// for Zonal Analytics without manual re-selection.
+    /// for Zonal Analytics without manual re-selection, and persist inline
+    /// `DrawnAoi` drafts immediately into `session.json`.
     pub(in crate::app) fn on_vector_draft_finished(&mut self) {
         self.panels.vector_editor.invalidate_drafts();
         if let Some(layer_id) = self.scene.vector_edit().target_layer_id() {
@@ -333,6 +344,7 @@ impl VeldmapApp {
                 self.panels.inspector.analytics.selected_vector_id = Some(layer_id);
             }
         }
+        self.persist_if_inline_draft_target();
     }
 
     fn set_swipe_side(&mut self, is_left: bool, id: Option<LayerId>) -> bool {
@@ -489,6 +501,7 @@ impl VeldmapApp {
                         .scene
                         .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                     needs_repaint = true;
                 }
                 VectorEditorAction::DeleteSelectedVertex => {
@@ -497,17 +510,21 @@ impl VeldmapApp {
                         .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs))
                     {
                         self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    } else {
+                        self.persist_if_inline_draft_target();
                     }
                     needs_repaint = true;
                 }
                 VectorEditorAction::Undo => {
                     let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs));
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                     needs_repaint = true;
                 }
                 VectorEditorAction::Redo => {
                     let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs));
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                     needs_repaint = true;
                 }
                 VectorEditorAction::SetFeatureName(name) => {
@@ -515,6 +532,7 @@ impl VeldmapApp {
                         .scene
                         .mutate_vector_edit(|ed, vecs| ed.set_selected_feature_name(name, vecs));
                     self.panels.vector_editor.invalidate_drafts();
+                    self.persist_if_inline_draft_target();
                     needs_repaint = true;
                 }
                 VectorEditorAction::SetAttribute { column, value } => {
@@ -522,6 +540,8 @@ impl VeldmapApp {
                         ed.set_selected_attribute(&column, value, vecs)
                     }) {
                         self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    } else {
+                        self.persist_if_inline_draft_target();
                     }
                     self.panels.vector_editor.invalidate_drafts();
                     needs_repaint = true;
@@ -532,6 +552,8 @@ impl VeldmapApp {
                         .mutate_vector_edit(|ed, vecs| ed.add_column(name, data_type, vecs))
                     {
                         self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    } else {
+                        self.persist_if_inline_draft_target();
                     }
                     self.panels.vector_editor.invalidate_drafts();
                     needs_repaint = true;
@@ -579,11 +601,15 @@ impl VeldmapApp {
                 true
             }
             UnsavedPromptAction::Save => {
-                let target_id = self
-                    .close_guard
-                    .pending()
-                    .and_then(PendingDestructiveAction::target_vector_id)
-                    .or_else(|| self.scene.vectors().first_dirty_layer_id());
+                let target_id = match self.close_guard.pending() {
+                    Some(PendingDestructiveAction::RemoveVectorLayer { id }) => Some(*id),
+                    Some(
+                        PendingDestructiveAction::NewWorkspace
+                        | PendingDestructiveAction::CloseApp
+                        | PendingDestructiveAction::ApplyProject { .. },
+                    ) => self.scene.vectors().first_unpersisted_vector_id(),
+                    None => None,
+                };
                 let Some(id) = target_id else {
                     self.close_guard.cancel();
                     return true;
@@ -606,7 +632,11 @@ impl VeldmapApp {
             Some(PendingDestructiveAction::RemoveVectorLayer { id }) => {
                 self.scene.vectors().is_layer_dirty(*id)
             }
-            Some(_) => self.scene.vectors().has_dirty_layers(),
+            Some(
+                PendingDestructiveAction::NewWorkspace
+                | PendingDestructiveAction::CloseApp
+                | PendingDestructiveAction::ApplyProject { .. },
+            ) => self.scene.vectors().has_unpersisted_vector_edits(),
             None => false,
         };
         if let Some(action) = self.close_guard.take_resumed_after_save(still_dirty) {
@@ -622,6 +652,9 @@ impl VeldmapApp {
         match action {
             PendingDestructiveAction::CloseApp => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PendingDestructiveAction::NewWorkspace => {
+                self.reset_to_new_workspace_now();
             }
             PendingDestructiveAction::ApplyProject {
                 project,
@@ -656,7 +689,7 @@ impl VeldmapApp {
 
     /// Persist the active Boundary Editor layer in place, updating session
     /// state and resuming (or clearing on error) any guarded close/switch flow.
-    fn save_active_vector_in_place(&mut self, ctx: &egui::Context) {
+    pub(in crate::app) fn save_active_vector_in_place(&mut self, ctx: &egui::Context) {
         let res = self
             .scene
             .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));

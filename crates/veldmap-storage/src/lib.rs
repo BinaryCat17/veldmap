@@ -1,4 +1,4 @@
-//! Durable atomic state persistence, forward-compatible `serde` wire helpers,
+//! Durable atomic state persistence, canonical `serde` wire DTOs,
 //! injectable storage paths, platform host RAM probing, positioned local file
 //! I/O, BLAKE3 fingerprinting, and crash-safe SQLite WAL LRU tile & catalog
 //! disk caching for VeldMap.
@@ -48,10 +48,9 @@ mod tile_cache;
 pub mod wire;
 
 pub use atomic::{
-    VersionedJsonLoad, generate_ephemeral_token, read_json_limited,
-    read_json_or_default_with_backup, read_versioned_json_limited,
-    read_versioned_json_or_default_with_backup, write_atomic_durable, write_file_atomic_durable,
-    write_json_durable, write_json_durable_private,
+    generate_ephemeral_token, read_json_limited, read_json_or_default_with_backup,
+    write_atomic_durable, write_file_atomic_durable, write_json_durable,
+    write_json_durable_private,
 };
 pub use catalog_cache::{
     CachedCogHeader, CachedStacItem, CatalogCacheLimits, CatalogDiskCache, CatalogDiskEntry,
@@ -103,10 +102,6 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(String),
-    #[error(
-        "unsupported schema version v{found} (this version of VeldMap supports up to v{max_supported}; please upgrade VeldMap)"
-    )]
-    UnsupportedSchemaVersion { found: u32, max_supported: u32 },
     #[error("SQLite cache error: {0}")]
     Sqlite(String),
 }

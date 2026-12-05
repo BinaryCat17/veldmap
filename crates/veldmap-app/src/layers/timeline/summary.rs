@@ -1,6 +1,5 @@
 //! UI summary and persistence snapshot projections for [`TimelineLayerData`].
 
-use super::super::band_math::BandMathStyle;
 use super::super::persist::{
     SavedDiffStyle, SavedLayerEntry, SavedTimelineEntry, SavedTimelineEpoch,
 };
@@ -17,6 +16,7 @@ impl TimelineLayerData {
         visible: bool,
         opacity: f32,
     ) -> SavedLayerEntry {
+        let has_qa = self.has_any_qa_source();
         SavedLayerEntry::Timeline(Box::new(SavedTimelineEntry {
             id: None,
             title,
@@ -34,7 +34,7 @@ impl TimelineLayerData {
                 })
                 .collect(),
             recipe_id: self.recipe_id.clone(),
-            band_math_style: self.band_math_style.as_ref().map(BandMathStyle::to_spec),
+            band_math_style: self.band_math_style.as_ref().map(|s| s.to_spec(has_qa)),
             single_style: self.single_style.clone(),
             active_idx: self.active_idx,
             compare: self.compare,

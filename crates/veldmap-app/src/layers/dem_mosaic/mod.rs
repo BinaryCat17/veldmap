@@ -515,7 +515,9 @@ impl DemMosaicLayerData {
             ),
             visible,
             opacity: clamp_opacity(opacity),
-            relief: self.style.to_spec(),
+            relief: self
+                .style
+                .to_spec_with_default_blend(ReliefBlendMode::Multiply),
             terrain_drape: self.terrain_drape,
         }
     }

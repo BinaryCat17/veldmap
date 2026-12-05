@@ -56,12 +56,13 @@ fn session_persists_all_crs_override_variants_flat_json_recent_files_and_bookmar
         0.75,
         Some(&custom_tm_ov),
     ));
-    session.open_vectors.push(SavedVectorEntry {
+    session.open_vectors.push(SavedVectorEntry::File {
         path: PathBuf::from("/tmp/parcels.geojson"),
+        layer_name: None,
         visible: true,
         opacity: 0.9,
         outline_only: true,
-        ..SavedVectorEntry::default()
+        style: VectorStyle::default(),
     });
     session.record_recent_file(Path::new("/tmp/a.tif"));
     session.record_recent_file(Path::new("/tmp/b.tif"));
@@ -79,8 +80,6 @@ fn session_persists_all_crs_override_variants_flat_json_recent_files_and_bookmar
     session.last_camera = Some(pose);
 
     session.save(&paths).expect("save session");
-    // Verify on-disk JSON preserves the exact flat wire format for every
-    // `CrsOverride` variant and `CameraBookmark`.
     let raw = std::fs::read_to_string(paths.session_path()).expect("read raw json");
     assert!(raw.contains(r#""kind": "epsg""#));
     assert!(raw.contains(r#""code": 32637"#));
@@ -131,8 +130,6 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
           "open_layers": [{
             "kind": "local_raster",
             "path": "/tmp/custom_tm.tif",
-            "visible": true,
-            "opacity": 1.0,
             "crs_override": {
               "kind": "custom_tm",
               "name": "Custom TM",
@@ -195,33 +192,38 @@ fn session_normalize_rejects_out_of_range_poses_and_nan_opacity() {
 }
 
 #[test]
-fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
+fn sparse_layer_style_discriminates_by_track_and_omits_opposite_track_fields() {
     use crate::colormap::{CategoricalPaletteId, ColormapId};
-    use crate::layers::{LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackKind};
+    use crate::layers::{LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackStyleSpec};
     use crate::terrain::{ReliefBlendMode, ReliefMode};
 
     let tmp = TestTempDir::new("veldmap-session-style");
     let paths = StoragePaths::with_root(tmp.path());
 
     let mut session = AppSession::default();
-    let style = LayerStyleSpec {
+    let sci_style = LayerStyleSpec {
         band_index: Some(2),
         band_name: None,
-        track: Some(TrackKind::Scientific),
-        stretch_preset: Some(StretchPreset::Log10Db),
-        stretch_min: Some(-25.0),
-        stretch_max: Some(-2.0),
-        custom_stretch_range: true,
-        colormap: Some(ColormapId::Inferno),
-        invert_colormap: true,
-        categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
-        relief: None,
+        track: Some(TrackStyleSpec::Scientific {
+            stretch_preset: Some(StretchPreset::Log10Db),
+            stretch_min: Some(-25.0),
+            stretch_max: Some(-2.0),
+            custom_stretch_range: true,
+            colormap: Some(ColormapId::Inferno),
+            invert_colormap: true,
+        }),
         nodata_override: veldmap_core::tile::NodataOverride::Value(-9999.0),
+    };
+    let cat_style = LayerStyleSpec {
+        band_index: Some(0),
+        track: Some(TrackStyleSpec::Categorical {
+            palette: Some(CategoricalPaletteId::Sentinel2Scl),
+        }),
+        ..LayerStyleSpec::default()
     };
     let relief_style = LayerStyleSpec {
         band_index: Some(0),
-        track: Some(TrackKind::Relief),
-        relief: Some(ReliefStyleSpec {
+        track: Some(TrackStyleSpec::Relief(ReliefStyleSpec {
             mode: Some(ReliefMode::Hillshade),
             blend_mode: Some(ReliefBlendMode::Multiply),
             sun_azimuth_deg: Some(225.0),
@@ -230,7 +232,7 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
             slope_max_deg: Some(60.0),
             colormap: Some(ColormapId::Terrain),
             invert_colormap: true,
-        }),
+        })),
         ..LayerStyleSpec::default()
     };
     session.open_layers.push(SavedLayerEntry::with_style(
@@ -238,7 +240,14 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
         true,
         0.85,
         None,
-        Some(&style),
+        Some(&sci_style),
+    ));
+    session.open_layers.push(SavedLayerEntry::with_style(
+        PathBuf::from("/tmp/scl.tif"),
+        true,
+        1.0,
+        None,
+        Some(&cat_style),
     ));
     session.open_layers.push(SavedLayerEntry::with_style(
         PathBuf::from("/tmp/dem.tif"),
@@ -248,60 +257,22 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
         Some(&relief_style),
     ));
     session.save(&paths).expect("save session");
-    let loaded = AppSession::load_or_default(&paths);
-    assert_eq!(loaded.open_layers.len(), 2);
-    assert_eq!(loaded.open_layers[0].style(), Some(style));
-    assert_eq!(loaded.open_layers[1].style(), Some(relief_style));
 
-    // Unknown future enum variants must fall back to None instead of corrupting the whole session.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [{
-            "kind": "local_raster",
-            "path": "/tmp/future.tif",
-            "visible": true,
-            "opacity": 0.9,
-            "style": {
-              "band_index": 0,
-              "track": "scientific",
-              "stretch_preset": "future_histogram_eq",
-              "colormap": "future_cividis",
-              "categorical_palette": "future_modis_qa",
-              "relief": {
-                "mode": "future_multidirectional",
-                "blend_mode": "future_soft_light",
-                "colormap": "future_hypsometric",
-                "sun_azimuth_deg": 999.0,
-                "sun_altitude_deg": -20.0,
-                "z_factor": -5.0,
-                "slope_max_deg": 500.0
-              }
-            }
-          }]
-        }"#,
-    )
-    .expect("write future session");
-    let fwd = AppSession::load_or_default(&paths);
-    assert_eq!(
-        fwd.open_layers.len(),
-        1,
-        "session must NOT be wiped to .corrupt"
-    );
-    let st = fwd.open_layers[0].style().expect("style present");
-    assert_eq!(st.track, Some(TrackKind::Scientific));
-    assert_eq!(st.stretch_preset, None);
-    assert_eq!(st.colormap, None);
-    assert_eq!(st.categorical_palette, None);
-    let rel = st.relief.expect("relief present");
-    assert_eq!(rel.mode, None);
-    assert_eq!(rel.blend_mode, None);
-    assert_eq!(rel.colormap, None);
-    assert_eq!(rel.sun_azimuth_deg, Some(360.0));
-    assert_eq!(rel.sun_altitude_deg, Some(0.0));
-    assert_eq!(rel.z_factor, Some(crate::terrain::MIN_Z_FACTOR));
-    assert_eq!(rel.slope_max_deg, Some(crate::terrain::MAX_SLOPE_MAX_DEG));
+    // Verify sparse track discrimination: scientific JSON omits categorical/relief keys,
+    // and categorical JSON omits stretch/colormap/relief keys.
+    let sci_json = serde_json::to_string(&sci_style).expect("serialize sci");
+    assert!(!sci_json.contains("palette"));
+    assert!(!sci_json.contains("sun_azimuth_deg"));
+    let cat_json = serde_json::to_string(&cat_style).expect("serialize cat");
+    assert!(!cat_json.contains("stretch_preset"));
+    assert!(!cat_json.contains("colormap"));
+    assert!(!cat_json.contains("sun_azimuth_deg"));
+
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_layers.len(), 3);
+    assert_eq!(loaded.open_layers[0].style(), Some(sci_style));
+    assert_eq!(loaded.open_layers[1].style(), Some(cat_style));
+    assert_eq!(loaded.open_layers[2].style(), Some(relief_style));
 }
 
 #[test]
@@ -411,112 +382,13 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
 }
 
 #[test]
-fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode() {
-    let tmp = TestTempDir::new("veldmap-remote-flatten");
-    let paths = StoragePaths::with_root(tmp.path());
-    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            {
-              "kind": "remote_cog",
-              "url": "https://cdn.example/s2.tif?sig=drop",
-              "title": "Minimal Remote",
-              "auth_mode": "future_oauth2"
-            },
-            {
-              "kind": "band_math",
-              "title": "Remote NDVI",
-              "bands": [
-                {
-                  "source": "remote",
-                  "label": "B08",
-                  "url": "https://cdn.example/b08.tif",
-                  "auth_mode": "direct_custom"
-                },
-                {
-                  "source": "remote",
-                  "label": "B04",
-                  "url": "https://cdn.example/b04.tif"
-                }
-              ],
-              "style": {
-                "recipe_id": "ndvi",
-                "mode": { "kind": "scalar", "expr": "(b0 - b1) / (b0 + b1)" }
-              }
-            },
-            {
-              "kind": "timeline",
-              "title": "Remote Stack",
-              "epochs": [
-                {
-                  "label": "2024-06-01",
-                  "date_label": "2024-06-01",
-                  "source": {
-                    "source": "remote_single",
-                    "url": "https://cdn.example/2024-06-01.tif",
-                    "auth_mode": "from_search_result"
-                  }
-                }
-              ]
-            }
-          ]
-        }"#,
-    )
-    .expect("write session");
-
-    let loaded = AppSession::load_or_default(&paths);
-    assert_eq!(loaded.open_layers.len(), 3);
-    match &loaded.open_layers[0] {
-        SavedLayerEntry::RemoteCog(e) => {
-            assert_eq!(e.url(), "https://cdn.example/s2.tif");
-            assert_eq!(e.auth_mode(), crate::layers::StacCogAuthMode::None);
-            assert!(e.remote.external_band_metas().is_empty());
-        }
-        other => panic!("expected RemoteCog, got {other:?}"),
-    }
-    match &loaded.open_layers[1] {
-        SavedLayerEntry::BandMath(e) => {
-            assert_eq!(e.bands.len(), 2);
-            match &e.bands[0] {
-                SavedBandAssetSource::Remote { remote, .. } => {
-                    assert_eq!(remote.url(), "https://cdn.example/b08.tif");
-                    assert_eq!(
-                        remote.auth_mode(),
-                        crate::layers::StacCogAuthMode::DirectCustom
-                    );
-                }
-                other => panic!("expected Remote band, got {other:?}"),
-            }
-        }
-        other => panic!("expected BandMath, got {other:?}"),
-    }
-    match &loaded.open_layers[2] {
-        SavedLayerEntry::Timeline(tl) => match &tl.epochs[0].source {
-            SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
-                assert_eq!(remote.url(), "https://cdn.example/2024-06-01.tif");
-                assert_eq!(
-                    remote.auth_mode(),
-                    crate::layers::StacCogAuthMode::FromSearchResult
-                );
-            }
-            other => panic!("expected RemoteSingle, got {other:?}"),
-        },
-        other => panic!("expected Timeline, got {other:?}"),
-    }
-}
-
-#[test]
-fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
-    use veldmap_core::domain::QaMaskSchema;
+fn nodata_override_and_per_channel_rgb_stretch_round_trip_without_scalar_noise() {
     use veldmap_core::tile::{BandKey, NodataOverride};
 
     use crate::band_math::BandMathMode;
-    use crate::colormap::ColormapId;
     use crate::layers::{
-        BandKeyWire, BandMathStyleSpec, LayerStyleSpec, SavedBandAssetSource, SavedBandMathEntry,
+        BandKeyWire, BandMathDisplaySpec, BandMathStyleSpec, LayerStyleSpec, SavedBandAssetSource,
+        SavedBandMathEntry,
     };
     use crate::storage::project::ProjectFile;
 
@@ -526,23 +398,14 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
 
     let bm_spec = BandMathStyleSpec {
         recipe_id: Some("true_color".to_owned()),
-        mode: BandMathMode::Rgb,
-        recipe_label: "True Color".to_owned(),
-        output_unit: None,
-        requires_vertical_metres: false,
-        colormap: ColormapId::Viridis,
-        invert_colormap: false,
-        stretch_min: 0.0,
-        stretch_max: 1.0,
-        default_scalar_range: (0.0, 1.0),
-        rgb_min: [0.02, 0.05, 0.08],
-        rgb_max: [0.35, 0.42, 0.50],
-        default_rgb_range: ([0.0; 3], [0.35; 3]),
-        rgb_gamma: 1.0,
-        qa_schema: QaMaskSchema::sentinel2_scl(),
-        qa_mask_enabled: false,
-        qa_mask_bits: 0,
-        qa_dilation_px: 1,
+        mode: Some(BandMathMode::Rgb),
+        display: Some(BandMathDisplaySpec::Rgb {
+            rgb_min: Some([0.02, 0.05, 0.08]),
+            rgb_max: Some([0.35, 0.42, 0.50]),
+            rgb_gamma: None,
+        }),
+        qa_mask_enabled: Some(false),
+        ..BandMathStyleSpec::default()
     };
 
     let project = ProjectFile {
@@ -603,6 +466,15 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     };
 
     project.save_to(&proj_path).expect("save project");
+    let raw = std::fs::read_to_string(&proj_path).expect("read raw project");
+    assert!(
+        !raw.contains("default_scalar_range")
+            && !raw.contains("default_rgb_range")
+            && !raw.contains("stretch_min")
+            && !raw.contains("colormap"),
+        "RGB BandMathStyleSpec must not dump scalar or default_range fields: {raw}"
+    );
+
     let loaded = ProjectFile::load_from(&proj_path).expect("load project");
     assert_eq!(loaded.open_layers.len(), 3);
 
@@ -625,43 +497,20 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     let SavedLayerEntry::BandMath(bm) = &loaded.open_layers[2] else {
         panic!("expected BandMath");
     };
-    let restored = &bm.style;
-    assert_eq!(restored.rgb_min, [0.02, 0.05, 0.08]);
-    assert_eq!(restored.rgb_max, [0.35, 0.42, 0.50]);
-
-    // Forward-compatibility: an unknown future `nodata_override.mode` inside
-    // session/project JSON degrades cleanly to `NodataOverride::Source` rather
-    // than failing deserialization or backing up the file as `.corrupt`.
-    let future_json = r#"{
-        "version": 1,
-        "open_layers": [
-            {
-                "kind": "local_raster",
-                "path": "sample.tif",
-                "visible": true,
-                "opacity": 1.0,
-                "style": {
-                    "nodata_override": { "mode": "future_range", "lo": 0.0, "hi": 10.0 }
-                }
-            }
-        ]
-    }"#;
-    let future_path = tmp.path().join("future_nodata.veldmap.json");
-    std::fs::write(&future_path, future_json).expect("write future json");
-    let parsed_future = ProjectFile::load_from(&future_path).expect("forward-compatible load");
-    let SavedLayerEntry::LocalRaster(lr_future) = &parsed_future.open_layers[0] else {
-        panic!("expected LocalRaster");
-    };
-    assert_eq!(
-        lr_future.style.as_ref().expect("style").nodata_override,
-        NodataOverride::Source
-    );
+    match bm.style.display.as_ref() {
+        Some(BandMathDisplaySpec::Rgb {
+            rgb_min, rgb_max, ..
+        }) => {
+            assert_eq!(*rgb_min, Some([0.02, 0.05, 0.08]));
+            assert_eq!(*rgb_max, Some([0.35, 0.42, 0.50]));
+        }
+        other => panic!("expected RGB display spec, got {other:?}"),
+    }
 }
 
 #[test]
-fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknown_preset() {
+fn dem_mosaic_entry_persists_tagged_kind_and_sanitizes_custom_url() {
     use crate::layers::{DemMosaicPreset, ReliefStyleSpec, SavedDemMosaicEntry};
-    use crate::storage::project::ProjectFile;
     use crate::terrain::{ReliefBlendMode, ReliefMode};
 
     let tmp = TestTempDir::new("veldmap-dem-mosaic-persist");
@@ -689,7 +538,7 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     });
 
     let mut session = AppSession::default();
-    session.open_layers.push(entry.clone());
+    session.open_layers.push(entry);
     session.save(&paths).expect("save session");
     let raw = std::fs::read_to_string(paths.session_path()).expect("read session json");
     assert!(raw.contains(r#""kind": "dem_mosaic""#));
@@ -710,30 +559,6 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     assert!((dm.opacity - 0.85).abs() < 1e-6);
     assert_eq!(dm.relief.mode, Some(ReliefMode::Slope));
     assert_eq!(dm.relief.slope_max_deg, Some(50.0));
-
-    // Forward-compatibility: unknown future preset degrades cleanly to CopDemGlo30.
-    let proj_path = tmp.path().join("future_mosaic.veldmap.json");
-    std::fs::write(
-        &proj_path,
-        r#"{
-            "version": 1,
-            "open_layers": [{
-                "kind": "dem_mosaic",
-                "preset": "future_fabdem_10m",
-                "title": "   ",
-                "visible": true,
-                "opacity": 2.5
-            }]
-        }"#,
-    )
-    .expect("write future project");
-    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load future project");
-    let SavedLayerEntry::DemMosaic(dm_fut) = &loaded_proj.open_layers[0] else {
-        panic!("expected DemMosaic");
-    };
-    assert_eq!(dm_fut.preset(), DemMosaicPreset::CopDemGlo30);
-    assert_eq!(dm_fut.title, DemMosaicPreset::CopDemGlo30.default_title());
-    assert!((dm_fut.opacity - 1.0).abs() < 1e-6);
 }
 
 #[test]
@@ -741,7 +566,7 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
     use veldmap_core::tile::{BandKey, PixelFormat};
     use veldmap_raster::{BandInfo, RasterDescription, SampleType, stream_spec_for_band};
 
-    use crate::layers::{LayerStyleSpec, TrackKind};
+    use crate::layers::{LayerStyleSpec, TrackStyleSpec};
 
     let tmp = TestTempDir::new("veldmap-session-named-band");
     let paths = StoragePaths::with_root(tmp.path());
@@ -749,7 +574,14 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
     let named_style = LayerStyleSpec {
         band_index: None,
         band_name: Some("  surface_reflectance_b08  ".to_owned()),
-        track: Some(TrackKind::Scientific),
+        track: Some(TrackStyleSpec::Scientific {
+            stretch_preset: None,
+            stretch_min: None,
+            stretch_max: None,
+            custom_stretch_range: false,
+            colormap: None,
+            invert_colormap: false,
+        }),
         ..LayerStyleSpec::default()
     };
 
@@ -827,7 +659,6 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
 #[test]
 fn v1_workspace_round_trip_and_strict_version_rejection() {
     use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
-    use veldmap_core::domain::QaMaskSchema;
     use veldmap_core::expr::{BandExpr, DiffSign};
     use veldmap_core::tile::BandKey;
     use veldmap_storage::wire::SceneClockWire;
@@ -835,9 +666,9 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     use crate::band_math::BandMathMode;
     use crate::colormap::ColormapId;
     use crate::layers::{
-        BandKeyWire, BandMathStyleSpec, CatalogMosaicCompareMode, CatalogMosaicLens,
-        DemMosaicPreset, SavedBandAssetSource, SavedBandMathEntry, SavedCatalogMosaicEntry,
-        SavedDiffStyle,
+        BandKeyWire, BandMathDisplaySpec, BandMathStyleSpec, CatalogMosaicCompareMode,
+        CatalogMosaicLens, DemMosaicPreset, SavedBandAssetSource, SavedBandMathEntry,
+        SavedCatalogMosaicEntry, SavedDiffStyle,
     };
     use crate::storage::project::ProjectFile;
 
@@ -846,9 +677,6 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     let session_path = paths.session_path();
     std::fs::create_dir_all(session_path.parent().expect("parent")).expect("mkdir");
 
-    // 1. Missing version, version == 0, and structurally corrupt v1 payloads
-    //    must all trigger `.corrupt` backup on `AppSession::load_or_default`
-    //    and return a crisp error on `ProjectFile::load_from`.
     let backup = session_path.with_extension("json.corrupt");
     for (case, bad_json) in [
         ("missing_version", r#"{ "open_layers": [] }"#),
@@ -887,40 +715,6 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         );
     }
 
-    // Future major schema version (> 1) must be rejected cleanly:
-    // - session.json is NOT renamed to `.corrupt` and reports `unsupported_future_version`
-    // - `.veldmap.json` project returns `Err(StorageError::UnsupportedSchemaVersion)`
-    let _ = std::fs::remove_file(&backup);
-    let fwd_json = r#"{ "version": 99, "open_layers": [] }"#;
-    std::fs::write(&session_path, fwd_json).expect("write v99 session");
-    let fwd_loaded = AppSession::load_or_default_checked(&paths);
-    assert!(
-        !backup.exists(),
-        "version 99 session must not trigger .corrupt"
-    );
-    assert!(
-        session_path.exists(),
-        "version 99 session must stay on disk"
-    );
-    assert_eq!(fwd_loaded.unsupported_future_version, Some(99));
-    assert_eq!(fwd_loaded.value.version, WORKSPACE_SCHEMA_VERSION);
-    let fwd_proj_path = tmp.path().join("fwd_v99.veldmap.json");
-    std::fs::write(&fwd_proj_path, fwd_json).expect("write v99 project");
-    let proj_err = ProjectFile::load_from(&fwd_proj_path)
-        .expect_err("v99 project must be rejected instead of silently downgraded");
-    assert!(
-        matches!(
-            proj_err,
-            StorageError::UnsupportedSchemaVersion {
-                found: 99,
-                max_supported: 1
-            }
-        ),
-        "unexpected error: {proj_err:?}"
-    );
-
-    // 2. Unified v1 WorkspaceSnapshot round-trip: SceneClock + CatalogMosaic + CHM (Local DSM + DemMosaic)
-    //    + Landsat QA_PIXEL + BandKey::Named string persistence (never numeric FNV-1a hash in JSON).
     let mut clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
     clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
     clock.pin_comparison(SceneEpochComparison::from_dates(
@@ -949,23 +743,23 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         qa: None,
         style: BandMathStyleSpec {
             recipe_id: Some("chm".to_owned()),
-            mode: BandMathMode::scalar(BandExpr::difference(0, 1), DiffSign::PostMinusPre),
-            recipe_label: "CHM".to_owned(),
+            mode: Some(BandMathMode::scalar(
+                BandExpr::difference(0, 1),
+                DiffSign::PostMinusPre,
+            )),
+            recipe_label: Some("CHM".to_owned()),
             output_unit: Some("m".to_owned()),
-            requires_vertical_metres: true,
-            colormap: ColormapId::Viridis,
-            invert_colormap: false,
-            stretch_min: 0.0,
-            stretch_max: 45.0,
-            default_scalar_range: (0.0, 45.0),
-            rgb_min: [0.0; 3],
-            rgb_max: [1.0; 3],
-            default_rgb_range: ([0.0; 3], [1.0; 3]),
-            rgb_gamma: 1.0,
-            qa_schema: QaMaskSchema::landsat_qa_pixel(),
-            qa_mask_enabled: false,
-            qa_mask_bits: 0,
-            qa_dilation_px: 1,
+            requires_vertical_metres: Some(true),
+            display: Some(BandMathDisplaySpec::Scalar {
+                colormap: Some(ColormapId::Viridis),
+                invert_colormap: false,
+                stretch_min: Some(0.0),
+                stretch_max: Some(45.0),
+            }),
+            qa_schema_id: Some("landsat_qa_pixel".to_owned()),
+            qa_mask_enabled: Some(false),
+            qa_mask_bits: None,
+            qa_dilation_px: None,
         },
     }));
     let mosaic_entry = SavedLayerEntry::CatalogMosaic(Box::new(SavedCatalogMosaicEntry {
@@ -977,36 +771,14 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         opacity: 0.85,
         max_cloud_cover: 30.0,
         compare: Some(CatalogMosaicCompareMode::ScalarDiff),
-        style: Some(BandMathStyleSpec {
-            recipe_id: Some("evi".to_owned()),
-            mode: BandMathMode::scalar(
-                BandExpr::parse("2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0)").expect("evi"),
-                DiffSign::PostMinusPre,
-            ),
-            recipe_label: "EVI".to_owned(),
-            output_unit: None,
-            requires_vertical_metres: false,
-            colormap: ColormapId::RdYlGn,
-            invert_colormap: false,
-            stretch_min: -0.2,
-            stretch_max: 0.9,
-            default_scalar_range: (-0.2, 0.9),
-            rgb_min: [0.0; 3],
-            rgb_max: [0.35; 3],
-            default_rgb_range: ([0.0; 3], [0.35; 3]),
-            rgb_gamma: 1.0,
-            qa_schema: QaMaskSchema::sentinel2_scl(),
-            qa_mask_enabled: true,
-            qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
-            qa_dilation_px: 1,
-        }),
+        style: None,
         qa_snow_user_overridden: None,
-        diff: SavedDiffStyle {
+        diff: Some(SavedDiffStyle {
             diff_colormap: Some(ColormapId::RdBu),
             diff_invert_colormap: false,
             diff_stretch_min: -0.5,
             diff_stretch_max: 0.5,
-        },
+        }),
     }));
 
     let proj_path = tmp.path().join("v1_workspace.veldmap.json");
@@ -1029,10 +801,21 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         !raw_v1_json.contains("band_named_hash"),
         "BandKey::Named must never persist FNV-1a numeric hash in JSON"
     );
-
     assert!(
         !raw_v1_json.contains("auto_stream_paused"),
         "ephemeral auto_stream_paused must not be persisted into workspace JSON: {raw_v1_json}"
+    );
+    assert!(
+        !raw_v1_json.contains("unix_secs"),
+        "SceneClockWire must not emit opaque unix_secs integers: {raw_v1_json}"
+    );
+    assert!(
+        raw_v1_json.contains(r#""qa_schema_id": "landsat_qa_pixel""#),
+        "QA schema must persist by lean ID, never inline class tables: {raw_v1_json}"
+    );
+    assert!(
+        !raw_v1_json.contains("class_index_mask") && !raw_v1_json.contains("bitfield_mask"),
+        "70-line inline QaMaskSchema must never appear in workspace JSON: {raw_v1_json}"
     );
 
     let loaded_proj = ProjectFile::load_from(&proj_path).expect("load v1 project");
@@ -1041,10 +824,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     assert_eq!(restored_clock.active_date(), clock.active_date());
     assert_eq!(restored_clock.mode(), clock.mode());
     assert_eq!(restored_clock.comparison(), clock.comparison());
-    assert!(
-        !restored_clock.auto_stream_paused(),
-        "restored SceneClock must always start unpaused"
-    );
+    assert!(!restored_clock.auto_stream_paused());
 
     let SavedLayerEntry::BandMath(loaded_chm) = &loaded_proj.open_layers[0] else {
         panic!("expected BandMath CHM");
@@ -1058,9 +838,9 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         }
     ));
     let chm_spec = &loaded_chm.style;
-    assert!(chm_spec.requires_vertical_metres);
-    assert_eq!(chm_spec.output_unit.as_deref(), Some("m"));
-    assert_eq!(chm_spec.qa_schema.id(), "landsat_qa_pixel");
+    assert!(chm_spec.resolved_requires_vertical_metres());
+    assert_eq!(chm_spec.resolved_output_unit().as_deref(), Some("m"));
+    assert_eq!(chm_spec.qa_schema().id(), "landsat_qa_pixel");
 
     let SavedLayerEntry::CatalogMosaic(loaded_cm) = &loaded_proj.open_layers[1] else {
         panic!("expected CatalogMosaic");
@@ -1071,7 +851,259 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
 }
 
 #[test]
-fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mode() {
+fn default_live_sentinel2_workspace_serializes_under_25_lines_and_round_trips() {
+    use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
+    use veldmap_storage::wire::SceneClockWire;
+
+    use crate::layers::{CatalogMosaicCompareMode, CatalogMosaicLens, SavedCatalogMosaicEntry};
+    use crate::storage::project::ProjectFile;
+    use crate::storage::settings::BasemapSelection;
+
+    let tmp = TestTempDir::new("lean-live-s2-project");
+    let proj_path = tmp.path().join("live_sentinel2.veldmap.json");
+
+    let mut clock = SceneClock::from_utc_date(UtcDate::new(2026, 6, 15).expect("date"));
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+
+    let mut workspace = WorkspaceSnapshot {
+        basemap: Some(BasemapSelection::EoxSentinel2Cloudless),
+        open_layers: vec![SavedLayerEntry::CatalogMosaic(Box::new(
+            SavedCatalogMosaicEntry {
+                id: Some("layer-1".to_owned()),
+                title: "Sentinel-2 L2A Live".to_owned(),
+                sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+                ..SavedCatalogMosaicEntry::default()
+            },
+        ))],
+        last_camera: Some(SavedCameraPose {
+            lat_deg: 47.23,
+            lon_deg: 39.72,
+            height_m: 15_000.0,
+            heading_deg: 0.0,
+        }),
+        scene_clock: Some(SceneClockWire::from(&clock)),
+        ..WorkspaceSnapshot::default()
+    };
+    assign_stable_layer_ids(&mut workspace.open_layers);
+
+    let proj = ProjectFile::from_workspace(workspace.clone());
+    proj.save_to(&proj_path).expect("save lean project");
+
+    let raw = std::fs::read_to_string(&proj_path).expect("read json");
+    let line_count = raw.lines().count();
+    assert!(
+        line_count < 25,
+        "default Live Sentinel-2 .veldmap.json must be < 25 lines, got {line_count} lines:\n{raw}"
+    );
+    for forbidden in [
+        "qa_schema",
+        "class_index_mask",
+        "default_scalar_range",
+        "default_rgb_range",
+        "_layer_index",
+        "unix_secs",
+        "open_vectors",
+        "bookmarks",
+        "\"style\"",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "default Live Sentinel-2 workspace must not contain '{forbidden}':\n{raw}"
+        );
+    }
+
+    let loaded = ProjectFile::load_from(&proj_path).expect("reload lean project");
+    assert_eq!(loaded.workspace, workspace);
+    let SavedLayerEntry::CatalogMosaic(cm) = &loaded.open_layers[0] else {
+        panic!("expected CatalogMosaic");
+    };
+    assert_eq!(cm.lens(), CatalogMosaicLens::TrueColor);
+    assert_eq!(cm.compare(), CatalogMosaicCompareMode::Single);
+    assert!(cm.visible);
+    assert!((cm.opacity - 1.0).abs() <= 1e-6);
+    let restored_clock = SceneClock::from(loaded.scene_clock.as_ref().expect("scene_clock"));
+    assert_eq!(restored_clock.active_date(), clock.active_date());
+    assert_eq!(restored_clock.mode(), clock.mode());
+}
+
+#[test]
+fn inline_draft_drawn_aoi_round_trips_through_session_and_project_and_enforces_caps() {
+    use veldmap_core::geo::{
+        GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, Polygon, Ring,
+        export_geojson_feature_collection,
+    };
+
+    use crate::storage::project::ProjectFile;
+    use crate::vectors::{VectorManager, VectorPersistEntry};
+
+    let tmp = TestTempDir::new("inline-draft-roundtrip");
+    let paths = StoragePaths::with_root(tmp.path());
+    let proj_path = tmp.path().join("with_draft.veldmap.json");
+
+    let poly = GeoJsonGeometry::Polygon(Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(47.20, 39.70),
+                GeoPoint::new(47.25, 39.70),
+                GeoPoint::new(47.25, 39.76),
+                GeoPoint::new(47.20, 39.76),
+                GeoPoint::new(47.20, 39.70),
+            ],
+        },
+        holes: Vec::new(),
+    });
+
+    let shutdown = veldmap_core::sync::CancelToken::new();
+    let mut vm = VectorManager::new(std::sync::Arc::new(|| {}), shutdown.clone());
+    let (drawn_id, drawn_name, _) = vm.add_drawn_polygon(poly.clone());
+    assert_eq!(drawn_name, "Drawn AOI #1");
+    assert!(vm.is_persisted(drawn_id));
+
+    let saved_vectors: Vec<SavedVectorEntry> = vm
+        .saved_entries_iter()
+        .map(|entry| match entry {
+            VectorPersistEntry::File {
+                path,
+                layer_name,
+                visible,
+                opacity,
+                outline_only,
+                style,
+            } => SavedVectorEntry::File {
+                path: path.to_path_buf(),
+                layer_name: layer_name.map(str::to_owned),
+                visible,
+                opacity,
+                outline_only,
+                style: style.clone(),
+            },
+            VectorPersistEntry::InlineDraft {
+                id,
+                name,
+                visible,
+                opacity,
+                outline_only,
+                style,
+                geojson,
+            } => SavedVectorEntry::InlineDraft {
+                id: Some(id),
+                name: name.to_owned(),
+                visible,
+                opacity,
+                outline_only,
+                style: style.clone(),
+                geojson,
+            },
+        })
+        .collect();
+    assert_eq!(saved_vectors.len(), 1);
+    assert!(matches!(
+        &saved_vectors[0],
+        SavedVectorEntry::InlineDraft { name, .. } if name == "Drawn AOI #1"
+    ));
+
+    // 1. Round-trip through session.json.
+    let session = AppSession {
+        workspace: WorkspaceSnapshot {
+            open_vectors: saved_vectors.clone(),
+            ..WorkspaceSnapshot::default()
+        },
+        ..AppSession::default()
+    };
+    session.save(&paths).expect("save session with draft");
+    let loaded_session = AppSession::load_or_default(&paths);
+    assert_eq!(loaded_session.open_vectors, saved_vectors);
+
+    // 2. Round-trip through .veldmap.json project file and restore into a fresh VectorManager.
+    let proj = ProjectFile::from_workspace(WorkspaceSnapshot {
+        open_vectors: saved_vectors,
+        ..WorkspaceSnapshot::default()
+    });
+    proj.save_to(&proj_path).expect("save project with draft");
+    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load project with draft");
+    assert_eq!(loaded_proj.open_vectors.len(), 1);
+
+    let mut restored_vm = VectorManager::new(std::sync::Arc::new(|| {}), shutdown.clone());
+    match &loaded_proj.open_vectors[0] {
+        SavedVectorEntry::InlineDraft {
+            id,
+            name,
+            visible,
+            opacity,
+            outline_only,
+            style,
+            geojson,
+        } => {
+            let (rid, bounds) = restored_vm
+                .restore_inline_draft(crate::vectors::InlineDraftRestoreSpec {
+                    draft_id: id.clone(),
+                    name: name.clone(),
+                    visible: *visible,
+                    opacity: *opacity,
+                    outline_only: *outline_only,
+                    style: style.clone(),
+                    geojson,
+                })
+                .expect("restore inline draft");
+            assert!(bounds.is_some());
+            assert_eq!(restored_vm.summaries().len(), 1);
+            assert_eq!(restored_vm.summaries()[0].name, "Drawn AOI #1");
+            assert_eq!(
+                restored_vm.summaries()[0].format,
+                crate::vectors::VectorFormatKind::DrawnAoi
+            );
+            assert_eq!(restored_vm.summaries()[0].feature_count, 1);
+            assert_eq!(restored_vm.polygon_aoi_options().len(), 1);
+            assert!(restored_vm.is_persisted(rid));
+            // Subsequent drawn AOIs do not collide with restored "#1".
+            let (_, next_name, _) = restored_vm.add_drawn_polygon(poly);
+            assert_eq!(next_name, "Drawn AOI #2");
+        }
+        other => panic!("expected InlineDraft, got {other:?}"),
+    }
+
+    // 3. Cap enforcement: > 256 features or > 256 KiB GeoJSON are rejected on sanitize.
+    let too_many = GeoJsonFeatureCollection {
+        features: (0..=MAX_INLINE_DRAFT_FEATURES)
+            .map(|i| {
+                GeoJsonFeature::new(
+                    Some(format!("p{i}")),
+                    GeoJsonGeometry::Point(GeoPoint::new(47.0, 39.0)),
+                )
+            })
+            .collect(),
+    };
+    let mut oversized_count = SavedVectorEntry::InlineDraft {
+        id: Some("too-many".to_owned()),
+        name: "Too Many".to_owned(),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+        geojson: export_geojson_feature_collection(&too_many),
+    };
+    assert!(!oversized_count.sanitize());
+
+    let mut oversized_bytes = SavedVectorEntry::InlineDraft {
+        id: Some("too-big".to_owned()),
+        name: "Too Big".to_owned(),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+        geojson: "x".repeat(MAX_INLINE_DRAFT_GEOJSON_BYTES + 1),
+    };
+    assert!(!oversized_bytes.sanitize());
+
+    shutdown.cancel();
+    vm.begin_shutdown();
+    vm.finish_shutdown();
+    restored_vm.begin_shutdown();
+    restored_vm.finish_shutdown();
+}
+
+#[test]
+fn v1_vector_style_persistence_roundtrips_and_sanitizes() {
     use crate::colormap::ColormapId;
     use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
 
@@ -1079,13 +1111,10 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     let paths = StoragePaths::with_root(tmp.path());
 
     let mut session = AppSession::default();
-    // Default unstyled vector omits `"style"` in JSON.
-    session.open_vectors.push(SavedVectorEntry {
-        path: PathBuf::from("/tmp/plain.geojson"),
-        ..SavedVectorEntry::default()
-    });
-    // Categorized + labeled .gpkg vector.
-    session.open_vectors.push(SavedVectorEntry {
+    session
+        .open_vectors
+        .push(SavedVectorEntry::file(PathBuf::from("/tmp/plain.geojson")));
+    session.open_vectors.push(SavedVectorEntry::File {
         path: PathBuf::from("/tmp/cadastre.gpkg"),
         layer_name: Some("parcels_2026".to_owned()),
         visible: true,
@@ -1102,18 +1131,17 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
                 auto_assign: true,
             },
             fill_rgb: None,
-            fill_alpha: 2.5, // clamped to 1.0
+            fill_alpha: 2.5,
             line_rgb: Some([255, 220, 40]),
-            stroke_width_px: 40.0, // clamped to 8.0
+            stroke_width_px: 40.0,
             label: VectorLabelStyle {
                 column: Some("  parcel_no  ".to_owned()),
-                font_size_pt: 4.0, // clamped to 9.0
+                font_size_pt: 4.0,
                 max_camera_height_m: Some(250_000.0),
             },
         },
     });
-    // Graduated choropleth .shp vector with swapped min/max override.
-    session.open_vectors.push(SavedVectorEntry {
+    session.open_vectors.push(SavedVectorEntry::File {
         path: PathBuf::from("/tmp/yield.shp"),
         layer_name: None,
         visible: true,
@@ -1125,7 +1153,7 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
                 colormap: ColormapId::RdYlGn,
                 invert_colormap: true,
                 min_override: Some(0.9),
-                max_override: Some(0.1), // swapped to (0.1, 0.9)
+                max_override: Some(0.1),
                 nodata_rgb: [100, 100, 100],
             },
             ..VectorStyle::default()
@@ -1140,9 +1168,14 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
 
     let loaded = AppSession::load_or_default(&paths);
     assert_eq!(loaded.open_vectors.len(), 3);
-    assert!(loaded.open_vectors[0].style.is_default());
+    match &loaded.open_vectors[0] {
+        SavedVectorEntry::File { style, .. } => assert!(style.is_default()),
+        other => panic!("expected File, got {other:?}"),
+    }
 
-    let cat = &loaded.open_vectors[1].style;
+    let SavedVectorEntry::File { style: cat, .. } = &loaded.open_vectors[1] else {
+        panic!("expected File");
+    };
     assert_eq!(cat.fill_alpha, 1.0);
     assert_eq!(cat.stroke_width_px, 8.0);
     assert_eq!(cat.label.column.as_deref(), Some("parcel_no"));
@@ -1156,7 +1189,10 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
         other => panic!("expected Categorized, got {other:?}"),
     }
 
-    match &loaded.open_vectors[2].style.fill_mode {
+    let SavedVectorEntry::File { style: grad, .. } = &loaded.open_vectors[2] else {
+        panic!("expected File");
+    };
+    match &grad.fill_mode {
         VectorFillMode::Graduated {
             column,
             colormap,
@@ -1173,276 +1209,6 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
         }
         other => panic!("expected Graduated, got {other:?}"),
     }
-
-    // Forward-compat: unknown future fill_mode tag falls back lossily to Uniform.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_vectors": [{
-            "path": "/tmp/future.gpkg",
-            "style": {
-              "fill_mode": { "mode": "future_bivariate_v9", "x": "a", "y": "b" },
-              "stroke_width_px": 2.5
-            }
-          }]
-        }"#,
-    )
-    .expect("write forward-compat json");
-    let fwd = AppSession::load_or_default(&paths);
-    assert_eq!(fwd.open_vectors.len(), 1);
-    assert_eq!(fwd.open_vectors[0].style.fill_mode, VectorFillMode::Uniform);
-    assert_eq!(fwd.open_vectors[0].style.stroke_width_px, 2.5);
-}
-
-#[test]
-fn v1_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruption() {
-    let dir = TestTempDir::new("v1-fwd-compat-layers-swipe");
-    let paths = StoragePaths::with_root(dir.path());
-    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
-
-    // 1. Unknown future layer "kind" at index 0 skips cleanly while IntraLayerEpochs
-    //    swipe pointing at index 2 remaps deterministically to index 1.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
-            { "kind": "local_raster", "path": "/tmp/a.tif", "visible": true, "opacity": 1.0 },
-            {
-              "kind": "catalog_mosaic",
-              "title": "S2 Live",
-              "sensor_profile_id": "  sentinel-2-l2a  ",
-              "lens": { "kind": "analytical", "recipe_id": "ndvi" }
-            }
-          ],
-          "swipe": {
-            "active": true,
-            "split_t": 0.45,
-            "mode": "intra_layer_epochs",
-            "target_layer_index": 2,
-            "swapped": true
-          }
-        }"#,
-    )
-    .expect("write v99 forward-compat session");
-
-    let loaded = AppSession::load_or_default(&paths);
-    assert_eq!(loaded.open_layers.len(), 2);
-    assert_eq!(
-        loaded.swipe,
-        Some(SavedSwipeState::intra_layer_epochs(0.45, 1, true))
-    );
-    match &loaded.open_layers[1] {
-        SavedLayerEntry::CatalogMosaic(cm) => {
-            assert_eq!(cm.sensor_profile_id.as_deref(), Some("sentinel-2-l2a"));
-        }
-        other => panic!("expected CatalogMosaic at remapped index 1, got {other:?}"),
-    }
-
-    // 2. If swipe references the skipped future layer (index 0), swipe is cleared cleanly.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
-            { "kind": "local_raster", "path": "/tmp/a.tif" }
-          ],
-          "swipe": {
-            "active": true,
-            "split_t": 0.5,
-            "mode": "intra_layer_epochs",
-            "target_layer_index": 0
-          }
-        }"#,
-    )
-    .expect("write skipped-target swipe json");
-    let skipped_swipe = AppSession::load_or_default(&paths);
-    assert_eq!(skipped_swipe.open_layers.len(), 1);
-    assert_eq!(skipped_swipe.swipe, None);
-
-    // 3. BetweenLayers swipe remaps surviving indices across both lossy deserialize
-    //    and WorkspaceSnapshot::normalize() when invalid entries are dropped.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "local_raster", "path": "" },
-            { "kind": "future_netcdf_v4", "path": "/tmp/s5p.nc" },
-            { "kind": "local_raster", "path": "/tmp/left.tif" },
-            { "kind": "local_raster", "path": "/tmp/right.tif" }
-          ],
-          "swipe": {
-            "active": true,
-            "split_t": 0.6,
-            "mode": "between_layers",
-            "left_layer_index": 2,
-            "right_layer_index": 3
-          }
-        }"#,
-    )
-    .expect("write between-layers remap json");
-    let remapped_between = AppSession::load_or_default(&paths);
-    assert_eq!(remapped_between.open_layers.len(), 2);
-    assert_eq!(
-        remapped_between.swipe,
-        Some(SavedSwipeState::between_layers(0.6, Some(0), Some(1)))
-    );
-
-    // 4. Structural corruption (non-object array item OR malformed known kind)
-    //    must NOT be silently skipped; triggers `.corrupt` backup recovery.
-    let corrupt_dir = TestTempDir::new("v1-open-layers-corrupt");
-    let corrupt_paths = StoragePaths::with_root(corrupt_dir.path());
-    std::fs::create_dir_all(corrupt_paths.session_path().parent().expect("parent")).expect("mkdir");
-    std::fs::write(
-        corrupt_paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "local_raster", "path": "/tmp/a.tif", "visible": "not-a-bool" }
-          ]
-        }"#,
-    )
-    .expect("write corrupt local_raster json");
-    let recovered = AppSession::load_or_default(&corrupt_paths);
-    assert!(recovered.open_layers.is_empty());
-    assert!(
-        corrupt_paths
-            .session_path()
-            .with_extension("json.corrupt")
-            .exists()
-    );
-}
-
-#[test]
-fn v1_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
-    use crate::colormap::ColormapId;
-    use crate::vectors::VectorFillMode;
-
-    let dir = TestTempDir::new("v1-fwd-compat-fields");
-    let paths = StoragePaths::with_root(dir.path());
-    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
-
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            {
-              "kind": "local_raster",
-              "path": "/tmp/a.tif",
-              "crs_override": { "kind": "future_proj_v9", "payload": 42 }
-            },
-            {
-              "kind": "band_math",
-              "title": "Future Mode",
-              "bands": [
-                {
-                  "source": "local",
-                  "label": "B0",
-                  "path": "/tmp/b0.tif",
-                  "crs_override": { "kind": "future_crs_v9" }
-                },
-                {
-                  "source": "local",
-                  "label": "B1",
-                  "path": "/tmp/b1.tif"
-                }
-              ],
-              "style": {
-                "mode": {
-                  "kind": "scalar",
-                  "expr": "(b0 - b1) / (b0 + b1)",
-                  "diff_sign": "future_symmetric_diff"
-                }
-              }
-            },
-            {
-              "kind": "band_math",
-              "title": "Unknown Mode Variant",
-              "bands": [
-                { "source": "local", "label": "B0", "path": "/tmp/b0.tif" },
-                { "source": "local", "label": "B1", "path": "/tmp/b1.tif" }
-              ],
-              "style": {
-                "mode": { "kind": "future_pca_mode_v9", "components": 3 }
-              }
-            },
-            {
-              "kind": "timeline",
-              "title": "Local TL",
-              "epochs": [
-                {
-                  "label": "2025-01-01",
-                  "date_label": "2025-01-01",
-                  "source": {
-                    "source": "local_single",
-                    "path": "/tmp/ep0.tif",
-                    "crs_override": { "kind": "future_grid_crs" }
-                  }
-                }
-              ]
-            }
-          ],
-          "open_vectors": [
-            {
-              "path": "/tmp/parcels.gpkg",
-              "layer_name": "  cadastre_main  ",
-              "style": {
-                "fill_mode": {
-                  "mode": "graduated",
-                  "column": "score",
-                  "colormap": "future_perceptual_ramp_v9"
-                }
-              }
-            }
-          ]
-        }"#,
-    )
-    .expect("write lossy fields json");
-
-    let loaded = AppSession::load_or_default(&paths);
-    assert_eq!(loaded.open_layers.len(), 4);
-    assert_eq!(loaded.open_layers[0].crs_override(), None);
-
-    match &loaded.open_layers[1] {
-        SavedLayerEntry::BandMath(bm) => {
-            assert_eq!(bm.bands[0].local_crs_override(), None);
-            assert_eq!(
-                bm.style.mode.diff_sign(),
-                veldmap_core::expr::DiffSign::PostMinusPre
-            );
-        }
-        other => panic!("expected BandMath at index 1, got {other:?}"),
-    }
-    match &loaded.open_layers[2] {
-        SavedLayerEntry::BandMath(bm) => {
-            // Unknown future `mode` fell back to default 2-band scalar NDVI mode.
-            assert_eq!(bm.style.mode.required_bands(), 2);
-        }
-        other => panic!("expected BandMath at index 2, got {other:?}"),
-    }
-    match &loaded.open_layers[3] {
-        SavedLayerEntry::Timeline(tl) => {
-            assert_eq!(tl.epochs[0].source.local_crs_override(), None);
-        }
-        other => panic!("expected Timeline at index 3, got {other:?}"),
-    }
-
-    assert_eq!(loaded.open_vectors.len(), 1);
-    assert_eq!(
-        loaded.open_vectors[0].layer_name.as_deref(),
-        Some("cadastre_main")
-    );
-    match &loaded.open_vectors[0].style.fill_mode {
-        VectorFillMode::Graduated { colormap, .. } => {
-            assert_eq!(*colormap, ColormapId::Viridis);
-        }
-        other => panic!("expected Graduated with fallback Viridis, got {other:?}"),
-    }
 }
 
 #[test]
@@ -1458,7 +1224,6 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     let paths = StoragePaths::with_root(dir.path());
     let mut session = AppSession::default();
 
-    // 1. Remote COG with active reversible LocalLens.
     session
         .open_layers
         .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
@@ -1485,8 +1250,6 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
             })),
         }));
 
-    // 2. Local raster reverted to raw bands (`recipe_id == ""`) while retaining
-    //    custom `▸ Raw Bands` role overrides.
     session
         .open_layers
         .push(SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
@@ -1550,13 +1313,11 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
 }
 
 #[test]
-fn stable_layer_ids_round_trip_and_resolve_swipe_across_reordering_and_drops() {
+fn id_only_swipe_round_trips_and_clears_when_referenced_layer_dropped() {
     let dir = TestTempDir::new("stable-layer-ids-swipe");
     let paths = StoragePaths::with_root(dir.path());
     std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
 
-    // 1. `assign_stable_layer_ids` assigns deterministic IDs ("layer-1", "layer-2", ...),
-    //    preserves explicit unique IDs, deduplicates collisions, and syncs swipe IDs.
     let mut session = AppSession::default();
     let mut e0 = SavedLayerEntry::new(PathBuf::from("/tmp/first.tif"), true, 1.0, None);
     e0.set_id(Some("custom-base".to_owned()));
@@ -1564,112 +1325,26 @@ fn stable_layer_ids_round_trip_and_resolve_swipe_across_reordering_and_drops() {
     let mut e2 = SavedLayerEntry::new(PathBuf::from("/tmp/third.tif"), true, 1.0, None);
     e2.set_id(Some("custom-base".to_owned())); // collision must be deduplicated
     session.workspace.open_layers = vec![e0, e1, e2];
-    session.workspace.swipe = Some(SavedSwipeState::between_layers(0.42, Some(0), Some(2)));
-    assign_stable_layer_ids(
-        &mut session.workspace.open_layers,
-        session.workspace.swipe.as_mut(),
-    );
-
+    assign_stable_layer_ids(&mut session.workspace.open_layers);
     assert_eq!(session.open_layers[0].id(), Some("custom-base"));
     assert_eq!(session.open_layers[1].id(), Some("layer-1"));
     assert_eq!(session.open_layers[2].id(), Some("layer-2"));
-    assert_eq!(
-        session.swipe,
-        Some(SavedSwipeState::between_layers_with_ids(
-            0.42,
-            Some(0),
-            Some(2),
-            Some("custom-base".to_owned()),
-            Some("layer-2".to_owned()),
-        ))
-    );
 
+    session.workspace.swipe = Some(SavedSwipeState::between_layers(
+        0.42,
+        Some("custom-base".to_owned()),
+        Some("layer-2".to_owned()),
+    ));
     session.save(&paths).expect("save session with stable ids");
+    let raw = std::fs::read_to_string(paths.session_path()).expect("read raw");
+    assert!(
+        !raw.contains("_layer_index"),
+        "ID-only swipe must never serialize *_layer_index: {raw}"
+    );
     let reloaded = AppSession::load_or_default(&paths);
-    assert_eq!(reloaded.open_layers[0].id(), Some("custom-base"));
-    assert_eq!(reloaded.open_layers[1].id(), Some("layer-1"));
-    assert_eq!(reloaded.open_layers[2].id(), Some("layer-2"));
     assert_eq!(reloaded.swipe, session.swipe);
 
-    // 2. Stable IDs take precedence over stale positional indices when layers are
-    //    reordered AND a sibling layer is dropped/skipped!
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "future_v99_cube", "id": "layer-0" },
-            { "kind": "local_raster", "id": "layer-right", "path": "/tmp/right.tif" },
-            { "kind": "local_raster", "id": "layer-bad", "path": "" },
-            { "kind": "local_raster", "id": "layer-left", "path": "/tmp/left.tif" }
-          ],
-          "swipe": {
-            "active": true,
-            "split_t": 0.65,
-            "mode": "between_layers",
-            "left_layer_id": "layer-left",
-            "right_layer_id": "layer-right",
-            "left_layer_index": 0,
-            "right_layer_index": 3
-          }
-        }"#,
-    )
-    .expect("write reordered stable-id session");
-    let reordered = AppSession::load_or_default(&paths);
-    assert_eq!(reordered.open_layers.len(), 2);
-    assert_eq!(reordered.open_layers[0].id(), Some("layer-right"));
-    assert_eq!(reordered.open_layers[1].id(), Some("layer-left"));
-    assert_eq!(
-        reordered.swipe,
-        Some(SavedSwipeState::between_layers_with_ids(
-            0.65,
-            Some(1),
-            Some(0),
-            Some("layer-left".to_owned()),
-            Some("layer-right".to_owned()),
-        ))
-    );
-
-    // 3. IntraLayerEpochs resolves purely from `target_layer_id` even when
-    //    `target_layer_index` is omitted and earlier siblings are dropped.
-    std::fs::write(
-        paths.session_path(),
-        r#"{
-          "version": 1,
-          "open_layers": [
-            { "kind": "local_raster", "id": "dropped", "path": "" },
-            { "kind": "local_raster", "id": "base", "path": "/tmp/base.tif" },
-            {
-              "kind": "catalog_mosaic",
-              "id": "s2-live",
-              "title": "S2 Live",
-              "lens": { "kind": "analytical", "recipe_id": "ndvi" }
-            }
-          ],
-          "swipe": {
-            "active": true,
-            "split_t": 0.35,
-            "mode": "intra_layer_epochs",
-            "target_layer_id": "s2-live",
-            "swapped": true
-          }
-        }"#,
-    )
-    .expect("write intra-layer id-only swipe");
-    let intra = AppSession::load_or_default(&paths);
-    assert_eq!(intra.open_layers.len(), 2);
-    assert_eq!(
-        intra.swipe,
-        Some(SavedSwipeState::intra_layer_epochs_with_id(
-            0.35,
-            1,
-            Some("s2-live".to_owned()),
-            true,
-        ))
-    );
-
-    // 4. If an explicit `target_layer_id` is missing/dropped, swipe clears
-    //    cleanly instead of falling back to a stale positional index!
+    // If a referenced layer is dropped during sanitize (empty path), swipe clears cleanly.
     std::fs::write(
         paths.session_path(),
         r#"{
@@ -1682,8 +1357,7 @@ fn stable_layer_ids_round_trip_and_resolve_swipe_across_reordering_and_drops() {
             "active": true,
             "split_t": 0.5,
             "mode": "intra_layer_epochs",
-            "target_layer_id": "dropped",
-            "target_layer_index": 1
+            "target_layer_id": "dropped"
           }
         }"#,
     )
@@ -1695,27 +1369,22 @@ fn stable_layer_ids_round_trip_and_resolve_swipe_across_reordering_and_drops() {
 
 #[test]
 fn assign_stable_layer_ids_two_pass_preserves_later_explicit_ids_and_deduplicates() {
-    // Unassigned entry ahead of an explicit "layer-1" must NOT steal "layer-1".
     let e0 = SavedLayerEntry::new(PathBuf::from("/tmp/unassigned.tif"), true, 1.0, None);
     let mut e1 = SavedLayerEntry::new(PathBuf::from("/tmp/explicit.tif"), true, 1.0, None);
     e1.set_id(Some("  layer-1  ".to_owned()));
     let mut layers = vec![e0, e1];
-    let mut swipe = SavedSwipeState::between_layers(0.5, Some(0), Some(1));
 
-    assign_stable_layer_ids(&mut layers, Some(&mut swipe));
+    assign_stable_layer_ids(&mut layers);
     assert_eq!(layers[0].id(), Some("layer-2"));
     assert_eq!(layers[1].id(), Some("layer-1"));
-    assert_eq!(swipe.left_layer_id.as_deref(), Some("layer-2"));
-    assert_eq!(swipe.right_layer_id.as_deref(), Some("layer-1"));
 
-    // Duplicate explicit IDs keep the first occurrence and allocate the next unused ID.
     let mut d0 = SavedLayerEntry::new(PathBuf::from("/tmp/dup0.tif"), true, 1.0, None);
     d0.set_id(Some("layer-1".to_owned()));
     let mut d1 = SavedLayerEntry::new(PathBuf::from("/tmp/dup1.tif"), true, 1.0, None);
     d1.set_id(Some(" layer-1 ".to_owned()));
     let mut dup_layers = vec![d0, d1];
 
-    assign_stable_layer_ids(&mut dup_layers, None);
+    assign_stable_layer_ids(&mut dup_layers);
     assert_eq!(dup_layers[0].id(), Some("layer-1"));
     assert_eq!(dup_layers[1].id(), Some("layer-2"));
 }

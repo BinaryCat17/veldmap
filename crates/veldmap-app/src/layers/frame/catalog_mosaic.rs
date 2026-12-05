@@ -372,6 +372,42 @@ fn finish_band_math_scenes<'layers>(
         .collect()
 }
 
+struct SyncedBandMathPair<'layers> {
+    finished_a: Vec<(Option<&'layers str>, DrawBandEpoch)>,
+    finished_b: Vec<(Option<&'layers str>, DrawBandEpoch)>,
+    synced_tiles: HashSet<Option<&'layers str>>,
+}
+
+fn finish_synced_band_math_pair<'layers>(
+    cm: &'layers CatalogTemporalMosaic,
+    plan_a: Vec<(CatalogSceneSlotKey, PreparedEpochPlan)>,
+    plan_b: Vec<(CatalogSceneSlotKey, PreparedEpochPlan)>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
+) -> SyncedBandMathPair<'layers> {
+    let deltas_a = probe_band_math_plans_max_delta_by_tile(cm, &plan_a, ctx);
+    let deltas_b = probe_band_math_plans_max_delta_by_tile(cm, &plan_b, ctx);
+    let shared_deltas: HashMap<Option<&str>, u8> = deltas_a
+        .iter()
+        .filter_map(|(&tile, &da)| deltas_b.get(&tile).map(|&db| (tile, da.max(db))))
+        .collect();
+    let finished_a = finish_band_math_scenes_tagged(cm, plan_a, Some(&shared_deltas), ctx);
+    let finished_b = finish_band_math_scenes_tagged(cm, plan_b, Some(&shared_deltas), ctx);
+    let range_a = epochs_delta_range_by_tile(&finished_a);
+    let range_b = epochs_delta_range_by_tile(&finished_b);
+    let synced_tiles: HashSet<Option<&str>> = range_a
+        .iter()
+        .filter_map(|(&tile, &(min_a, max_a))| {
+            let &(min_b, max_b) = range_b.get(&tile)?;
+            (max_a.max(max_b).saturating_sub(min_a.min(min_b)) <= 1).then_some(tile)
+        })
+        .collect();
+    SyncedBandMathPair {
+        finished_a,
+        finished_b,
+        synced_tiles,
+    }
+}
+
 fn build_visual_content(
     mut scenes: Vec<(&super::super::asset::RasterAsset, DrawDisplayEpoch)>,
 ) -> Option<DrawOverlayContent> {
@@ -416,23 +452,22 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
             (CatalogStreamKind::Visual, CatalogMosaicCompareMode::CrossFade { blend_t })
                 if !plan.epoch_a.is_empty() =>
             {
-                let a_scenes: Vec<DrawDisplayEpoch> = finish_visual_scenes(cm, plan.epoch_a, ctx)
-                    .into_iter()
-                    .map(|(_, w)| w)
-                    .collect();
-                let b_scenes: Vec<DrawDisplayEpoch> = finish_visual_scenes(cm, plan.epoch_b, ctx)
-                    .into_iter()
-                    .map(|(_, w)| w)
-                    .collect();
-                (!a_scenes.is_empty() || !b_scenes.is_empty()).then(|| {
-                    DrawOverlayContent::TemporalCrossFade(Box::new(DrawTemporalCrossFadeLayer {
-                        blend_t,
-                        source: DrawTemporalCrossFadeSource::DirectDisplay {
-                            epoch_a: a_scenes,
-                            epoch_b: b_scenes,
+                let a_scenes = finish_visual_scenes(cm, plan.epoch_a, ctx);
+                let b_scenes = finish_visual_scenes(cm, plan.epoch_b, ctx);
+                match (a_scenes.is_empty(), b_scenes.is_empty()) {
+                    (true, true) => return None,
+                    (true, false) => build_visual_content(b_scenes)?,
+                    (false, true) => build_visual_content(a_scenes)?,
+                    (false, false) => DrawOverlayContent::TemporalCrossFade(Box::new(
+                        DrawTemporalCrossFadeLayer {
+                            blend_t,
+                            source: DrawTemporalCrossFadeSource::DirectDisplay {
+                                epoch_a: a_scenes.into_iter().map(|(_, w)| w).collect(),
+                                epoch_b: b_scenes.into_iter().map(|(_, w)| w).collect(),
+                            },
                         },
-                    }))
-                })?
+                    )),
+                }
             }
             (CatalogStreamKind::Visual, CatalogMosaicCompareMode::EpochSwipe)
                 if !plan.epoch_a.is_empty() =>
@@ -456,25 +491,11 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::ScalarDiff)
                 if style.is_diffable() =>
             {
-                let deltas_a = probe_band_math_plans_max_delta_by_tile(cm, &plan.epoch_a, ctx);
-                let deltas_b = probe_band_math_plans_max_delta_by_tile(cm, &plan.epoch_b, ctx);
-                let shared_deltas: HashMap<Option<&str>, u8> = deltas_a
-                    .iter()
-                    .filter_map(|(&tile, &da)| deltas_b.get(&tile).map(|&db| (tile, da.max(db))))
-                    .collect();
-                let finished_a =
-                    finish_band_math_scenes_tagged(cm, plan.epoch_a, Some(&shared_deltas), ctx);
-                let finished_b =
-                    finish_band_math_scenes_tagged(cm, plan.epoch_b, Some(&shared_deltas), ctx);
-                let range_a = epochs_delta_range_by_tile(&finished_a);
-                let range_b = epochs_delta_range_by_tile(&finished_b);
-                let synced_tiles: HashSet<Option<&str>> = range_a
-                    .iter()
-                    .filter_map(|(&tile, &(min_a, max_a))| {
-                        let &(min_b, max_b) = range_b.get(&tile)?;
-                        (max_a.max(max_b).saturating_sub(min_a.min(min_b)) <= 1).then_some(tile)
-                    })
-                    .collect();
+                let SyncedBandMathPair {
+                    finished_a,
+                    finished_b,
+                    synced_tiles,
+                } = finish_synced_band_math_pair(cm, plan.epoch_a, plan.epoch_b, ctx);
                 let epochs_a: Vec<DrawBandEpoch> = finished_a
                     .into_iter()
                     .filter_map(|(tile, epoch)| synced_tiles.contains(&tile).then_some(epoch))
@@ -507,14 +528,64 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                 }))
             }
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::CrossFade { blend_t })
-                if !style.is_scalar() && !plan.epoch_a.is_empty() =>
+                if !plan.epoch_a.is_empty() =>
             {
-                let epochs_a = finish_band_math_scenes(cm, plan.epoch_a, ctx);
-                let epochs_b = finish_band_math_scenes(cm, plan.epoch_b, ctx);
-                (!epochs_a.is_empty() || !epochs_b.is_empty()).then(|| {
-                    DrawOverlayContent::TemporalCrossFade(Box::new(DrawTemporalCrossFadeLayer {
-                        blend_t,
-                        source: DrawTemporalCrossFadeSource::BandMathRgb {
+                let SyncedBandMathPair {
+                    finished_a,
+                    finished_b,
+                    synced_tiles,
+                } = finish_synced_band_math_pair(cm, plan.epoch_a, plan.epoch_b, ctx);
+                if synced_tiles.is_empty() {
+                    // While Epoch A (or Epoch B) is still loading or unsynced, hold
+                    // cleanly on opaque single-epoch imagery (zero blank or 50% ghost).
+                    if !finished_b.is_empty() {
+                        let b_only = finished_b.into_iter().map(|(_, e)| e).collect();
+                        build_band_math_content(style, false, b_only)?
+                    } else if !finished_a.is_empty() {
+                        let a_only = finished_a.into_iter().map(|(_, e)| e).collect();
+                        build_band_math_content(style, false, a_only)?
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let mut synced_a_by_tile: HashMap<Option<&str>, Vec<DrawBandEpoch>> =
+                        HashMap::new();
+                    for (tile, epoch) in finished_a {
+                        if synced_tiles.contains(&tile) {
+                            synced_a_by_tile.entry(tile).or_default().push(epoch);
+                        }
+                    }
+                    let mut epochs_a = Vec::with_capacity(finished_b.len());
+                    let mut epochs_b = Vec::with_capacity(finished_b.len());
+                    for (tile, epoch_b) in finished_b {
+                        if synced_tiles.contains(&tile) {
+                            if let Some(a_list) = synced_a_by_tile.remove(&tile) {
+                                epochs_a.extend(a_list);
+                            }
+                        } else {
+                            // Tile not yet ready/synced in Epoch A: mirror Epoch B into
+                            // Epoch A so this tile holds 100% opaque Epoch B (zero 50% ghost).
+                            epochs_a.push(epoch_b.clone());
+                        }
+                        epochs_b.push(epoch_b);
+                    }
+                    if epochs_a.is_empty() || epochs_b.is_empty() {
+                        return None;
+                    }
+                    let source = if style.is_scalar() {
+                        let expr = style.compiled_expr()?;
+                        DrawTemporalCrossFadeSource::BandMathScalar {
+                            expr: Box::new(expr),
+                            colormap: style.colormap(),
+                            invert_colormap: style.invert_colormap(),
+                            stretch_min: style.stretch_min() as f32,
+                            stretch_max: style.stretch_max() as f32,
+                            qa_mask: style.draw_qa_mask(),
+                            epoch_a: epochs_a,
+                            epoch_b: epochs_b,
+                        }
+                    } else {
+                        DrawTemporalCrossFadeSource::BandMathRgb {
                             rgb_min: style.rgb_min().map(|v| v as f32),
                             rgb_max: style.rgb_max().map(|v| v as f32),
                             rgb_gamma: style.rgb_gamma(),
@@ -522,9 +593,13 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                             qa_mask: style.draw_qa_mask(),
                             epoch_a: epochs_a,
                             epoch_b: epochs_b,
-                        },
+                        }
+                    };
+                    DrawOverlayContent::TemporalCrossFade(Box::new(DrawTemporalCrossFadeLayer {
+                        blend_t,
+                        source,
                     }))
-                })?
+                }
             }
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::EpochSwipe)
                 if !plan.epoch_a.is_empty() =>

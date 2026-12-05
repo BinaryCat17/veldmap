@@ -540,6 +540,30 @@ impl CatalogTemporalMosaic {
         self.qa_snow_user_overridden
     }
 
+    /// Return `true` when this mosaic's `BandMathStyle` matches the unmodified
+    /// defaults for its active lens and sensor profile (allowing persistence to
+    /// omit `style` completely).
+    pub(in crate::layers) fn is_style_default(&self) -> bool {
+        let qa_schema = resolve_sensor_profile_or_default(self.sensor_profile_id.as_deref())
+            .and_then(|p| p.qa_schema);
+        let has_qa = qa_schema.is_some();
+        self.band_math_style.matches_recipe_defaults(
+            self.lens.physical_recipe_id(),
+            qa_schema,
+            has_qa,
+        )
+    }
+
+    /// Return `true` when this mosaic's `TimelineDiffStyle` matches the default
+    /// diff style for its active lens (allowing persistence to omit `diff`).
+    pub(in crate::layers) fn is_diff_default(&self) -> bool {
+        let def = default_diff_style_for_lens(&self.lens);
+        self.diff_style.colormap == def.colormap
+            && self.diff_style.invert_colormap == def.invert_colormap
+            && (self.diff_style.stretch_min - def.stretch_min).abs() <= 1e-12
+            && (self.diff_style.stretch_max - def.stretch_max).abs() <= 1e-12
+    }
+
     pub(in crate::layers) const fn diff_style(&self) -> TimelineDiffStyle {
         self.diff_style
     }
@@ -922,10 +946,7 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn supports_cross_fade(&self) -> bool {
-        match &self.lens {
-            CatalogMosaicLens::TrueColor => true,
-            CatalogMosaicLens::Analytical(_) => !self.band_math_style.is_scalar(),
-        }
+        true
     }
 
     /// Update the visible MGRS tiles and dual GSD + tile-count cascade decision
@@ -2153,10 +2174,10 @@ impl CatalogTemporalMosaic {
             },
             CatalogMosaicCompareMode::CrossFade { .. } => match kind {
                 CatalogStreamKind::Visual => ScratchDemand::DUAL_RGBA,
-                CatalogStreamKind::BandMath(_) if !self.band_math_style.is_scalar() => {
-                    ScratchDemand::band_math_rgb_cross_fade(any_qa(&ready_a) || any_qa(&ready_b))
-                }
-                _ => single_demand(&ready_b),
+                CatalogStreamKind::BandMath(_) => ScratchDemand::band_math_cross_fade(
+                    self.band_math_style.required_bands(),
+                    any_qa(&ready_a) || any_qa(&ready_b),
+                ),
             },
         }
     }
@@ -2607,7 +2628,7 @@ impl CatalogTemporalMosaic {
     /// because the active sensor profile defines a QA schema (so unchecking
     /// `"Pixel Quality Mask"` on `TrueColor` / switching to `Visual` `TCI.tif`,
     /// loading states, and regional overview tiers never vanish the QA toggle).
-    fn has_qa_support(&self) -> bool {
+    pub(in crate::layers) fn has_qa_support(&self) -> bool {
         let has_ready_qa = self
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));

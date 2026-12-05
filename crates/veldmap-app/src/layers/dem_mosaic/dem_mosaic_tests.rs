@@ -472,3 +472,73 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
     assert_eq!(vert.len(), 3);
     assert!(GeocellCoord::geocells_for_bbox(7.5, 45.2, 7.5, 47.8, 2).is_err());
 }
+
+#[test]
+fn dem_mosaic_relief_blend_mode_round_trip_uses_multiply_baseline() {
+    use crate::layers::ReliefEdit;
+    use crate::layers::persist::SavedDemMosaicEntry;
+    use crate::terrain::ReliefBlendMode;
+
+    // 1. Untouched default DemMosaic defaults to Multiply drape: saved JSON
+    //    MUST omit `relief` completely and reload as Multiply.
+    let mut dm = DemMosaicLayerData::from_request(DemMosaicOpenRequest::cop_dem_glo30());
+    assert_eq!(dm.style().blend_mode(), ReliefBlendMode::Multiply);
+
+    let saved_default = dm.to_saved_entry("COP-DEM GLO-30".to_owned(), true, 1.0);
+    assert!(
+        saved_default.relief.is_default(),
+        "untouched Multiply DemMosaic must emit empty ReliefStyleSpec"
+    );
+    let json_default = serde_json::to_string(&saved_default).expect("serialize default dem");
+    assert!(
+        !json_default.contains("\"relief\""),
+        "untouched Multiply DemMosaic JSON must omit `relief`, got {json_default}"
+    );
+    let decoded_default: SavedDemMosaicEntry =
+        serde_json::from_str(&json_default).expect("deserialize default dem");
+    let reloaded_default = DemMosaicLayerData::from_request(DemMosaicOpenRequest {
+        preset: decoded_default.preset(),
+        custom_base_url: decoded_default.custom_base_url.clone(),
+        title: Some(decoded_default.title.clone()),
+        visible: decoded_default.visible,
+        opacity: decoded_default.opacity,
+        relief: Some(decoded_default.relief.clone()),
+        terrain_drape: decoded_default.terrain_drape,
+    });
+    assert_eq!(
+        reloaded_default.style().blend_mode(),
+        ReliefBlendMode::Multiply
+    );
+
+    // 2. User-edited Normal blend mode MUST serialize `"blend_mode":"normal"`
+    //    and reload back as Normal (never reverting to Multiply).
+    assert!(dm.apply_relief_edit(ReliefEdit::BlendMode(ReliefBlendMode::Normal)));
+    assert_eq!(dm.style().blend_mode(), ReliefBlendMode::Normal);
+
+    let saved_normal = dm.to_saved_entry("COP-DEM GLO-30".to_owned(), true, 1.0);
+    assert_eq!(
+        saved_normal.relief.blend_mode,
+        Some(ReliefBlendMode::Normal)
+    );
+    let json_normal = serde_json::to_string(&saved_normal).expect("serialize normal dem");
+    assert!(
+        json_normal.contains("\"blend_mode\":\"normal\""),
+        "user-edited Normal DemMosaic must persist blend_mode=normal, got {json_normal}"
+    );
+    let decoded_normal: SavedDemMosaicEntry =
+        serde_json::from_str(&json_normal).expect("deserialize normal dem");
+    let reloaded_normal = DemMosaicLayerData::from_request(DemMosaicOpenRequest {
+        preset: decoded_normal.preset(),
+        custom_base_url: decoded_normal.custom_base_url.clone(),
+        title: Some(decoded_normal.title.clone()),
+        visible: decoded_normal.visible,
+        opacity: decoded_normal.opacity,
+        relief: Some(decoded_normal.relief.clone()),
+        terrain_drape: decoded_normal.terrain_drape,
+    });
+    assert_eq!(
+        reloaded_normal.style().blend_mode(),
+        ReliefBlendMode::Normal,
+        "reloaded DemMosaic must preserve user-edited Normal blend mode"
+    );
+}

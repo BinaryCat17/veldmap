@@ -658,7 +658,7 @@ impl OverlayManager {
         } = payload;
         let requires_vertical = saved_style
             .as_ref()
-            .map(|s| s.requires_vertical_metres)
+            .map(crate::layers::BandMathStyleSpec::resolved_requires_vertical_metres)
             .or_else(|| {
                 recipe_id
                     .as_deref()

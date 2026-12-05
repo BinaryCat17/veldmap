@@ -718,8 +718,12 @@ fn show_compare_pill_contents(
 
     match mode {
         CompareBarMode::Layers { left, right } => {
-            let combo_w = ((avail_w - 260.0) * 0.5).clamp(78.0, 136.0);
-            ui.label(egui::RichText::new("L:").small().color(theme::TEXT_MUTED));
+            let combo_w = ((avail_w - 310.0) * 0.5).clamp(74.0, 132.0);
+            ui.label(
+                egui::RichText::new("A (Left):")
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
             if let Some(a) = show_swipe_side_combo(
                 ui,
                 "swipe_pill_left_combo",
@@ -731,12 +735,16 @@ fn show_compare_pill_contents(
                 actions.push(ModePillAction::Swipe(a));
             }
             if pill_button(ui, "⇄")
-                .on_hover_text("Swap Left and Right layers")
+                .on_hover_text("Swap A (Left) and B (Right) layers")
                 .clicked()
             {
                 actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
             }
-            ui.label(egui::RichText::new("R:").small().color(theme::TEXT_MUTED));
+            ui.label(
+                egui::RichText::new("B (Right):")
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
             if let Some(a) = show_swipe_side_combo(
                 ui,
                 "swipe_pill_right_combo",
@@ -756,19 +764,16 @@ fn show_compare_pill_contents(
             mode: dates_mode,
         } => {
             let cur_choice = dates_mode.choice();
-            let second_option = if *supports_scalar_diff {
-                Some((CompareDatesChoice::ScalarDiff, "Δ Diff"))
-            } else if *supports_cross_fade {
-                Some((CompareDatesChoice::Fade, "Fade"))
-            } else {
-                None
-            };
-            if let Some(second) = second_option {
-                if let Some(next_choice) = segmented_control(
-                    ui,
-                    cur_choice,
-                    &[(CompareDatesChoice::Swipe, "Swipe"), second],
-                ) {
+            let mut choices: Vec<(CompareDatesChoice, &'static str)> =
+                vec![(CompareDatesChoice::Swipe, "Swipe")];
+            if *supports_cross_fade {
+                choices.push((CompareDatesChoice::Fade, "Fade"));
+            }
+            if *supports_scalar_diff {
+                choices.push((CompareDatesChoice::ScalarDiff, "Δ Diff"));
+            }
+            if choices.len() > 1 {
+                if let Some(next_choice) = segmented_control(ui, cur_choice, &choices) {
                     actions.push(ModePillAction::Swipe(SwipeHudAction::SetDatesMode {
                         layer_id: *layer_id,
                         choice: next_choice,
@@ -777,114 +782,151 @@ fn show_compare_pill_contents(
                 ui.separator();
             }
 
-            match dates_mode {
-                CompareDatesMode::Swipe {
-                    left_label,
-                    right_label,
-                } => {
-                    ui.label(
-                        small_mono(format!("L: {}", truncate_badge_label(left_label, 12)))
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    if pill_button(ui, "⇄")
-                        .on_hover_text("Swap Epoch A and Epoch B sides")
-                        .clicked()
-                    {
-                        actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
-                    }
-                    ui.label(
-                        small_mono(format!("R: {}", truncate_badge_label(right_label, 12)))
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                }
-                CompareDatesMode::Fade {
-                    blend_t,
-                    date_a,
-                    date_b,
-                } => {
-                    let mut blend = blend_t.clamp(0.0, 1.0);
-                    let pct_b = (blend * 100.0).round() as u32;
-                    let pct_a = 100u32.saturating_sub(pct_b);
-                    let tip = format!("Cross-fade: {pct_a}% {date_a} ↔ {pct_b}% {date_b}");
-                    ui.label(
-                        egui::RichText::new("A")
-                            .small()
-                            .strong()
-                            .color(theme::TEXT_MUTED),
-                    )
-                    .on_hover_text(format!("Epoch A: {date_a}"));
-                    ui.spacing_mut().slider_width = 92.0;
-                    let resp = ui
-                        .add(
-                            egui::Slider::new(&mut blend, 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        )
-                        .on_hover_text(tip);
-                    if let Some(commit) =
-                        track_response_drag_commit(ui, ("compare_bar_fade", *layer_id), &resp)
-                            .into_commit()
-                    {
-                        actions.push(ModePillAction::Swipe(SwipeHudAction::SetCrossFadeBlend {
-                            layer_id: *layer_id,
-                            is_catalog: *is_catalog,
-                            blend_t: blend,
-                            commit,
-                        }));
-                    }
-                    ui.label(
-                        egui::RichText::new("B")
-                            .small()
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .on_hover_text(format!("Epoch B: {date_b}"));
-                }
-                CompareDatesMode::ScalarDiff {
-                    diff_sign,
-                    colormap,
-                    invert_colormap,
-                } => {
-                    let (sign_lbl, sign_tip) = match diff_sign {
-                        DiffSign::PreMinusPost => {
-                            ("A − B", "Difference sign: Pre (A) minus Post (B)")
-                        }
-                        DiffSign::PostMinusPre => {
-                            ("B − A", "Difference sign: Post (B) minus Pre (A)")
-                        }
-                    };
-                    ui.label(
-                        egui::RichText::new(sign_lbl)
-                            .small()
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .on_hover_text(sign_tip);
-
-                    let mut selected_cm = *colormap;
-                    egui::ComboBox::from_id_salt(("compare_bar_diff_cm", *layer_id))
-                        .width(78.0)
-                        .selected_text(egui::RichText::new(selected_cm.label()).small())
-                        .show_ui(ui, |ui| {
-                            for cm in ColormapId::ALL {
-                                if ui
-                                    .selectable_value(&mut selected_cm, cm, cm.label())
-                                    .clicked()
-                                    && selected_cm != *colormap
-                                {
-                                    actions.push(ModePillAction::Swipe(
-                                        SwipeHudAction::SetDiffColormap {
-                                            layer_id: *layer_id,
-                                            is_catalog: *is_catalog,
-                                            colormap: selected_cm,
-                                            invert: *invert_colormap,
-                                        },
-                                    ));
-                                }
+            // Fixed-width detail slot (independent of active `dates_mode`) so
+            // switching `[ Swipe | Fade | Δ Diff ]` keeps the center-pivoted
+            // Compare Bar and every button rect 100% stationary.
+            let detail_w = 276.0_f32.min((avail_w - 340.0).max(196.0));
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_w, MODE_PILL_CTRL_HEIGHT_PT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(detail_w);
+                    ui.set_max_width(detail_w);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    match dates_mode {
+                        CompareDatesMode::Swipe {
+                            left_label,
+                            right_label,
+                            swapped,
+                        } => {
+                            let (left_tag, right_tag) = if *swapped {
+                                ("B (Left)", "A (Right)")
+                            } else {
+                                ("A (Left)", "B (Right)")
+                            };
+                            let date_chars = if detail_w >= 256.0 { 10 } else { 7 };
+                            ui.label(
+                                egui::RichText::new(left_tag)
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                small_mono(truncate_badge_label(left_label, date_chars))
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            if pill_button(ui, "⇄")
+                                .on_hover_text("Swap A (Left) and B (Right) sides")
+                                .clicked()
+                            {
+                                actions.push(ModePillAction::Swipe(SwipeHudAction::Swap));
                             }
-                        });
-                }
-            }
+                            ui.label(
+                                egui::RichText::new(right_tag)
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                small_mono(truncate_badge_label(right_label, date_chars))
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        }
+                        CompareDatesMode::Fade {
+                            blend_t,
+                            date_a,
+                            date_b,
+                        } => {
+                            let mut blend = blend_t.clamp(0.0, 1.0);
+                            let pct_b = (blend * 100.0).round() as u32;
+                            let pct_a = 100u32.saturating_sub(pct_b);
+                            let tip = format!(
+                                "Cross-fade: {pct_a}% A (Left, {date_a}) ↔ {pct_b}% B (Right, {date_b})"
+                            );
+                            ui.label(
+                                egui::RichText::new("A (Left)")
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .on_hover_text(format!("A (Left): {date_a}"));
+                            ui.spacing_mut().slider_width = (detail_w - 118.0).clamp(64.0, 152.0);
+                            let resp = ui
+                                .add(
+                                    egui::Slider::new(&mut blend, 0.0..=1.0)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
+                                .on_hover_text(tip);
+                            if let Some(commit) = track_response_drag_commit(
+                                ui,
+                                ("compare_bar_fade", *layer_id),
+                                &resp,
+                            )
+                            .into_commit()
+                            {
+                                actions.push(ModePillAction::Swipe(
+                                    SwipeHudAction::SetCrossFadeBlend {
+                                        layer_id: *layer_id,
+                                        is_catalog: *is_catalog,
+                                        blend_t: blend,
+                                        commit,
+                                    },
+                                ));
+                            }
+                            ui.label(
+                                egui::RichText::new("B (Right)")
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .on_hover_text(format!("B (Right): {date_b}"));
+                        }
+                        CompareDatesMode::ScalarDiff {
+                            diff_sign,
+                            colormap,
+                            invert_colormap,
+                        } => {
+                            let (sign_lbl, sign_tip) = match diff_sign {
+                                DiffSign::PreMinusPost => {
+                                    ("A − B", "Difference sign: A (Left) minus B (Right)")
+                                }
+                                DiffSign::PostMinusPre => {
+                                    ("B − A", "Difference sign: B (Right) minus A (Left)")
+                                }
+                            };
+                            ui.label(
+                                egui::RichText::new(sign_lbl)
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .on_hover_text(sign_tip);
+
+                            let mut selected_cm = *colormap;
+                            egui::ComboBox::from_id_salt(("compare_bar_diff_cm", *layer_id))
+                                .width(84.0)
+                                .selected_text(egui::RichText::new(selected_cm.label()).small())
+                                .show_ui(ui, |ui| {
+                                    for cm in ColormapId::ALL {
+                                        if ui
+                                            .selectable_value(&mut selected_cm, cm, cm.label())
+                                            .clicked()
+                                            && selected_cm != *colormap
+                                        {
+                                            actions.push(ModePillAction::Swipe(
+                                                SwipeHudAction::SetDiffColormap {
+                                                    layer_id: *layer_id,
+                                                    is_catalog: *is_catalog,
+                                                    colormap: selected_cm,
+                                                    invert: *invert_colormap,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                },
+            );
         }
     }
 
@@ -1430,6 +1472,7 @@ mod tests {
                 mode: CompareDatesMode::Swipe {
                     left_label: "2024-06-01".to_owned(),
                     right_label: "2024-07-01".to_owned(),
+                    swapped: false,
                 },
             };
             let swipe = harness.run_two_frames(|ui| {
@@ -1449,15 +1492,17 @@ mod tests {
             assert!(output_contains_text(&swipe.output.shapes, "Dates"));
             assert!(output_contains_text(&swipe.output.shapes, "Swipe"));
             assert!(output_contains_text(&swipe.output.shapes, "Fade"));
-            assert!(output_contains_text(&swipe.output.shapes, "L: 2024-06-01"));
-            assert!(output_contains_text(&swipe.output.shapes, "R: 2024-07-01"));
+            assert!(output_contains_text(&swipe.output.shapes, "A (Left)"));
+            assert!(output_contains_text(&swipe.output.shapes, "B (Right)"));
+            assert!(output_contains_text(&swipe.output.shapes, "2024-06-01"));
+            assert!(output_contains_text(&swipe.output.shapes, "2024-07-01"));
             assert!(
-                swipe.value.1.height() <= 40.0 && swipe.value.1.width() <= 570.0,
-                "Compare Bar (Dates/Swipe) must stay on 1 compact row <= 570 pt, got {:?}",
+                swipe.value.1.height() <= 40.0 && swipe.value.1.width() <= 660.0,
+                "Compare Bar (Dates/Swipe) must stay on 1 compact row <= 660 pt, got {:?}",
                 swipe.value.1.size()
             );
 
-            // Dates + Fade keeps Compare Bar open with inline A..B slider and Done button.
+            // Dates + Fade keeps Compare Bar open with inline A (Left)..B (Right) slider and Done button.
             let compare_fade = CompareBarMode::Dates {
                 layer_id: lid,
                 is_catalog: true,
@@ -1483,19 +1528,22 @@ mod tests {
             });
             assert_finite_panel_rect(fade.value.1, viewport);
             assert!(output_contains_text(&fade.output.shapes, "Fade"));
+            assert!(output_contains_text(&fade.output.shapes, "A (Left)"));
+            assert!(output_contains_text(&fade.output.shapes, "B (Right)"));
             assert!(output_contains_text(&fade.output.shapes, "Done"));
             assert!(
-                fade.value.1.height() <= 40.0 && fade.value.1.width() <= 570.0,
-                "Compare Bar (Dates/Fade) must stay on 1 compact row <= 570 pt, got {:?}",
+                fade.value.1.height() <= 40.0 && fade.value.1.width() <= 660.0,
+                "Compare Bar (Dates/Fade) must stay on 1 compact row <= 660 pt, got {:?}",
                 fade.value.1.size()
             );
 
-            // Dates + Δ Diff shows sign indicator (A − B / B − A) and colormap selector on 1 row.
+            // Dates + Δ Diff (with Fade unlocked on scalar indices!) shows [Swipe | Fade | Δ Diff],
+            // sign indicator (A − B / B − A), and colormap selector on 1 row.
             let compare_diff = CompareBarMode::Dates {
                 layer_id: lid,
                 is_catalog: true,
                 supports_scalar_diff: true,
-                supports_cross_fade: false,
+                supports_cross_fade: true,
                 mode: CompareDatesMode::ScalarDiff {
                     diff_sign: DiffSign::PreMinusPost,
                     colormap: ColormapId::RdBu,
@@ -1515,12 +1563,14 @@ mod tests {
                 )
             });
             assert_finite_panel_rect(diff.value.1, viewport);
+            assert!(output_contains_text(&diff.output.shapes, "Swipe"));
+            assert!(output_contains_text(&diff.output.shapes, "Fade"));
             assert!(output_contains_text(&diff.output.shapes, "Δ Diff"));
             assert!(output_contains_text(&diff.output.shapes, "A − B"));
             assert!(output_contains_text(&diff.output.shapes, "RdBu"));
             assert!(
-                diff.value.1.height() <= 40.0 && diff.value.1.width() <= 570.0,
-                "Compare Bar (Dates/Δ Diff) must stay on 1 compact row <= 570 pt, got {:?}",
+                diff.value.1.height() <= 40.0 && diff.value.1.width() <= 660.0,
+                "Compare Bar (Dates/Δ Diff) must stay on 1 compact row <= 660 pt, got {:?}",
                 diff.value.1.size()
             );
 
@@ -1664,6 +1714,89 @@ mod tests {
                 &aoi.output.shapes,
                 "Draw STAC Search Box"
             ));
+        }
+    }
+
+    #[test]
+    fn compare_bar_keeps_mode_buttons_stationary_across_swipe_fade_and_diff() {
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+        let safe = SafeViewportInsets {
+            left: 0.0,
+            right: 58.0,
+            top: 54.0,
+            bottom: 0.0,
+        }
+        .safe_rect(vp);
+        let lid = LayerId::from_raw_for_test(7);
+
+        let modes = [
+            CompareDatesMode::Swipe {
+                left_label: "2024-06-01".to_owned(),
+                right_label: "2024-07-01".to_owned(),
+                swapped: false,
+            },
+            CompareDatesMode::Fade {
+                blend_t: 0.5,
+                date_a: "2024-06-01".to_owned(),
+                date_b: "2024-07-01".to_owned(),
+            },
+            CompareDatesMode::ScalarDiff {
+                diff_sign: DiffSign::PostMinusPre,
+                colormap: ColormapId::RdBu,
+                invert_colormap: false,
+            },
+        ];
+
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut captured = Vec::new();
+        for dates_mode in modes {
+            let cmp = CompareBarMode::Dates {
+                layer_id: lid,
+                is_catalog: true,
+                supports_scalar_diff: true,
+                supports_cross_fade: true,
+                mode: dates_mode,
+            };
+            let settled = harness.run_two_frames(|ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Compare {
+                        mode: &cmp,
+                        layers: &[],
+                        primary_temporal_layer: Some(lid),
+                    },
+                )
+            });
+            let pill_rect = settled.value.1;
+            let swipe_r = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Swipe")
+                .expect("Swipe button");
+            let fade_r = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Fade")
+                .expect("Fade button");
+            let diff_r = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Δ Diff")
+                .expect("Δ Diff button");
+            let done_r = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Done")
+                .expect("Done button");
+            captured.push((pill_rect, swipe_r, fade_r, diff_r, done_r));
+        }
+
+        let (base_pill, base_swipe, base_fade, base_diff, base_done) = captured[0];
+        for (idx, (pill, swipe_r, fade_r, diff_r, done_r)) in
+            captured.iter().copied().enumerate().skip(1)
+        {
+            assert!(
+                (pill.left() - base_pill.left()).abs() <= 1.0
+                    && (pill.right() - base_pill.right()).abs() <= 1.0,
+                "mode {idx}: Compare Bar pill jumped horizontally: base={base_pill:?}, cur={pill:?}"
+            );
+            assert!(
+                (swipe_r.min.x - base_swipe.min.x).abs() <= 1.0
+                    && (fade_r.min.x - base_fade.min.x).abs() <= 1.0
+                    && (diff_r.min.x - base_diff.min.x).abs() <= 1.0
+                    && (done_r.min.x - base_done.min.x).abs() <= 1.0,
+                "mode {idx}: Compare Bar buttons shifted sideways: swipe=({base_swipe:?} -> {swipe_r:?}), fade=({base_fade:?} -> {fade_r:?}), diff=({base_diff:?} -> {diff_r:?}), done=({base_done:?} -> {done_r:?})"
+            );
         }
     }
 }

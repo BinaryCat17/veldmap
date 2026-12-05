@@ -824,7 +824,7 @@ pub(super) fn show_vector_card(
             ui.set_width(ui.available_width());
             let mut tip = if vec_layer.format == VectorFormatKind::DrawnAoi {
                 format!(
-                    "{} — Drawn AOI (save as .gpkg or .geojson to keep)",
+                    "{} — Drawn AOI (saved inline with workspace; export as .gpkg or .geojson for external GIS)",
                     vec_layer.name
                 )
             } else {
