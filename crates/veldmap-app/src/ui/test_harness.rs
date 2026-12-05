@@ -337,6 +337,8 @@ pub(super) fn sample_cop_dem_layer(id: LayerId) -> LayerSummary {
                 failed_geocells: 0,
                 last_error: None,
                 too_coarse: false,
+                is_offline: false,
+                auto_stream_paused: false,
                 relief: ReliefSummary {
                     mode: ReliefMode::Hillshade,
                     blend_mode: ReliefBlendMode::Multiply,

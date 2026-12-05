@@ -45,7 +45,10 @@ use super::{EditPersist, LayerUiAction};
 
 const CARD_ICON_BTN_PT: f32 = 20.0;
 
-fn dem_mosaic_calm_status(dm: &DemMosaicSummary, tiles_in_flight: bool) -> (String, String, bool) {
+pub(super) fn dem_mosaic_calm_status(
+    dm: &DemMosaicSummary,
+    tiles_in_flight: bool,
+) -> (String, String, bool) {
     let target_land = dm
         .visible_geocells
         .saturating_sub(dm.visible_ocean_geocells);
@@ -73,6 +76,16 @@ fn dem_mosaic_calm_status(dm: &DemMosaicSummary, tiles_in_flight: bool) -> (Stri
             "Loading 30 m terrain…".to_owned()
         };
         (label, telemetry, false)
+    } else if target_land > 0 && dm.visible_open_geocells == 0 {
+        if dm.failed_geocells > 0 {
+            ("Terrain load failed".to_owned(), telemetry, true)
+        } else if dm.is_offline {
+            ("Offline · no cached terrain".to_owned(), telemetry, true)
+        } else if dm.auto_stream_paused {
+            ("Paused · no cached terrain".to_owned(), telemetry, true)
+        } else {
+            ("Waiting for 30 m terrain…".to_owned(), telemetry, false)
+        }
     } else if dm.regional_overview {
         ("Ready · Regional overview".to_owned(), telemetry, false)
     } else {

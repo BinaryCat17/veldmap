@@ -112,6 +112,8 @@ fn sample_dem_drape(id: u64, visible: bool) -> LayerSummary {
             regional_overview: false,
             too_coarse: false,
             last_error: None,
+            is_offline: false,
+            auto_stream_paused: false,
         })),
     }
 }

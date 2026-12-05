@@ -1652,7 +1652,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             coords: vec![g_open],
             tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
         });
-        let loads = dm.take_geocells_to_load(shutdown, || {
+        let loads = dm.take_geocells_to_load(true, shutdown, || {
             let s = seq;
             seq += 1;
             s
@@ -1671,7 +1671,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             coords: vec![g_ocean],
             tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
         });
-        let loads = dm.take_geocells_to_load(shutdown, || {
+        let loads = dm.take_geocells_to_load(true, shutdown, || {
             let s = seq;
             seq += 1;
             s
@@ -1690,7 +1690,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             coords: vec![g_fail],
             tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
         });
-        let loads = dm.take_geocells_to_load(shutdown, || {
+        let loads = dm.take_geocells_to_load(true, shutdown, || {
             let s = seq;
             seq += 1;
             s

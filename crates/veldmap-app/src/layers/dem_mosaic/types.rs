@@ -120,6 +120,8 @@ pub(crate) struct DemMosaicSummary {
     pub(crate) regional_overview: bool,
     pub(crate) too_coarse: bool,
     pub(crate) max_open_geocells: usize,
+    pub(crate) is_offline: bool,
+    pub(crate) auto_stream_paused: bool,
 }
 
 /// Non-blocking geocell open job emitted by [`super::DemMosaicLayerData::take_geocells_to_load`].
@@ -127,6 +129,7 @@ pub(in crate::layers) struct PendingGeocellLoad {
     pub(in crate::layers) coord: GeocellCoord,
     pub(in crate::layers) open_seq: u64,
     pub(in crate::layers) url: String,
+    pub(in crate::layers) allow_network: bool,
     pub(in crate::layers) cancel: CancelToken,
 }
 
@@ -134,8 +137,9 @@ pub(in crate::layers) struct PendingGeocellLoad {
 pub(in crate::layers) enum DemMosaicGeocellComplete {
     Opened(Box<RasterAsset>),
     NotFound,
-    /// Aborted because Offline Mode is active; leave geocell unloaded without
-    /// poisoning `failed_geocells`.
+    /// Cache-only miss while Offline Mode or `Pause / Metered` is active; leave
+    /// geocell unloaded without poisoning `failed_geocells` and suppress
+    /// repeated cache probes until returning online / resuming or `RetryFailed`.
     Offline,
     /// Remote I/O worker pool was momentarily saturated; leave geocell unloaded
     /// without poisoning `failed_geocells` and retry after submit backoff.

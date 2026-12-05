@@ -77,6 +77,7 @@ pub(in crate::layers) struct DemMosaicLayerData {
     slots: AsyncSlotCache<GeocellCoord, SceneContent>,
     was_visible: HashSet<GeocellCoord>,
     negative_ocean: GeocellBitset,
+    offline_missed: HashSet<GeocellCoord>,
     visible_geocells: Vec<GeocellCoord>,
     deactivated_streams: Vec<StreamKey>,
     lod_tier: DemMosaicLodTier,
@@ -107,6 +108,7 @@ impl DemMosaicLayerData {
             slots: AsyncSlotCache::new(MAX_OPEN_GEOCELLS, MAX_IN_FLIGHT_GEOCELL_OPENS),
             was_visible: HashSet::new(),
             negative_ocean: GeocellBitset::new(),
+            offline_missed: HashSet::new(),
             visible_geocells: Vec::new(),
             deactivated_streams: Vec::new(),
             lod_tier: DemMosaicLodTier::TooCoarse,
@@ -144,8 +146,23 @@ impl DemMosaicLayerData {
         self.style.apply_edit(edit)
     }
 
+    /// Clear suppressed offline/paused cache-miss geocells so returning online
+    /// or resuming auto-streaming retries them immediately.
+    pub(in crate::layers) fn clear_offline_misses(&mut self) -> bool {
+        let had = !self.offline_missed.is_empty();
+        self.offline_missed.clear();
+        had
+    }
+
     pub(in crate::layers) fn retry_failed(&mut self) -> bool {
-        self.slots.clear_failed() > 0
+        let cleared_failed = self.slots.clear_failed() > 0;
+        let cleared_offline = self.clear_offline_misses();
+        cleared_failed || cleared_offline
+    }
+
+    #[cfg(test)]
+    pub(in crate::layers) fn is_offline_missed(&self, coord: GeocellCoord) -> bool {
+        self.offline_missed.contains(&coord)
     }
 
     pub(in crate::layers) fn vertical_label(&self) -> &'static str {
@@ -285,8 +302,14 @@ impl DemMosaicLayerData {
 
     /// Cancel any in-flight geocell opens that have panned out of view and
     /// enqueue up to [`MAX_IN_FLIGHT_GEOCELL_OPENS`] closest visible geocells.
+    ///
+    /// When `allow_network` is `false` (Offline Mode or `Pause / Metered`),
+    /// still emits cache-only open probes for visible geocells not yet recorded
+    /// in `offline_missed`, pruning `offline_missed` to the visible set so
+    /// panning away and back cleanly re-checks warm disk caches.
     pub(in crate::layers) fn take_geocells_to_load(
         &mut self,
+        allow_network: bool,
         parent_cancel: &CancelToken,
         mut alloc_seq: impl FnMut() -> u64,
     ) -> Vec<PendingGeocellLoad> {
@@ -300,6 +323,11 @@ impl DemMosaicLayerData {
         // Drop transient errors for geocells that panned away so panning back
         // retries cleanly without requiring a manual click.
         self.slots.clear_failed_except(&keep);
+        if allow_network {
+            self.offline_missed.clear();
+        } else {
+            self.offline_missed.retain(|coord| keep.contains(coord));
+        }
 
         if self.too_coarse() {
             return Vec::new();
@@ -311,7 +339,10 @@ impl DemMosaicLayerData {
             if self.slots.in_flight_count() >= MAX_IN_FLIGHT_GEOCELL_OPENS {
                 break;
             }
-            if !self.slots.is_unloaded(&coord) || self.negative_ocean.contains(&coord) {
+            if !self.slots.is_unloaded(&coord)
+                || self.negative_ocean.contains(&coord)
+                || self.offline_missed.contains(&coord)
+            {
                 continue;
             }
             let open_seq = alloc_seq();
@@ -323,6 +354,7 @@ impl DemMosaicLayerData {
                 coord,
                 open_seq,
                 url,
+                allow_network,
                 cancel,
             });
         }
@@ -349,6 +381,7 @@ impl DemMosaicLayerData {
         let mut evicted_streams = Vec::new();
         match outcome {
             DemMosaicGeocellComplete::Opened(asset) => {
+                self.offline_missed.remove(&coord);
                 let content = SceneContent::Single(asset);
                 content.record_seen_into(&mut self.slots);
                 let visible_set: HashSet<GeocellCoord> = if self.too_coarse() {
@@ -373,13 +406,19 @@ impl DemMosaicLayerData {
                 }
             }
             DemMosaicGeocellComplete::NotFound => {
+                self.offline_missed.remove(&coord);
                 let _ = self.slots.defer_retry(&coord, open_seq);
                 self.record_negative_ocean(coord);
             }
-            DemMosaicGeocellComplete::Offline | DemMosaicGeocellComplete::Busy => {
+            DemMosaicGeocellComplete::Offline => {
+                let _ = self.slots.defer_retry(&coord, open_seq);
+                self.offline_missed.insert(coord);
+            }
+            DemMosaicGeocellComplete::Busy => {
                 let _ = self.slots.defer_retry(&coord, open_seq);
             }
             DemMosaicGeocellComplete::Failed(err) => {
+                self.offline_missed.remove(&coord);
                 tracing::warn!(
                     geocell = %coord.short_label(),
                     error = %err,
@@ -499,7 +538,16 @@ impl DemMosaicLayerData {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::layers) fn to_summary(&self) -> DemMosaicSummary {
+        self.to_summary_with_network(false, false)
+    }
+
+    pub(in crate::layers) fn to_summary_with_network(
+        &self,
+        is_offline: bool,
+        auto_stream_paused: bool,
+    ) -> DemMosaicSummary {
         let gutter_fallback = self
             .slots
             .ready_values()
@@ -528,6 +576,8 @@ impl DemMosaicLayerData {
             regional_overview: matches!(self.lod_tier, DemMosaicLodTier::RegionalOverview),
             too_coarse: self.too_coarse(),
             max_open_geocells: MAX_OPEN_GEOCELLS,
+            is_offline,
+            auto_stream_paused,
         }
     }
 

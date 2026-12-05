@@ -47,9 +47,11 @@ pub(in crate::layers) struct DemMosaicGeocellOpenPayload {
 
 impl RemoteOpenTracker {
     /// Queue a non-blocking HTTP Range + IFD open for a single `1°×1°`
-    /// `DemMosaic` geocell via [`Self::spawn_remote_single`], routing HTTP
-    /// `404` cleanly to [`DemMosaicGeocellOutcome::NotFound`] for negative
-    /// ocean caching.
+    /// `DemMosaic` geocell via [`Self::spawn_remote_single_with_policy`],
+    /// allowing warm `cog_headers` hits to open locally with zero HTTP even
+    /// under `--offline` air-gap (`net == None`), runtime Offline Mode, or
+    /// `Pause / Metered`, while routing HTTP `404` cleanly to
+    /// [`DemMosaicGeocellOutcome::NotFound`] for negative ocean caching.
     pub(in crate::layers) fn begin_open_dem_mosaic_geocell(
         &self,
         runtime: &Arc<OverlayRuntime>,
@@ -61,6 +63,7 @@ impl RemoteOpenTracker {
             coord,
             open_seq,
             url,
+            allow_network,
             cancel,
         } = load;
         let remote = RemoteCogSourceSpec {
@@ -79,10 +82,12 @@ impl RemoteOpenTracker {
         };
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
-        self.spawn_remote_single(
+        self.spawn_remote_single_with_policy(
             runtime,
             workspace_epoch,
             remote,
+            false,
+            allow_network,
             cancel,
             move |meta, res| {
                 let outcome = match res {

@@ -530,8 +530,10 @@ fn timeline_summary_fields(layer: &OverlayLayer, tl: &TimelineLayerData) -> Laye
 fn dem_mosaic_summary_fields(
     layer: &OverlayLayer,
     dm: &DemMosaicLayerData,
+    is_offline: bool,
+    auto_stream_paused: bool,
 ) -> LayerKindSummaryFields {
-    let summary = dm.to_summary();
+    let summary = dm.to_summary_with_network(is_offline, auto_stream_paused);
     let sample_info = format!(
         "Global 1°×1° DEM Mosaic · {} · {}/{} open",
         dm.vertical_label(),
@@ -823,7 +825,9 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),
-            LayerKind::DemMosaic(dm) => dem_mosaic_summary_fields(self, dm),
+            LayerKind::DemMosaic(dm) => {
+                dem_mosaic_summary_fields(self, dm, is_offline, auto_stream_paused)
+            }
             LayerKind::CatalogMosaic(cm) => {
                 catalog_mosaic_summary_fields(self, cm, is_offline, auto_stream_paused)
             }

@@ -1775,3 +1775,499 @@ fn bare_basemap_click_does_not_open_point_readout_while_alt_click_and_vector_hit
     scene.finish_shutdown();
     storage.finish_shutdown();
 }
+
+#[test]
+fn warm_restart_dem_mosaic_opens_and_renders_air_gapped_and_runtime_offline_with_zero_http() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::geo::Camera;
+    use veldmap_net::test_support::MockHttpResponse;
+    use veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes;
+
+    use crate::layers::{DemMosaicOpenRequest, GeocellCoord, LayerSummaryKind};
+
+    let n47_e010 = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 64, 32, |lat, lon| {
+            (1200.0 + (lat - 47.0) * 500.0 + (lon - 10.0) * 200.0) as f32
+        })
+        .expect("build N47 E010 synthetic DEM COG"),
+    );
+    let n46_e008 = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(46, 8, 64, 32, |lat, lon| {
+            (1800.0 + (lat - 46.0) * 400.0 + (lon - 8.0) * 150.0) as f32
+        })
+        .expect("build N46 E008 synthetic DEM COG"),
+    );
+    let n44_e005 = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(44, 5, 64, 32, |lat, lon| {
+            (900.0 + (lat - 44.0) * 300.0 + (lon - 5.0) * 100.0) as f32
+        })
+        .expect("build N44 E005 synthetic DEM COG"),
+    );
+
+    let url_suffix = |lat: i16, lon: i16| {
+        GeocellCoord::new(lat, lon)
+            .expect("valid geocell")
+            .cop_dem_glo30_url("")
+    };
+    let path_n47_e010 = url_suffix(47, 10);
+    let path_n46_e008 = url_suffix(46, 8);
+    let path_n44_e005 = url_suffix(44, 5);
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let n47_hits = Arc::new(AtomicUsize::new(0));
+    let n44_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&http_hits);
+    let n47_hits_srv = Arc::clone(&n47_hits);
+    let n44_hits_srv = Arc::clone(&n44_hits);
+    let b47_srv = Arc::clone(&n47_e010);
+    let b46_srv = Arc::clone(&n46_e008);
+    let b44_srv = Arc::clone(&n44_e005);
+    let p47_srv = path_n47_e010;
+    let p46_srv = path_n46_e008;
+    let p44_srv = path_n44_e005;
+
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        let p = req.path();
+        if p == p47_srv {
+            n47_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return Some(serve_byte_range(
+                &b47_srv,
+                req.header("range"),
+                Some("\"cop-dem-n47e010-v1\""),
+            ));
+        }
+        if p == p46_srv {
+            return Some(serve_byte_range(
+                &b46_srv,
+                req.header("range"),
+                Some("\"cop-dem-n46e008-v1\""),
+            ));
+        }
+        if p == p44_srv {
+            n44_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return Some(serve_byte_range(
+                &b44_srv,
+                req.header("range"),
+                Some("\"cop-dem-n44e005-v1\""),
+            ));
+        }
+        Some(MockHttpResponse::status(404, "Not Found", Vec::new()))
+    });
+
+    let dir = TestTempDir::new("scene-warm-offline-dem-mosaic");
+    let paths = StoragePaths::with_root(dir.path());
+    let budget = MemoryBudget::default();
+    let base_url = server.base_url();
+    let cam_cached = Camera::at(47.5, 10.5, 45_000.0);
+    let cam_uncached_airgap = Camera::at(45.5, 6.5, 45_000.0);
+    let cam_uncached_runtime = Camera::at(46.5, 8.5, 45_000.0);
+    let cam_uncached_paused = Camera::at(44.5, 5.5, 45_000.0);
+
+    let make_dem_req = || DemMosaicOpenRequest {
+        custom_base_url: Some(base_url.clone()),
+        ..DemMosaicOpenRequest::cop_dem_glo30()
+    };
+
+    // --- Session 1 (Online): warm `cog_headers` and `tiles.sqlite3` for N47 E010 ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+        let catalog_disk = storage.catalog_cache().expect("catalog cache");
+        let tile_disk = storage.disk_cache().expect("tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(Arc::clone(&tile_disk)),
+            Some(Arc::clone(&catalog_disk)),
+            wakeup,
+            &budget,
+            OfflinePolicy::Online,
+        )
+        .expect("online scene");
+
+        let layer_id = scene
+            .open_dem_mosaic(make_dem_req())
+            .expect("open online dem mosaic");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut warmed = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_cached, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm) if dm.visible_open_geocells >= 1
+                    )
+            });
+            let tile_cached = tile_disk.stats().is_ok_and(|st| st.tile_count >= 1);
+            if open_ready && tile_cached {
+                warmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            warmed,
+            "online session must open COP-DEM geocell and persist at least one tile into tiles.sqlite3"
+        );
+        let cstats = catalog_disk.stats().expect("catalog stats");
+        assert!(
+            cstats.cog_header_count >= 1,
+            "cog_headers must be populated by online DemMosaic open"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    let hits_after_online = http_hits.load(Ordering::SeqCst);
+    assert!(
+        hits_after_online >= 1,
+        "online DEM warm-up must have used HTTP"
+    );
+
+    // --- Session 2 (Warm Restart in `--offline` AirGapped mode: net == None!) ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+        let catalog_disk = storage.catalog_cache().expect("reopen catalog cache");
+        let tile_disk = storage.disk_cache().expect("reopen tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(tile_disk),
+            Some(catalog_disk),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("air-gapped warm restart scene");
+        assert!(
+            !scene.has_net_context(),
+            "AirGapped warm restart must NEVER construct NetContext"
+        );
+        assert!(scene.is_offline());
+
+        let layer_id = scene
+            .open_dem_mosaic(make_dem_req())
+            .expect("open air-gapped dem mosaic");
+
+        // Cached geocell N47 E010 must open from `cog_headers` and queue tile upload from `tiles.sqlite3` with 0 HTTP!
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut rendered_airgap = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_cached, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_open_geocells >= 1 && dm.is_offline && dm.failed_geocells == 0
+                    )
+            });
+            let uploaded_dem_tile = scene
+                .pending_uploads
+                .queued_keys_snapshot()
+                .iter()
+                .any(|k| k.source != SourceId::BUNDLED_BASEMAP);
+            if open_ready && uploaded_dem_tile {
+                rendered_airgap = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rendered_airgap,
+            "AirGapped warm restart (net=None) must open cached DEM geocell from cog_headers and queue tiles.sqlite3 tiles"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_after_online,
+            "AirGapped DEM warm restart must issue ZERO HTTP requests"
+        );
+
+        // Panning to an uncached geocell under AirGapped must settle into `offline_missed`
+        // (0 loading, 0 failed, 0 visible open, is_offline=true) with 0 HTTP and zero spinning.
+        let miss_deadline = Instant::now() + Duration::from_secs(5);
+        let mut settled_miss = false;
+        while Instant::now() < miss_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_airgap, 640, 480, 1.0, false, false);
+            let settled = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_geocells >= 1
+                                && dm.visible_open_geocells == 0
+                                && dm.loading_geocells == 0
+                                && dm.failed_geocells == 0
+                                && dm.is_offline
+                    )
+            });
+            if settled {
+                settled_miss = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            settled_miss,
+            "uncached AirGapped DEM geocell must settle cleanly into offline_missed without errors or stuck loading"
+        );
+        // Pump several more frames to ensure `offline_missed` suppresses re-spawns.
+        for _ in 0..4 {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_airgap, 640, 480, 1.0, false, false);
+            let still_idle = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm) if dm.loading_geocells == 0
+                    )
+            });
+            assert!(
+                still_idle,
+                "offline_missed must prevent per-frame re-spawning while offline"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(http_hits.load(Ordering::SeqCst), hits_after_online);
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    // --- Session 3 (Warm Restart in RuntimeOffline -> Online -> Pause/Metered -> Resume) ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let catalog_disk = storage.catalog_cache().expect("reopen catalog cache");
+        let tile_disk = storage.disk_cache().expect("reopen tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(tile_disk),
+            Some(catalog_disk),
+            wakeup,
+            &budget,
+            OfflinePolicy::RuntimeOffline,
+        )
+        .expect("runtime offline warm restart scene");
+        assert!(scene.has_net_context());
+        assert!(scene.is_offline());
+
+        let layer_id = scene
+            .open_dem_mosaic(make_dem_req())
+            .expect("open runtime-offline dem mosaic");
+
+        // 1. Warm cached N47 E010 opens and queues tiles.sqlite3 tiles with ZERO HTTP.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut rendered_offline = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_cached, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_open_geocells >= 1 && dm.is_offline && dm.failed_geocells == 0
+                    )
+            });
+            let uploaded_dem_tile = scene
+                .pending_uploads
+                .queued_keys_snapshot()
+                .iter()
+                .any(|k| k.source != SourceId::BUNDLED_BASEMAP);
+            if open_ready && uploaded_dem_tile {
+                rendered_offline = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rendered_offline,
+            "RuntimeOffline warm restart must open cached DEM geocell and queue tiles.sqlite3 tiles"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_after_online,
+            "RuntimeOffline warm restart must issue ZERO HTTP requests"
+        );
+
+        // 2. Pan to uncached N46 E008 while still RuntimeOffline -> settles cleanly in offline_missed (0 HTTP).
+        let miss_deadline = Instant::now() + Duration::from_secs(5);
+        let mut runtime_miss_settled = false;
+        while Instant::now() < miss_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_runtime, 640, 480, 1.0, false, false);
+            let settled = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_geocells >= 1
+                                && dm.visible_open_geocells == 0
+                                && dm.loading_geocells == 0
+                                && dm.failed_geocells == 0
+                                && dm.is_offline
+                    )
+            });
+            if settled {
+                runtime_miss_settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            runtime_miss_settled,
+            "RuntimeOffline uncached geocell must settle cleanly into offline_missed"
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), hits_after_online);
+
+        // 3. Switch Offline -> Online WITHOUT moving the camera: `clear_offline_misses()`
+        //    automatically opens N46 E008 over HTTP!
+        assert_eq!(scene.set_offline_mode(false), Ok(true));
+        let online_deadline = Instant::now() + Duration::from_secs(8);
+        let mut recovered_online = false;
+        while Instant::now() < online_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_runtime, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_open_geocells >= 1 && !dm.is_offline
+                    )
+            });
+            if open_ready {
+                recovered_online = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovered_online,
+            "returning Online must clear offline_missed and open deferred DEM geocell automatically"
+        );
+
+        // 4. Engage Pause / Metered: a fresh DemMosaic over cached N47 E010 opens from
+        //    `cog_headers` with 0 HTTP, while uncached N44 E005 settles cleanly into
+        //    `offline_missed` with 0 HTTP and `auto_stream_paused = true`, then unpausing
+        //    automatically fetches N44 E005.
+        assert_eq!(scene.set_scene_clock_paused(true), Ok(true));
+        let n47_before_pause = n47_hits.load(Ordering::SeqCst);
+        let paused_layer_id = scene
+            .open_dem_mosaic(make_dem_req())
+            .expect("open paused dem mosaic");
+        let paused_cache_deadline = Instant::now() + Duration::from_secs(5);
+        let mut paused_cache_opened = false;
+        while Instant::now() < paused_cache_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_cached, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == paused_layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_open_geocells >= 1 && dm.auto_stream_paused
+                    )
+            });
+            if open_ready {
+                paused_cache_opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            paused_cache_opened,
+            "Pause/Metered DemMosaic must still open cached geocells from cog_headers"
+        );
+        assert_eq!(
+            n47_hits.load(Ordering::SeqCst),
+            n47_before_pause,
+            "Pause/Metered cached DEM open must issue ZERO HTTP requests for N47 E010"
+        );
+
+        let pause_miss_deadline = Instant::now() + Duration::from_secs(5);
+        let mut paused_miss_settled = false;
+        while Instant::now() < pause_miss_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_paused, 640, 480, 1.0, false, false);
+            let settled = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_geocells >= 1
+                                && dm.visible_open_geocells == 0
+                                && dm.loading_geocells == 0
+                                && dm.failed_geocells == 0
+                                && dm.auto_stream_paused
+                    )
+            });
+            if settled {
+                paused_miss_settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            paused_miss_settled,
+            "Pause/Metered uncached DEM geocell must settle cleanly into offline_missed"
+        );
+        assert_eq!(
+            n44_hits.load(Ordering::SeqCst),
+            0,
+            "Pause/Metered uncached DEM geocell must issue ZERO HTTP requests"
+        );
+
+        assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
+        let unpause_deadline = Instant::now() + Duration::from_secs(8);
+        let mut recovered_unpause = false;
+        while Instant::now() < unpause_deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(cam_uncached_paused, 640, 480, 1.0, false, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::DemMosaic(dm)
+                            if dm.visible_open_geocells >= 1 && !dm.auto_stream_paused
+                    )
+            });
+            if open_ready {
+                recovered_unpause = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovered_unpause,
+            "unpausing Pause/Metered must clear offline_missed and open deferred DEM geocell"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+}

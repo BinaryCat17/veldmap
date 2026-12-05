@@ -416,7 +416,7 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
         coords: vec![c0, c1],
         tier: DemMosaicLodTier::Detailed,
     });
-    let batch1 = dm.take_geocells_to_load(&root_cancel, || {
+    let batch1 = dm.take_geocells_to_load(true, &root_cancel, || {
         let s = seq;
         seq += 1;
         s
@@ -435,7 +435,7 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
         coords: vec![c0],
         tier: DemMosaicLodTier::Detailed,
     });
-    let batch2 = dm.take_geocells_to_load(&root_cancel, || {
+    let batch2 = dm.take_geocells_to_load(true, &root_cancel, || {
         let s = seq;
         seq += 1;
         s
@@ -464,7 +464,7 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
             coords: vec![coord],
             tier: DemMosaicLodTier::Detailed,
         });
-        let loads = dm.take_geocells_to_load(&root_cancel, || {
+        let loads = dm.take_geocells_to_load(true, &root_cancel, || {
             let s = seq;
             seq += 1;
             s
@@ -666,7 +666,7 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_cap_and_tracks_all_seen_sources
             coords: vec![coord],
             tier: DemMosaicLodTier::Detailed,
         });
-        let loads = dm.take_geocells_to_load(&cancel, || {
+        let loads = dm.take_geocells_to_load(true, &cancel, || {
             let s = seq;
             seq += 1;
             s
@@ -879,4 +879,92 @@ fn mont_blanc_500km_regional_overview_handles_wide_and_hidpi_viewports_and_clamp
             "3,000 km orbital view must exit RegionalOverview into TooCoarse"
         );
     }
+}
+
+#[test]
+fn dem_mosaic_offline_missed_suppresses_retries_prunes_offscreen_and_clears_online() {
+    let mut dm = DemMosaicLayerData::from_request(DemMosaicOpenRequest::cop_dem_glo30());
+    let root_cancel = CancelToken::new();
+    let mut seq = 1u64;
+    let mut next_seq = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+
+    let c0 = GeocellCoord::new(47, 10).expect("c0");
+    let c1 = GeocellCoord::new(47, 11).expect("c1");
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+        coords: vec![c0, c1],
+        tier: DemMosaicLodTier::Detailed,
+    });
+
+    // Offline cache-only pass spawns both geocells with `allow_network = false`.
+    let batch = dm.take_geocells_to_load(false, &root_cancel, &mut next_seq);
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|l| !l.allow_network));
+
+    // Cache misses record in `offline_missed` without poisoning `failed_geocells`.
+    dm.complete_geocell_open(c0, batch[0].open_seq, DemMosaicGeocellComplete::Offline)
+        .expect("c0 offline");
+    dm.complete_geocell_open(c1, batch[1].open_seq, DemMosaicGeocellComplete::Offline)
+        .expect("c1 offline");
+    assert!(dm.is_offline_missed(c0));
+    assert!(dm.is_offline_missed(c1));
+    let summary = dm.to_summary_with_network(true, false);
+    assert_eq!(summary.failed_geocells, 0);
+    assert_eq!(summary.loading_geocells, 0);
+    assert!(summary.is_offline);
+    assert!(!summary.auto_stream_paused);
+
+    // Subsequent offline frames must NOT spin re-spawning missed geocells.
+    let retry_while_offline = dm.take_geocells_to_load(false, &root_cancel, &mut next_seq);
+    assert!(
+        retry_while_offline.is_empty(),
+        "offline-missed geocells must not spin while still offline"
+    );
+
+    // Panning away from c1 prunes c1 from `offline_missed` while keeping visible c0.
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+        coords: vec![c0],
+        tier: DemMosaicLodTier::Detailed,
+    });
+    assert!(
+        dm.take_geocells_to_load(false, &root_cancel, &mut next_seq)
+            .is_empty()
+    );
+    assert!(dm.is_offline_missed(c0));
+    assert!(
+        !dm.is_offline_missed(c1),
+        "panned-away geocell must be pruned from offline_missed"
+    );
+
+    // `retry_failed()` clears `offline_missed` and returns true.
+    assert!(dm.retry_failed());
+    assert!(!dm.is_offline_missed(c0));
+
+    // Re-mark c0 as offline-missed, then verify `clear_offline_misses()` and returning online.
+    let again = dm.take_geocells_to_load(false, &root_cancel, &mut next_seq);
+    assert_eq!(again.len(), 1);
+    dm.complete_geocell_open(c0, again[0].open_seq, DemMosaicGeocellComplete::Offline)
+        .expect("c0 offline again");
+    assert!(dm.is_offline_missed(c0));
+    assert!(dm.clear_offline_misses());
+    assert!(!dm.clear_offline_misses());
+
+    // Returning online (`allow_network = true`) also clears `offline_missed` automatically.
+    let offline_again = dm.take_geocells_to_load(false, &root_cancel, &mut next_seq);
+    assert_eq!(offline_again.len(), 1);
+    dm.complete_geocell_open(
+        c0,
+        offline_again[0].open_seq,
+        DemMosaicGeocellComplete::Offline,
+    )
+    .expect("c0 offline third");
+    assert!(dm.is_offline_missed(c0));
+
+    let online_loads = dm.take_geocells_to_load(true, &root_cancel, &mut next_seq);
+    assert_eq!(online_loads.len(), 1);
+    assert!(online_loads[0].allow_network);
+    assert!(!dm.is_offline_missed(c0));
 }

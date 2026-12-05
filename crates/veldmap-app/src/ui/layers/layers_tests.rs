@@ -1304,3 +1304,55 @@ fn relief_four_mode_segmented_control_fits_inside_240pt_left_layers_card_without
     });
     assert!(elev_act.is_some());
 }
+
+#[test]
+fn dem_mosaic_calm_status_surfaces_honest_offline_paused_and_failed_states() {
+    let mut dem = sample_cop_dem_layer(LayerId::from_raw_for_test(91));
+    let LayerSummaryKind::DemMosaic(ref mut dm) = dem.kind else {
+        panic!("expected DemMosaic summary");
+    };
+
+    // Cached/open geocell reports Ready cleanly (even while offline!).
+    dm.visible_geocells = 4;
+    dm.visible_open_geocells = 1;
+    dm.open_geocells = 1;
+    dm.is_offline = true;
+    dm.regional_overview = true;
+    let (ready_reg, _, warn_reg) = super::card::dem_mosaic_calm_status(dm, false);
+    assert_eq!(ready_reg, "Ready · Regional overview");
+    assert!(!warn_reg);
+
+    // 0 open geocells while offline must NOT falsely claim "Ready · Regional overview".
+    dm.open_geocells = 0;
+    dm.visible_open_geocells = 0;
+    let (status_off, _, warn_off) = super::card::dem_mosaic_calm_status(dm, false);
+    assert_eq!(status_off, "Offline · no cached terrain");
+    assert!(warn_off);
+
+    // 0 visible open geocells while paused reports Paused honestly (even if an off-screen geocell is open).
+    dm.open_geocells = 2;
+    dm.visible_open_geocells = 0;
+    dm.is_offline = false;
+    dm.auto_stream_paused = true;
+    dm.regional_overview = false;
+    let (status_paused, _, warn_paused) = super::card::dem_mosaic_calm_status(dm, false);
+    assert_eq!(status_paused, "Paused · no cached terrain");
+    assert!(warn_paused);
+
+    // 0 visible open geocells with failed geocells reports Terrain load failed.
+    dm.auto_stream_paused = false;
+    dm.failed_geocells = 1;
+    let (status_err, _, warn_err) = super::card::dem_mosaic_calm_status(dm, false);
+    assert_eq!(status_err, "Terrain load failed");
+    assert!(warn_err);
+
+    // Pure ocean viewport (all visible geocells negatively cached as ocean) stays Ready.
+    dm.failed_geocells = 0;
+    dm.is_offline = true;
+    dm.visible_geocells = 4;
+    dm.visible_ocean_geocells = 4;
+    dm.visible_open_geocells = 0;
+    let (status_ocean, _, warn_ocean) = super::card::dem_mosaic_calm_status(dm, false);
+    assert_eq!(status_ocean, "Ready · 30 m terrain");
+    assert!(!warn_ocean);
+}

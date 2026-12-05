@@ -121,7 +121,9 @@ impl OverlayManager {
         let workspace_epoch = self.runtime.workspace_epoch();
         let workspace_cancel = self.workspace_cancel.clone();
 
+        let has_net = self.runtime.net().is_some();
         let halted = self.runtime.is_auto_streaming_halted();
+        let allow_network = has_net && !halted;
         let mut state_changed = false;
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
@@ -133,11 +135,13 @@ impl OverlayManager {
                 LayerKind::DemMosaic(dm) => {
                     let prev_snapshot = dm.sync_snapshot();
                     deactivated_streams = dm.take_deactivated_streams();
-                    if !halted {
-                        to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
-                            alloc_seq(&mut self.next_async_open_seq)
-                        });
-                    }
+                    // Even under `--offline` (`net = None`), runtime Offline
+                    // Mode, or `Pause / Metered`, run with `allow_network = false`
+                    // so warm `cog_headers` and `tiles.sqlite3` caches still
+                    // open and render with zero HTTP.
+                    to_spawn = dm.take_geocells_to_load(allow_network, &workspace_cancel, || {
+                        alloc_seq(&mut self.next_async_open_seq)
+                    });
                     state_changed = prev_snapshot != dm.sync_snapshot();
                 }
                 LayerKind::BandMath(bm) => {
@@ -145,13 +149,11 @@ impl OverlayManager {
                         if let Some(dm) = band.as_dem_mosaic_mut() {
                             let prev_snapshot = dm.sync_snapshot();
                             deactivated_streams.extend(dm.take_deactivated_streams());
-                            if !halted {
-                                to_spawn.extend(
-                                    dm.take_geocells_to_load(&workspace_cancel, || {
-                                        alloc_seq(&mut self.next_async_open_seq)
-                                    }),
-                                );
-                            }
+                            to_spawn.extend(dm.take_geocells_to_load(
+                                allow_network,
+                                &workspace_cancel,
+                                || alloc_seq(&mut self.next_async_open_seq),
+                            ));
                             if prev_snapshot != dm.sync_snapshot() {
                                 state_changed = true;
                             }
@@ -245,10 +247,10 @@ impl OverlayManager {
             return;
         }
 
-        let is_deferred = matches!(
-            outcome,
-            DemMosaicGeocellOutcome::Busy | DemMosaicGeocellOutcome::Offline
-        );
+        let is_offline = matches!(outcome, DemMosaicGeocellOutcome::Offline);
+        let is_busy = matches!(outcome, DemMosaicGeocellOutcome::Busy);
+        let is_deferred = is_offline || is_busy;
+        let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let complete = match outcome {
             DemMosaicGeocellOutcome::Opened(opened) => {
                 let relaid = alloc_seq(&mut self.next_relaid);
@@ -282,7 +284,16 @@ impl OverlayManager {
                 }
             }
             DemMosaicGeocellOutcome::NotFound => DemMosaicGeocellComplete::NotFound,
-            DemMosaicGeocellOutcome::Offline => DemMosaicGeocellComplete::Offline,
+            DemMosaicGeocellOutcome::Offline => {
+                if auto_streaming_halted {
+                    DemMosaicGeocellComplete::Offline
+                } else {
+                    // Linearize against rapid Offline/Pause -> Online toggles:
+                    // auto-streaming is already active again, so reset to
+                    // `Unloaded` without poisoning `offline_missed` and re-sync.
+                    DemMosaicGeocellComplete::Busy
+                }
+            }
             DemMosaicGeocellOutcome::Busy => DemMosaicGeocellComplete::Busy,
             DemMosaicGeocellOutcome::Failed(err) => DemMosaicGeocellComplete::Failed(err),
         };
@@ -313,7 +324,18 @@ impl OverlayManager {
         if !is_deferred {
             mutation.changed = true;
             mutation.topology_changed = true;
-            self.sync_dem_mosaic_geocells(layer_id);
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_dem_mosaic_geocells(layer_id);
+            }
+            self.runtime.request_reschedule();
+        } else if is_offline {
+            // Either `coord` was just recorded in `offline_missed` (freeing an
+            // in-flight slot to probe remaining visible geocells from
+            // `cog_headers`) or auto-streaming resumed while the cache-only
+            // open was in flight and should re-spawn online immediately.
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_dem_mosaic_geocells(layer_id);
+            }
             self.runtime.request_reschedule();
         }
     }

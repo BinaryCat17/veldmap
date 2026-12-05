@@ -246,6 +246,7 @@ impl OverlayManager {
             let id = layer.id();
             match layer.kind_mut() {
                 LayerKind::DemMosaic(dm) => {
+                    any_retried |= dm.clear_offline_misses();
                     any_retried |= dm.retry_failed();
                     dem_ids.push(id);
                 }
@@ -257,6 +258,7 @@ impl OverlayManager {
                 LayerKind::BandMath(bm) if bm.has_dem_mosaic_operand() => {
                     for band in &mut bm.bands {
                         if let Some(dm) = band.as_dem_mosaic_mut() {
+                            any_retried |= dm.clear_offline_misses();
                             any_retried |= dm.retry_failed();
                         }
                     }
