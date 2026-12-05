@@ -47,7 +47,7 @@ impl ColormapId {
             Self::Plasma => "Plasma",
             Self::Turbo => "Turbo",
             Self::RdBu => "RdBu (Diverging)",
-            Self::RdYlGn => "RdYlGn (NDVI)",
+            Self::RdYlGn => "Green–Red (NDVI)",
             Self::BrBG => "BrBG (NDWI)",
             Self::Terrain => "Terrain",
             Self::AspectCyclic => "Aspect (0°–360°)",

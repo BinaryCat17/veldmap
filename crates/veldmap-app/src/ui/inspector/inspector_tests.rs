@@ -105,6 +105,7 @@ fn sample_zonal_with_slope_and_dnbr() -> ZonalSeriesResult {
                 valid_px: 1200,
                 nodata_px: 0,
                 qa_masked_px: 50,
+                sum_w: 1200.0,
                 area_m2: 185_000.0,
                 mean: Some(0.68),
                 std_dev: Some(0.08),
@@ -135,6 +136,7 @@ fn sample_zonal_with_slope_and_dnbr() -> ZonalSeriesResult {
                     valid_px: 200,
                     nodata_px: 0,
                     qa_masked_px: 0,
+                    sum_w: 200.0,
                     area_m2: 185_000.0,
                     mean: Some(24.5),
                     std_dev: Some(3.0),
@@ -512,6 +514,7 @@ fn inspector_analytics_auto_prefers_optical_joins_dem_slope_and_renders_1d_pixel
         Some(InspectorAction::Analytics(AnalyticsUiAction::RunPixel {
             layer_id,
             metric: AnalyticsMetric::Default,
+            series_range: crate::analytics::SeriesRangePreset::Days90,
         })) if layer_id == opt_id
     ));
 }
@@ -758,12 +761,19 @@ fn inspector_table_aligns_header_and_row_columns_and_hides_planar_for_geographic
     ));
     assert!(output_contains_text(&settled.output.shapes, "Boundary #1"));
 
-    // Header columns align pixel-for-pixel with row cells!
-    let hdr_geo = find_text_rect(&settled.output.shapes, "Geodesic").expect("Geodesic header");
-    let row_geo = find_text_rect(&settled.output.shapes, "4.612 km²").expect("Geodesic cell");
+    // Header columns align pixel-for-pixel with row cells (including `Name` <-> `Boundary #1`)!
+    let hdr_name = find_text_rect(&settled.output.shapes, "Name").expect("Name header");
+    let row_name = find_text_rect(&settled.output.shapes, "Boundary #1").expect("Boundary #1 cell");
     assert!(
-        (hdr_geo.left() - row_geo.left()).abs() <= 2.5,
-        "Geodesic header ({hdr_geo:?}) and row cell ({row_geo:?}) must share column X origin"
+        (hdr_name.left() - row_name.left()).abs() <= 2.5,
+        "Name header ({hdr_name:?}) and Boundary #1 ({row_name:?}) must share column X origin with zero stray indentation"
+    );
+
+    let hdr_area = find_text_rect(&settled.output.shapes, "Area").expect("Area header");
+    let row_area = find_text_rect(&settled.output.shapes, "4.612 km²").expect("Area cell");
+    assert!(
+        (hdr_area.left() - row_area.left()).abs() <= 2.5,
+        "Area header ({hdr_area:?}) and row cell ({row_area:?}) must share column X origin"
     );
 
     let hdr_attr = find_text_rect(&settled.output.shapes, "Attributes").expect("Attributes header");
@@ -771,5 +781,799 @@ fn inspector_table_aligns_header_and_row_columns_and_hides_planar_for_geographic
     assert!(
         (hdr_attr.left() - row_attr.left()).abs() <= 2.5,
         "Attributes header ({hdr_attr:?}) and row cell ({row_attr:?}) must share column X origin"
+    );
+    // Singular pluralization: 1 feature (never "1 features").
+    assert!(output_contains_text(&settled.output.shapes, "1 feature"));
+    assert!(!output_contains_text(&settled.output.shapes, "1 features"));
+}
+
+#[test]
+fn inspector_zonal_defaults_current_date_toggles_time_series_presets_kpis_labels_and_legend() {
+    use crate::analytics::{SeriesRangePreset, ZonalTemporalScope};
+    use crate::colormap::ColormapId;
+    use crate::layers::{
+        BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
+    };
+    use veldmap_core::clock::{SceneTemporalMode, UtcDate};
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::expr::DiffSign;
+
+    let s2_id = LayerId::from_raw_for_test(31);
+    let vec_id = VectorLayerId::from_raw_for_test(32);
+
+    let cm_summary = base_layer_summary(
+        s2_id,
+        "Sentinel-2 L2A",
+        LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            active_stream_kind: None,
+            too_coarse: false,
+            viewport_mpp: 10.0,
+            required_mpp: 150.0,
+            visible_mgrs_count: 1,
+            max_tiles: 4,
+            visible_open_scenes: 1,
+            loading_scenes: 0,
+            primary_loading_scenes: 0,
+            discovering_pages: 0,
+            background_discovering_pages: 0,
+            hydrating_items: 0,
+            primary_hydrating_items: 0,
+            failed_scenes: 0,
+            max_cloud_cover: 20.0,
+            compare: CatalogMosaicCompareMode::Single,
+            has_clock_comparison: false,
+            epoch_a_date: None,
+            epoch_b_date: "2026-11-26".to_owned(),
+            temporal_mode: SceneTemporalMode::CloudFreeComposite { window_days: 90 },
+            discovered_ticks: Vec::new(),
+            winning_center_date: UtcDate::new(2026, 11, 26),
+            no_clear_imagery: false,
+            band_math: BandMathSummary {
+                width: 10980,
+                height: 10980,
+                is_scalar: true,
+                formula_display: "(b0 - b1) / (b0 + b1)".to_owned(),
+                diff_sign: DiffSign::PostMinusPre,
+                recipe_label: "NDVI".to_owned(),
+                colormap: ColormapId::RdYlGn,
+                invert_colormap: false,
+                stretch_min: -0.2,
+                stretch_max: 0.9,
+                rgb_min: [0.0; 3],
+                rgb_max: [0.3; 3],
+                rgb_gamma: 1.0,
+                has_qa: true,
+                qa_schema: QaMaskSchema::sentinel2_scl(),
+                qa_mask_enabled: true,
+                qa_mask_bits: 1 << 9,
+                qa_default_mask_bits: 1 << 9,
+                qa_snow_user_overridden: false,
+                qa_dilation_px: 1,
+                inputs: Vec::new(),
+                qa_label: None,
+                unit_warning: None,
+            },
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
+            last_error: None,
+            is_offline: false,
+            auto_stream_paused: false,
+        })),
+    );
+    let summaries = vec![cm_summary];
+    let entries = vec![LayerListEntry {
+        id: s2_id,
+        name: "Sentinel-2 L2A".to_owned(),
+        visible: true,
+        supports_slope_metric: false,
+        is_terrain_drape: false,
+    }];
+    let aois = vec![PolygonAoiOption {
+        id: vec_id,
+        name: "Boundary".to_owned(),
+        polygon_count: 1,
+    }];
+
+    // Build a 3-epoch zonal result with Min/Max/Std and one QaMasked pass so chart legend & KPIs render.
+    let mut poly = make_aoi_poly(0, 0, "B-1", 4_612_000.0);
+    poly.name = "Boundary #1".to_owned();
+    let zonal_series = AnalyticsResult::Zonal(ZonalSeriesResult {
+        layer_id: s2_id,
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        aoi_name: "Boundary".to_owned(),
+        formula_or_band: "NDVI".to_owned(),
+        unit: None,
+        crs: "EPSG:32637".to_owned(),
+        qa_mask_bits: Some(1 << 9),
+        weighting: WeightMode::Unweighted,
+        polygons: vec![poly],
+        epochs: vec![
+            ZonalEpochInfo {
+                epoch_index: 0,
+                date_label: "2026-09-10".to_owned(),
+                timestamp_utc: "2026-09-10T08:00:00Z".to_owned(),
+            },
+            ZonalEpochInfo {
+                epoch_index: 1,
+                date_label: "2026-10-15".to_owned(),
+                timestamp_utc: "2026-10-15T08:00:00Z".to_owned(),
+            },
+            ZonalEpochInfo {
+                epoch_index: 2,
+                date_label: "2026-11-26".to_owned(),
+                timestamp_utc: "2026-11-26T08:00:00Z".to_owned(),
+            },
+        ],
+        rows: vec![
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "B-1".to_owned(),
+                polygon_name: "Boundary #1".to_owned(),
+                epoch_index: 0,
+                date_label: "2026-09-10".to_owned(),
+                timestamp_utc: "2026-09-10T08:00:00Z".to_owned(),
+                scene_id: None,
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 1000,
+                    qa_masked_px: 0,
+                    nodata_px: 0,
+                    area_m2: 4_612_000.0,
+                    mean: Some(0.45),
+                    min: Some(0.12),
+                    max: Some(0.81),
+                    std_dev: Some(0.11),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "B-1".to_owned(),
+                polygon_name: "Boundary #1".to_owned(),
+                epoch_index: 1,
+                date_label: "2026-10-15".to_owned(),
+                timestamp_utc: "2026-10-15T08:00:00Z".to_owned(),
+                scene_id: None,
+                status: EpochRowStatus::QaMasked,
+                stats: PolygonZonalStats {
+                    valid_px: 0,
+                    qa_masked_px: 1000,
+                    nodata_px: 0,
+                    area_m2: 4_612_000.0,
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "B-1".to_owned(),
+                polygon_name: "Boundary #1".to_owned(),
+                epoch_index: 2,
+                date_label: "2026-11-26".to_owned(),
+                timestamp_utc: "2026-11-26T08:00:00Z".to_owned(),
+                scene_id: None,
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 950,
+                    qa_masked_px: 50,
+                    nodata_px: 0,
+                    area_m2: 4_612_000.0,
+                    mean: Some(0.542),
+                    min: Some(0.185),
+                    max: Some(0.842),
+                    std_dev: Some(0.094),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+        ],
+        secondary_metrics: Vec::new(),
+    });
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState {
+        open: true,
+        tab: InspectorTab::Analytics,
+        ..InspectorState::default()
+    };
+    state.analytics.mode = AnalyticsMode::ZonalAoi;
+    state.analytics.selected_layer = Some(s2_id);
+    state.analytics.selected_vector_id = Some(vec_id);
+
+    // 1. Defaults: Current Date scope, 90d preset, plain-English labels, Min/Max/Std KPIs,
+    //    consistent area formatting ("4.612 km²"), and chart legend.
+    assert_eq!(state.analytics.zonal_scope, ZonalTemporalScope::CurrentDate);
+    assert_eq!(state.analytics.series_range, SeriesRangePreset::Days90);
+
+    let settled = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&zonal_series),
+                result_vector_id: Some(vec_id),
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Active composite (latest 2026-11-26)"
+    ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Uniform (per pixel)"
+    ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Green–Red (NDVI)"
+    ));
+    assert!(!output_contains_text(
+        &settled.output.shapes,
+        "RdYlGn (NDVI)"
+    ));
+    assert!(output_contains_text(&settled.output.shapes, "4.612 km²"));
+    assert!(output_contains_text(&settled.output.shapes, "0.185"));
+    assert!(output_contains_text(&settled.output.shapes, "0.842"));
+    assert!(output_contains_text(&settled.output.shapes, "0.094"));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "○ QA-masked / cloudy"
+    ));
+
+    // Clicking Run Analysis in default Current Date mode emits CurrentDate scope.
+    let run_cur = harness.click_text("Run Analysis", |ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+        .0
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a,
+                InspectorAction::Analytics(AnalyticsUiAction::RunZonal { .. })
+            )
+        })
+    });
+    assert!(matches!(
+        run_cur,
+        Some(InspectorAction::Analytics(AnalyticsUiAction::RunZonal {
+            temporal_scope: ZonalTemporalScope::CurrentDate,
+            series_range: SeriesRangePreset::Days90,
+            ..
+        }))
+    ));
+
+    // 2. Toggle to `Time Series` -> `[30d | 90d | 6M | 1Y]` appears with 90d default,
+    //    clicking `30d` updates scope summary and emits Days30 on Run Analysis!
+    let _ = harness.click_text("Time Series", |ui| {
+        Some(show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        ))
+    });
+    assert_eq!(state.analytics.zonal_scope, ZonalTemporalScope::TimeSeries);
+    let ts_90 = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(
+        &ts_90.output.shapes,
+        "Last 90 days (up to 14 passes)"
+    ));
+
+    let _ = harness.click_text("30d", |ui| {
+        Some(show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        ))
+    });
+    assert_eq!(state.analytics.series_range, SeriesRangePreset::Days30);
+    let run_30d = harness.click_text("Run Analysis", |ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+        .0
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a,
+                InspectorAction::Analytics(AnalyticsUiAction::RunZonal { .. })
+            )
+        })
+    });
+    assert!(matches!(
+        run_30d,
+        Some(InspectorAction::Analytics(AnalyticsUiAction::RunZonal {
+            temporal_scope: ZonalTemporalScope::TimeSeries,
+            series_range: SeriesRangePreset::Days30,
+            ..
+        }))
+    ));
+
+    // 3. Switching to 1D Pixel shows range presets AND chart legend on multi-pass pixel result.
+    state.analytics.mode = AnalyticsMode::PixelSeries;
+    let px_res = AnalyticsResult::Pixel(PixelSeriesResult {
+        layer_id: s2_id,
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        formula_or_band: "NDVI".to_owned(),
+        unit: None,
+        crs: "EPSG:32637".to_owned(),
+        qa_mask_bits: Some(1 << 9),
+        lat_deg: 47.0,
+        lon_deg: 39.0,
+        points: vec![
+            PixelEpochPoint {
+                epoch_index: 0,
+                date_label: "2026-10-01".to_owned(),
+                timestamp_utc: "2026-10-01T08:00:00Z".to_owned(),
+                scene_id: None,
+                status: EpochRowStatus::Ok,
+                value: Some(0.61),
+                qa_value: Some(4),
+                qa_label: Some("Vegetation".to_owned()),
+                cloud_cover: Some(5.0),
+                error: None,
+            },
+            PixelEpochPoint {
+                epoch_index: 1,
+                date_label: "2026-10-11".to_owned(),
+                timestamp_utc: "2026-10-11T08:00:00Z".to_owned(),
+                scene_id: None,
+                status: EpochRowStatus::QaMasked,
+                value: None,
+                qa_value: Some(9),
+                qa_label: Some("Cloud High Prob.".to_owned()),
+                cloud_cover: Some(85.0),
+                error: None,
+            },
+        ],
+    });
+    let px_settled = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&px_res),
+                result_vector_id: None,
+                last_error: None,
+                picked_point: Some((47.0, 39.0)),
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(&px_settled.output.shapes, "Range:"));
+    assert!(output_contains_text(
+        &px_settled.output.shapes,
+        "○ QA-masked / cloudy"
+    ));
+
+    // 4. Compare Δ Diff suppresses Scope/Range ONLY in ZonalAoi mode; 1D Pixel keeps
+    //    [30d | 90d | 6M | 1Y] and its honest range summary!
+    let mut diff_summaries = summaries;
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = diff_summaries[0].kind {
+        cm.compare = CatalogMosaicCompareMode::ScalarDiff;
+        cm.epoch_a_date = Some("2026-08-01".to_owned());
+    }
+    state.analytics.mode = AnalyticsMode::ZonalAoi;
+    let diff_zonal = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &diff_summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(
+        &diff_zonal.output.shapes,
+        "Active Compare diff (2026-08-01 vs 2026-11-26)"
+    ));
+    assert!(!output_contains_text(&diff_zonal.output.shapes, "Range:"));
+
+    state.analytics.mode = AnalyticsMode::PixelSeries;
+    state.analytics.series_range = SeriesRangePreset::Days90;
+    let diff_pixel = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &diff_summaries,
+                layers: &entries,
+                aois: &aois,
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: Some((47.0, 39.0)),
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(
+        output_contains_text(&diff_pixel.output.shapes, "Range:"),
+        "1D Pixel mode must keep [30d | 90d | 6M | 1Y] even during Compare Δ Diff"
+    );
+    assert!(
+        output_contains_text(&diff_pixel.output.shapes, "Last 90 days (up to 14 passes)"),
+        "1D Pixel mode must display its honest seasonal range summary during Compare Δ Diff"
+    );
+    assert!(
+        !output_contains_text(&diff_pixel.output.shapes, "Active Compare diff"),
+        "1D Pixel mode must never claim it runs an Active Compare diff"
+    );
+}
+
+#[test]
+fn inspector_table_projected_crs_at_278pt_inner_width_keeps_vertical_scrollbar_inside_card() {
+    let vec_id = VectorLayerId::from_raw_for_test(41);
+    let parcel_table = sample_large_parcel_table(vec_id, 500);
+    let mut vec_summary = base_vector_summary(vec_id, "Projected Parcels");
+    vec_summary.source_crs_label = Some("EPSG:32632".to_owned());
+    vec_summary.is_web_mercator = false;
+    vec_summary.feature_count = 500;
+    let vectors = vec![vec_summary];
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState {
+        open: true,
+        tab: InspectorTab::Table,
+        // `INSPECTOR_MIN_WIDTH_PT = 300 pt` minus 22 pt floating_card_frame = exact 278 pt inner width!
+        width_pt: INSPECTOR_MIN_WIDTH_PT,
+        table_vector_id: Some(vec_id),
+        ..InspectorState::default()
+    };
+
+    let settled = harness.run_two_frames(|ui| {
+        // Use solid scrollbars so vertical & horizontal scrollbars are unconditionally
+        // painted without requiring pointer hover, proving exact scrollbar placement.
+        ui.ctx()
+            .all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &vectors,
+                parcel_table: Some(&parcel_table),
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    let card_rect = settled.value.1.expect("open inspector rect");
+    assert!(
+        (card_rect.width() - INSPECTOR_MIN_WIDTH_PT).abs() <= 1.0,
+        "expected exact 300 pt outer (278 pt inner) card width, got {:.1}",
+        card_rect.width()
+    );
+
+    // Every visible clipped rect painted for the Inspector must stay within the card bounds,
+    // AND the vertical scrollbar of `ScrollArea::both()` must be painted INSIDE the card's
+    // right strip (not pushed out to +360 pt and clipped by an outer horizontal ScrollArea!).
+    let mut found_vertical_scrollbar_inside_card = false;
+    let mut found_horizontal_scrollbar_inside_card = false;
+    fn inspect_shape(
+        shape: &egui::epaint::Shape,
+        clip_rect: egui::Rect,
+        card_rect: egui::Rect,
+        found_vscroll: &mut bool,
+        found_hscroll: &mut bool,
+    ) {
+        match shape {
+            egui::epaint::Shape::Vec(children) => {
+                for ch in children {
+                    inspect_shape(ch, clip_rect, card_rect, found_vscroll, found_hscroll);
+                }
+            }
+            egui::epaint::Shape::Rect(rs) => {
+                let r = rs.rect;
+                let clipped = r.intersect(clip_rect);
+                if clipped.is_positive() {
+                    assert!(
+                        clipped.right() <= card_rect.right() + 0.5,
+                        "painted rect {clipped:?} escaped card right edge {:.1}",
+                        card_rect.right()
+                    );
+                    // Vertical scrollbar track/handle: narrow tall rect positioned near the
+                    // inner right edge of the 278 pt card.
+                    if r.width() >= 2.0
+                        && r.width() <= 14.0
+                        && r.height() >= 10.0
+                        && r.left() >= card_rect.right() - 28.0
+                        && r.right() <= card_rect.right() + 0.5
+                    {
+                        *found_vscroll = true;
+                    }
+                    // Horizontal scrollbar track/handle: short wide rect along the bottom edge
+                    // of the 278 pt card (since projected table_w=360 > 278).
+                    if r.height() >= 2.0
+                        && r.height() <= 14.0
+                        && r.width() >= 40.0
+                        && r.bottom() >= card_rect.bottom() - 28.0
+                        && r.right() <= card_rect.right() + 0.5
+                    {
+                        *found_hscroll = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in &settled.output.shapes {
+        inspect_shape(
+            &cs.shape,
+            cs.clip_rect,
+            card_rect,
+            &mut found_vertical_scrollbar_inside_card,
+            &mut found_horizontal_scrollbar_inside_card,
+        );
+    }
+    assert!(
+        found_vertical_scrollbar_inside_card,
+        "vertical scrollbar must remain visibly painted inside the 278 pt inner card bounds ({card_rect:?})"
+    );
+    assert!(
+        found_horizontal_scrollbar_inside_card,
+        "horizontal scrollbar must remain visibly painted inside the 278 pt inner card bounds ({card_rect:?})"
+    );
+}
+
+#[test]
+fn inspector_zonal_hides_redundant_chart_for_single_epoch_single_polygon_and_keeps_for_multi_polygon()
+ {
+    let single_res = AnalyticsResult::Zonal(sample_zonal_with_slope_and_dnbr());
+    let mut multi_zonal = sample_zonal_with_slope_and_dnbr();
+    let mut poly2 = make_aoi_poly(1, 1, "S-2", 120_000.0);
+    poly2.name = "Valley Stand 2".to_owned();
+    multi_zonal.polygons.push(poly2);
+    let mut row2 = multi_zonal.rows[0].clone();
+    row2.polygon_index = 1;
+    row2.polygon_id = "S-2".to_owned();
+    row2.polygon_name = "Valley Stand 2".to_owned();
+    multi_zonal.rows.push(row2);
+    let multi_res = AnalyticsResult::Zonal(multi_zonal);
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState {
+        open: true,
+        tab: InspectorTab::Analytics,
+        ..InspectorState::default()
+    };
+
+    let has_chart_frame = |shapes: &[egui::epaint::ClippedShape]| -> bool {
+        output_contains_text(shapes, "0.360") && output_contains_text(shapes, "0.940")
+    };
+
+    let single_frame = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&single_res),
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(
+        !has_chart_frame(&single_frame.output.shapes),
+        "single-epoch single-polygon zonal result must hide the redundant 156 pt single-lane box chart"
+    );
+
+    let multi_frame = harness.run_two_frames(|ui| {
+        show_inspector_floating(
+            ui.ctx(),
+            vp,
+            InspectorInputs {
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &[],
+                aois: &[],
+                vector_summaries: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&multi_res),
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut av,
+            &mut state,
+        )
+    });
+    assert!(
+        has_chart_frame(&multi_frame.output.shapes),
+        "multi-polygon single-date zonal result must keep the 156 pt comparison box chart"
     );
 }

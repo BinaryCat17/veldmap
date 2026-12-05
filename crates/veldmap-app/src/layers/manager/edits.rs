@@ -177,6 +177,7 @@ impl OverlayManager {
         self.workspace_cancel.cancel();
         self.workspace_cancel = self.runtime.shutdown.child_token();
         let new_epoch = self.runtime.bump_workspace_epoch();
+        self.runtime.clear_hover_disk_tiles();
         self.remote_opener.clear_band_pool(new_epoch);
         self.click_inspect.clear();
         let ids: Vec<LayerId> = self.layer_ids();

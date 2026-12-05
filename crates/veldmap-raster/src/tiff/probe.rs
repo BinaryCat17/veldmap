@@ -13,8 +13,8 @@ use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    BandSample, ChunkCachePolicy, DecodeContext, DecodedChunk, DisplayMapping, SampleType,
-    chunk_working_bytes, is_data_f64, read_native_sample_f64,
+    BandSample, ChunkCachePolicy, ChunkKey, DecodeContext, DecodedChunk, DisplayMapping,
+    SampleType, chunk_working_bytes, is_data_f64, read_native_sample_f64,
 };
 
 use super::chunk_reader::fetch_base_chunk_with_policy;
@@ -75,14 +75,104 @@ fn admit_cursor_chunk_bytes(
     }
 }
 
+/// Extract pixel bytes `(chunk, off, end)` from an already-decoded chunk at
+/// `(local_x, local_y)`, returning `None` if out of bounds.
+fn slice_chunk_pixel(
+    chunk: Arc<DecodedChunk>,
+    local_x: u32,
+    local_y: u32,
+    bpp: usize,
+) -> Option<(Arc<DecodedChunk>, usize, usize)> {
+    if local_x >= chunk.width || local_y >= chunk.height {
+        return None;
+    }
+    let off = (local_y as usize)
+        .saturating_mul(chunk.width as usize)
+        .saturating_add(local_x as usize)
+        .saturating_mul(bpp);
+    let end = off.saturating_add(bpp);
+    if end > chunk.data.len() {
+        return None;
+    }
+    Some((chunk, off, end))
+}
+
+/// Read-only overview-IFD fallback in `SharedChunkCache`: when base IFD `0`
+/// misses under `ChunkCachePolicy::ReadOnly` (e.g. while hovering at 10–63 km
+/// zoom where only overview IFDs have been decoded), walk overview IFDs
+/// finest-resolution first and return the first cached pixel with zero I/O.
+fn fetch_cached_overview_pixel_bytes(
+    view: TiffSourceView<'_>,
+    spec: TileStreamSpec,
+    (px, py): (u32, u32),
+    ctx: &DecodeContext<'_>,
+) -> Option<(Arc<DecodedChunk>, usize, usize)> {
+    if ctx.cancel.is_cancelled() || view.ifds.len() <= 1 {
+        return None;
+    }
+    let base = view.base_ifd();
+    if base.width == 0 || base.height == 0 {
+        return None;
+    }
+    let bpp = spec.format.bytes_per_pixel();
+    let mut candidates: Vec<&CachedIfd> = view.ifds[1..]
+        .iter()
+        .filter(|ifd| ifd.image > 0 && ifd.width > 0 && ifd.height > 0)
+        .collect();
+    // Finest overview first (largest pixel area).
+    candidates.sort_by(|a, b| {
+        let area_a = u64::from(a.width).saturating_mul(u64::from(a.height));
+        let area_b = u64::from(b.width).saturating_mul(u64::from(b.height));
+        area_b.cmp(&area_a).then_with(|| a.image.cmp(&b.image))
+    });
+    let base_cx = f64::from(px) + 0.5;
+    let base_cy = f64::from(py) + 0.5;
+    let base_w = f64::from(base.width);
+    let base_h = f64::from(base.height);
+    let nodata_key = view.nodata_override.cache_key();
+
+    for ov_ifd in candidates {
+        let ov_x = ((base_cx * f64::from(ov_ifd.width) / base_w).floor() as u32)
+            .min(ov_ifd.width.saturating_sub(1));
+        let ov_y = ((base_cy * f64::from(ov_ifd.height) / base_h).floor() as u32)
+            .min(ov_ifd.height.saturating_sub(1));
+        let Ok(ov_loc) = ov_ifd.chunk_loc(ov_x, ov_y) else {
+            continue;
+        };
+        let key = ChunkKey::from_spec(
+            view.source_id,
+            spec,
+            nodata_key,
+            ov_ifd.image,
+            ov_loc.chunk_index,
+        );
+        if let Some(chunk) = ctx.chunk_cache.get_cached(&key)
+            && let Some(hit) = slice_chunk_pixel(chunk, ov_loc.local_x, ov_loc.local_y, bpp)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 /// Fetch a base-IFD cached chunk and extract the byte slice for the pixel at
 /// `loc`, returning `Ok(None)` when the chunk is unavailable or out of bounds.
+///
+/// When `allow_overview_fallback` is `true` and base IFD `0` misses under
+/// `ChunkCachePolicy::ReadOnly`, walks cached overview IFDs finest-first with
+/// zero I/O.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pixel byte fetch threads view, stream spec, base pixel, chunk location, raw depth, remote/overview flags, lazy display mapping, and decode context"
+)]
 fn fetch_cached_pixel_bytes(
     view: TiffSourceView<'_>,
     spec: TileStreamSpec,
+    base_px: (u32, u32),
     loc: ChunkPixelLoc,
     raw_depth: u32,
     allow_remote_io: bool,
+    allow_overview_fallback: bool,
     get_mapping: impl FnOnce() -> Result<Option<DisplayMapping>, RasterError>,
     ctx: &DecodeContext<'_>,
 ) -> Result<Option<(Arc<DecodedChunk>, usize, usize)>, RasterError> {
@@ -93,23 +183,15 @@ fn fetch_cached_pixel_bytes(
     } else {
         ChunkCachePolicy::ReadWrite
     };
-    let Some(chunk) =
+    if let Some(chunk) =
         fetch_base_chunk_with_policy(view, spec, loc.chunk_index, policy, get_mapping, ctx)?
-    else {
-        return Ok(None);
-    };
-    if loc.local_x >= chunk.width || loc.local_y >= chunk.height {
-        return Ok(None);
+    {
+        return Ok(slice_chunk_pixel(chunk, loc.local_x, loc.local_y, bpp));
     }
-    let off = (loc.local_y as usize)
-        .saturating_mul(chunk.width as usize)
-        .saturating_add(loc.local_x as usize)
-        .saturating_mul(bpp);
-    let end = off.saturating_add(bpp);
-    if end > chunk.data.len() {
-        return Ok(None);
+    if policy == ChunkCachePolicy::ReadOnly && allow_overview_fallback {
+        return Ok(fetch_cached_overview_pixel_bytes(view, spec, base_px, ctx));
     }
-    Ok(Some((chunk, off, end)))
+    Ok(None)
 }
 
 fn scalar_sample(raw: f64, nodata: Option<f64>, scale: f64, offset: f64) -> BandSample {
@@ -130,7 +212,9 @@ fn categorical_sample(value: u32, nodata: Option<f64>) -> BandSample {
     }
 }
 
-/// Sample one rendered display RGBA8 pixel at `(px, py)` from the base IFD.
+/// Sample one rendered display RGBA8 pixel at `(px, py)` from the base IFD
+/// (falling back to the finest cached overview IFD in `SharedChunkCache` when
+/// `allow_overview_fallback` is `true` and base IFD 0 is uncached).
 ///
 /// Evaluates `get_mapping` lazily only after cursor chunk budget admission
 /// succeeds, preventing stretch I/O on probes rejected by `LimitExceeded`.
@@ -139,6 +223,7 @@ pub(super) fn sample_display_rgba(
     spec: TileStreamSpec,
     (px, py): (u32, u32),
     allow_remote_io: bool,
+    allow_overview_fallback: bool,
     get_mapping: impl FnOnce() -> Result<DisplayMapping, RasterError>,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
@@ -147,9 +232,11 @@ pub(super) fn sample_display_rgba(
     let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
         view,
         spec,
+        (px, py),
         loc,
         base.raw_pixel_bytes(),
         allow_remote_io,
+        allow_overview_fallback,
         || get_mapping().map(Some),
         ctx,
     )?
@@ -170,7 +257,13 @@ pub(super) fn sample_display_rgba(
 /// native `f64` reads for `U32`/`I32`/`F64` scientific rasters.
 ///
 /// When `allow_remote_io` is `false`, remote sources stay strictly cache-only
-/// so interactive hover probes never block on uncached HTTP Range reads.
+/// so interactive hover probes never block on uncached HTTP Range reads; when
+/// `allow_overview_fallback` is also `true`, misses on base IFD `0` check
+/// cached overview IFDs finest-first in `SharedChunkCache`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "indexed band probe threads view, stream spec, band index, affine scaling, pixel coords, remote/overview flags, and decode context"
+)]
 pub(super) fn sample_indexed_band(
     view: TiffSourceView<'_>,
     spec: TileStreamSpec,
@@ -178,6 +271,7 @@ pub(super) fn sample_indexed_band(
     scale_offset: (f64, f64),
     (px, py): (u32, u32),
     allow_remote_io: bool,
+    allow_overview_fallback: bool,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
     let base = view.base_ifd();
@@ -204,29 +298,39 @@ pub(super) fn sample_indexed_band(
             spec,
             band_idx,
             scale_offset,
+            (px, py),
             loc,
             allow_remote_io,
+            allow_overview_fallback,
             ctx,
         )
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cached band probe threads view, stream spec, band index, affine scaling, base pixel, chunk location, remote/overview flags, and decode context"
+)]
 fn sample_cached_band(
     view: TiffSourceView<'_>,
     spec: TileStreamSpec,
     band_idx: usize,
     (scale, offset): (f64, f64),
+    base_px: (u32, u32),
     loc: ChunkPixelLoc,
     allow_remote_io: bool,
+    allow_overview_fallback: bool,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
     let base = view.base_ifd();
     let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
         view,
         spec,
+        base_px,
         loc,
         base.band_raw_pixel_bytes(),
         allow_remote_io,
+        allow_overview_fallback,
         || Ok(None),
         ctx,
     )?

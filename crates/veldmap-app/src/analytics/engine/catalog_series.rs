@@ -115,6 +115,66 @@ pub(crate) fn collect_aoi_mgrs_tiles(
     Ok(tiles.into_iter().collect())
 }
 
+/// Symmetric cloud-cover rank: known finite percentages in `[0, 100]` always
+/// beat unknown (`None` / non-finite -> `101.0`).
+fn rank_tick_cloud_cover(tick: &CatalogTickItem) -> f32 {
+    tick.cloud_cover
+        .filter(|v| v.is_finite())
+        .map_or(101.0, |v| v.clamp(0.0, 100.0))
+}
+
+/// Select the latest clear single-pass acquisition **per MGRS tile** within
+/// `[start_date, end_date]` honoring `max_cloud_cover`, tie-breaking equal
+/// dates by lowest finite cloud cover and deterministic scene ID.
+///
+/// Matches live `CatalogMosaic` compositing semantics across adjacent orbits
+/// where neighboring MGRS tiles are acquired on different calendar dates.
+pub(crate) fn select_latest_pass_per_tile(
+    ticks_by_tile: &[(String, Vec<CatalogTickItem>)],
+    start_date: UtcDate,
+    end_date: UtcDate,
+    max_cloud_cover: f32,
+) -> BTreeMap<String, (UtcDate, CatalogTickItem)> {
+    let max_cc = if max_cloud_cover.is_finite() {
+        max_cloud_cover.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let mut best: BTreeMap<String, (UtcDate, CatalogTickItem)> = BTreeMap::new();
+    for (tile, ticks) in ticks_by_tile {
+        for tick in ticks {
+            let Some(date) = tick.datetime.as_deref().and_then(UtcDate::parse_iso) else {
+                continue;
+            };
+            if date < start_date || date > end_date {
+                continue;
+            }
+            if let Some(known_cc) = tick.cloud_cover.filter(|v| v.is_finite())
+                && known_cc.clamp(0.0, 100.0) > max_cc + 1e-4
+            {
+                continue;
+            }
+            let cc_rank = rank_tick_cloud_cover(tick);
+            let replace = match best.get(tile) {
+                None => true,
+                Some((existing_date, existing_tick)) => {
+                    if date != *existing_date {
+                        date > *existing_date
+                    } else {
+                        let old_rank = rank_tick_cloud_cover(existing_tick);
+                        cc_rank < old_rank - 1e-4
+                            || ((cc_rank - old_rank).abs() <= 1e-4 && tick.id < existing_tick.id)
+                    }
+                }
+            };
+            if replace {
+                best.insert(tile.clone(), (date, tick.clone()));
+            }
+        }
+    }
+    best
+}
+
 /// Select bounded chronological `SinglePass` acquisitions per `(tile, date)`
 /// from discovered Tier-1 ticks within `[start_date, end_date]` honoring
 /// `max_cloud_cover` and capping the timeline to `<= max_epochs` dates while
@@ -134,15 +194,6 @@ pub(crate) fn select_seasonal_single_pass_epochs(
     };
     let cap = max_epochs.max(1);
 
-    // Symmetric cloud-cover rank: known finite percentages in [0, 100] always
-    // beat unknown (`None` / non-finite -> 101.0), and equal ranks tie-break
-    // deterministically by scene ID.
-    let rank_cc = |tick: &CatalogTickItem| -> f32 {
-        tick.cloud_cover
-            .filter(|v| v.is_finite())
-            .map_or(101.0, |v| v.clamp(0.0, 100.0))
-    };
-
     // Map `date -> (tile -> best single-pass tick on that date)`.
     let mut by_date: BTreeMap<UtcDate, BTreeMap<String, CatalogTickItem>> = BTreeMap::new();
     for (tile, ticks) in ticks_by_tile {
@@ -158,12 +209,12 @@ pub(crate) fn select_seasonal_single_pass_epochs(
             {
                 continue;
             }
-            let cc_rank = rank_cc(tick);
+            let cc_rank = rank_tick_cloud_cover(tick);
             let tile_map = by_date.entry(date).or_default();
             let replace = match tile_map.get(tile) {
                 None => true,
                 Some(existing) => {
-                    let old_rank = rank_cc(existing);
+                    let old_rank = rank_tick_cloud_cover(existing);
                     cc_rank < old_rank - 1e-4
                         || ((cc_rank - old_rank).abs() <= 1e-4 && tick.id < existing.id)
                 }
@@ -266,13 +317,11 @@ fn discover_ticks_for_months(
             if cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            on_progress(AnalyticsProgress {
-                completed_epochs: 0,
-                total_epochs: 1,
-                completed_chunks: done_calls,
-                total_chunks: total_calls,
-                current_label: format!("Discovering {tile} ({})…", month.cache_key_part()),
-            });
+            on_progress(AnalyticsProgress::discovering(
+                done_calls,
+                total_calls,
+                format!("Tile {tile} · {}", month.cache_key_part()),
+            ));
             match net.handle().block_on(provider.discover_month_ticks(
                 cell.clone(),
                 month,
@@ -327,13 +376,12 @@ fn hydrate_items_for_epochs(
         if cancel.is_cancelled() {
             return Err("cancelled".to_owned());
         }
-        on_progress(AnalyticsProgress {
-            completed_epochs: 0,
-            total_epochs: 1,
-            completed_chunks: batch_idx,
-            total_chunks: total_batches,
-            current_label: format!("Hydrating {} scenes…", need_ids.len()),
-        });
+        on_progress(AnalyticsProgress::hydrating(
+            batch_idx,
+            total_batches,
+            epochs.len(),
+            format!("Loading metadata for {} scenes…", need_ids.len()),
+        ));
         let ids_vec = chunk.to_vec();
         match net
             .handle()
@@ -416,37 +464,70 @@ struct HydratedDiffEndpoints {
     hydrated: HashMap<String, StacItem>,
 }
 
-/// Fetch any months in `months` not already cached in `fetched_months`, then
+/// Per-`(mgrs_tile, month)` Tier-1 tick cache avoiding duplicate STAC month
+/// queries when expanding lookback windows (e.g. 45d -> 120d) or comparing
+/// dual-epoch endpoints.
+type TileMonthTickCache = BTreeMap<(String, YearMonth), Vec<CatalogTickItem>>;
+
+/// Fetch any `(tile, month)` pairs not already cached in `fetched`, then
 /// assemble per-tile tick slices covering `months`.
 fn discover_ticks_cached_for_months(
     provider: &dyn veldmap_net::CatalogProvider,
     net: &veldmap_net::NetContext,
     mgrs_tiles: &[String],
     months: &[YearMonth],
-    fetched_months: &mut BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>>,
+    fetched: &mut TileMonthTickCache,
     cancel: &CancelToken,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<Vec<(String, Vec<CatalogTickItem>)>, String> {
-    let missing: Vec<YearMonth> = months
-        .iter()
-        .copied()
-        .filter(|m| !fetched_months.contains_key(m))
-        .collect();
-    if !missing.is_empty() {
-        for &m in &missing {
-            let month_ticks =
-                discover_ticks_for_months(provider, net, mgrs_tiles, &[m], cancel, on_progress)?;
-            fetched_months.insert(m, month_ticks);
+    let mut missing_pairs: Vec<(String, YearMonth)> = Vec::new();
+    for &m in months {
+        for tile in mgrs_tiles {
+            if !fetched.contains_key(&(tile.clone(), m)) {
+                missing_pairs.push((tile.clone(), m));
+            }
+        }
+    }
+    if !missing_pairs.is_empty() {
+        let total_calls = missing_pairs.len();
+        for (done_calls, (tile, m)) in missing_pairs.into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let Some(cell) = CatalogCell::mgrs_tile(&tile) else {
+                fetched.insert((tile, m), Vec::new());
+                continue;
+            };
+            on_progress(AnalyticsProgress::discovering(
+                done_calls,
+                total_calls,
+                format!("Tile {tile} · {}", m.cache_key_part()),
+            ));
+            let mut tile_ticks = Vec::new();
+            match net
+                .handle()
+                .block_on(provider.discover_month_ticks(cell, m, true, cancel))
+            {
+                Ok(page) => tile_ticks.extend(page.items.iter().cloned()),
+                Err(_) if cancel.is_cancelled() => return Err("cancelled".to_owned()),
+                Err(err) => {
+                    tracing::debug!(
+                        tile = %tile,
+                        month = %m.cache_key_part(),
+                        error = %err,
+                        "Catalog month discovery failed; continuing"
+                    );
+                }
+            }
+            fetched.insert((tile, m), tile_ticks);
         }
     }
     let mut by_tile: Vec<(String, Vec<CatalogTickItem>)> =
         mgrs_tiles.iter().map(|t| (t.clone(), Vec::new())).collect();
-    for &m in months {
-        if let Some(m_tiles) = fetched_months.get(&m) {
-            for (tile, ticks) in m_tiles {
-                if let Some((_, dst)) = by_tile.iter_mut().find(|(t, _)| t == tile) {
-                    dst.extend(ticks.iter().cloned());
-                }
+    for (tile, dst) in &mut by_tile {
+        for &m in months {
+            if let Some(ticks) = fetched.get(&(tile.clone(), m)) {
+                dst.extend(ticks.iter().cloned());
             }
         }
     }
@@ -468,7 +549,7 @@ fn pick_isolated_diff_endpoint(
     target_date: UtcDate,
     other_date: UtcDate,
     max_cloud_cover: f32,
-    fetched_months: &mut BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>>,
+    fetched_months: &mut TileMonthTickCache,
     cancel: &CancelToken,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<Option<PlannedSeriesEpoch>, String> {
@@ -556,8 +637,7 @@ fn discover_and_hydrate_diff_endpoints(
         return Ok(None);
     }
 
-    let mut fetched_months: BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>> =
-        BTreeMap::new();
+    let mut fetched_months: TileMonthTickCache = BTreeMap::new();
     let mut ep_a = if need_a {
         pick_isolated_diff_endpoint(
             &*provider,
@@ -776,13 +856,14 @@ pub(super) fn run_catalog_mosaic_pixel_series(
             if ctx.cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            on_progress(AnalyticsProgress {
-                completed_epochs: epoch_idx,
-                total_epochs: total,
-                completed_chunks: 0,
-                total_chunks: 1,
-                current_label: ep.date_label.clone(),
-            });
+            on_progress(AnalyticsProgress::sampling(
+                epoch_idx,
+                total,
+                0,
+                1,
+                ep.date_label.clone(),
+                true,
+            ));
 
             let (epoch_scenes, first_err) =
                 open_epoch_scenes(target, eval, series, &ep.items, &hydrated, true, ctx.cancel)?;
@@ -871,13 +952,14 @@ pub(super) fn run_catalog_mosaic_pixel_series(
     let mut epoch_idx = 0usize;
     if !eval.scenes_a.is_empty() {
         let fallback_label = eval.epoch_a_label.as_deref().unwrap_or("Epoch A");
-        on_progress(AnalyticsProgress {
-            completed_epochs: epoch_idx,
+        on_progress(AnalyticsProgress::sampling(
+            epoch_idx,
             total_epochs,
-            completed_chunks: 0,
-            total_chunks: 1,
-            current_label: fallback_label.to_owned(),
-        });
+            0,
+            1,
+            fallback_label.to_owned(),
+            false,
+        ));
         points.push(eval_catalog_mosaic_pixel_stack(
             target,
             &eval.scenes_a,
@@ -890,13 +972,14 @@ pub(super) fn run_catalog_mosaic_pixel_series(
         epoch_idx += 1;
     }
     if !eval.scenes_b.is_empty() {
-        on_progress(AnalyticsProgress {
-            completed_epochs: epoch_idx,
+        on_progress(AnalyticsProgress::sampling(
+            epoch_idx,
             total_epochs,
-            completed_chunks: 0,
-            total_chunks: 1,
-            current_label: eval.epoch_b_label.clone(),
-        });
+            0,
+            1,
+            eval.epoch_b_label.clone(),
+            false,
+        ));
         points.push(eval_catalog_mosaic_pixel_stack(
             target,
             &eval.scenes_b,
@@ -1032,10 +1115,10 @@ fn run_catalog_mosaic_zonal_diff(
         .unwrap_or_else(|| "Epoch A".to_owned());
     let mut label_b = eval.epoch_b_label.clone();
 
-    if (eval.scenes_a.is_empty() || eval.scenes_b.is_empty())
+    let did_discover = (eval.scenes_a.is_empty() || eval.scenes_b.is_empty())
         && can_discover
-        && let Some(ref_date) = series.reference_date
-    {
+        && series.reference_date.is_some();
+    if did_discover && let Some(ref_date) = series.reference_date {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
         if let Some(HydratedDiffEndpoints {
             epoch_a,
@@ -1122,6 +1205,7 @@ fn run_catalog_mosaic_zonal_diff(
         weighting,
         &label_a,
         &label_b,
+        did_discover,
         ctx,
         on_progress,
     )?;
@@ -1143,6 +1227,167 @@ fn run_catalog_mosaic_zonal_diff(
         weighting,
         polygons,
         epochs: vec![epoch_info],
+        rows,
+        secondary_metrics: Vec::new(),
+    })
+}
+
+fn scene_mgrs_tile(scene: &CatalogMosaicEvalScene) -> Option<String> {
+    if let Some(ref tile) = scene.provenance.mgrs_tile
+        && !tile.is_empty()
+    {
+        return Some(tile.clone());
+    }
+    let (lat, lon) = scene.spec.reference_input().frame.geodetic(0.5, 0.5);
+    wgs84_to_mgrs_tile(lat, lon)
+}
+
+/// Return the subset of `aoi_mgrs_tiles` NOT already covered by `open_scenes`.
+fn uncovered_aoi_mgrs_tiles(
+    aoi_mgrs_tiles: &[String],
+    open_scenes: &[CatalogMosaicEvalScene],
+) -> Vec<String> {
+    let covered: Vec<String> = open_scenes.iter().filter_map(scene_mgrs_tile).collect();
+    aoi_mgrs_tiles
+        .iter()
+        .filter(|tile| !covered.iter().any(|c| c.eq_ignore_ascii_case(tile)))
+        .cloned()
+        .collect()
+}
+
+/// Latest clear single-pass ticks per MGRS tile paired with their hydrated STAC
+/// items keyed by item ID.
+type HydratedCurrentDateTiles = (Vec<CatalogTickItem>, HashMap<String, StacItem>);
+
+/// Discover the latest clear single-pass acquisition **per MGRS tile** for
+/// `missing_tiles` within a trailing 45-day window ending at `plan.anchor_date`,
+/// expanding only still-missing tiles once to 120 days while reusing
+/// already-fetched `(tile, month)` STAC pages, then batch-hydrating the
+/// selected items ordered newest-first.
+fn discover_and_hydrate_current_date_tiles(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    eval: &CatalogMosaicEvalTarget,
+    plan: &CatalogMosaicSeriesPlan,
+    missing_tiles: &[String],
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Option<HydratedCurrentDateTiles>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let (Some(provider), Some(net)) = (
+        target
+            .ctx
+            .catalog_provider(plan.sensor_profile_id.as_deref()),
+        target.ctx.net(),
+    ) else {
+        return Ok(None);
+    };
+    if net.is_offline() || missing_tiles.is_empty() {
+        return Ok(None);
+    }
+
+    let end_date = plan.anchor_date;
+    let mut fetched: TileMonthTickCache = BTreeMap::new();
+    let mut selected: BTreeMap<String, (UtcDate, CatalogTickItem)> = BTreeMap::new();
+
+    for &lookback_days in &[45i64, 120i64] {
+        let remaining: Vec<String> = missing_tiles
+            .iter()
+            .filter(|t| !selected.contains_key(*t))
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        let start_date = end_date.add_days(-lookback_days);
+        let months = YearMonth::months_covering(start_date, end_date);
+        if months.is_empty() {
+            continue;
+        }
+        let ticks_by_tile = discover_ticks_cached_for_months(
+            &*provider,
+            &net,
+            &remaining,
+            &months,
+            &mut fetched,
+            cancel,
+            on_progress,
+        )?;
+        let picked =
+            select_latest_pass_per_tile(&ticks_by_tile, start_date, end_date, plan.max_cloud_cover);
+        selected.extend(picked);
+    }
+
+    if selected.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ordered: Vec<(UtcDate, CatalogTickItem)> = selected.into_values().collect();
+    ordered.sort_by(|(da, ta), (db, tb)| {
+        db.cmp(da)
+            .then_with(|| rank_tick_cloud_cover(ta).total_cmp(&rank_tick_cloud_cover(tb)))
+            .then_with(|| ta.id.cmp(&tb.id))
+    });
+    let items: Vec<CatalogTickItem> = ordered.into_iter().map(|(_, t)| t).collect();
+    let hydrate_epoch = PlannedSeriesEpoch {
+        date_label: end_date.format_iso(),
+        items: items.clone(),
+    };
+    let hydrated = hydrate_items_for_epochs(
+        &*provider,
+        &net,
+        eval,
+        &[hydrate_epoch],
+        cancel,
+        on_progress,
+    )?;
+    Ok(Some((items, hydrated)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-epoch current-date stack scan bundles target, scenes, date/formula labels, AOI metadata, weighting, QA bits, phase flag, decode ctx, and progress callback"
+)]
+fn scan_current_date_stack(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    scenes: &[CatalogMosaicEvalScene],
+    fallback_date_label: &str,
+    formula_label: &str,
+    aoi_name: &str,
+    polygons: Vec<AoiPolygonInfo>,
+    weighting: WeightMode,
+    qa_mask_bits: Option<u32>,
+    multi_phase: bool,
+    ctx: &DecodeContext<'_>,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<ZonalSeriesResult, String> {
+    let (info, rows) = scan_zonal_catalog_mosaic_stack(
+        target,
+        scenes,
+        &polygons,
+        weighting,
+        0,
+        fallback_date_label,
+        0,
+        1,
+        multi_phase,
+        ctx,
+        on_progress,
+    )
+    .map_err(EpochScanError::into_string)?;
+    let first_spec = scenes.first().map(|s| &s.spec);
+    Ok(ZonalSeriesResult {
+        layer_id: target.layer_id,
+        layer_name: target.layer_name.clone(),
+        aoi_name: aoi_name.to_owned(),
+        formula_or_band: formula_label.to_owned(),
+        unit: first_spec.and_then(|s| s.output_units()),
+        crs: first_spec.map_or_else(String::new, |s| s.crs_label()),
+        qa_mask_bits,
+        weighting,
+        polygons,
+        epochs: vec![info],
         rows,
         secondary_metrics: Vec::new(),
     })
@@ -1186,6 +1431,171 @@ pub(super) fn run_catalog_mosaic_zonal_series(
     }
 
     let can_discover = can_discover_live_series(target, series);
+
+    // Instant `Current Date` mode:
+    // - Offline or when `eval.scenes_b` covers all AOI MGRS tiles: reuse
+    //   already-open `eval.scenes_b` directly with zero STAC discovery.
+    // - Zoomed-in off-viewport AOI or zoomed-out multi-MGRS AOI (`scenes_b`
+    //   missing one or more AOI MGRS tiles): discover the latest clear pass
+    //   **per MGRS tile** within trailing 45d (expanding still-missing tiles
+    //   to 120d reusing already-fetched months) and composite into one stack.
+    if series.current_date_only {
+        if !can_discover {
+            if eval.scenes_b.is_empty() {
+                return Err(empty_catalog_fallback_error("AOI", false));
+            }
+            return scan_current_date_stack(
+                target,
+                &eval.scenes_b,
+                &eval.epoch_b_label,
+                &eval.formula_label,
+                aoi_name,
+                polygons,
+                weighting,
+                qa_mask_bits,
+                false,
+                ctx,
+                on_progress,
+            );
+        }
+
+        let aoi_mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
+        let missing_tiles = uncovered_aoi_mgrs_tiles(&aoi_mgrs_tiles, &eval.scenes_b);
+        if !eval.scenes_b.is_empty() && missing_tiles.is_empty() {
+            return scan_current_date_stack(
+                target,
+                &eval.scenes_b,
+                &eval.epoch_b_label,
+                &eval.formula_label,
+                aoi_name,
+                polygons,
+                weighting,
+                qa_mask_bits,
+                false,
+                ctx,
+                on_progress,
+            );
+        }
+
+        let mut combined_scenes: Vec<CatalogMosaicEvalScene> = eval
+            .scenes_b
+            .iter()
+            .filter(|s| {
+                scene_mgrs_tile(s)
+                    .is_none_or(|t| aoi_mgrs_tiles.iter().any(|a| a.eq_ignore_ascii_case(&t)))
+            })
+            .cloned()
+            .collect();
+        let mut discovered_items: Vec<CatalogTickItem> = Vec::new();
+        let mut first_open_err: Option<String> = None;
+
+        if let Some((items, hydrated)) = discover_and_hydrate_current_date_tiles(
+            target,
+            eval,
+            series,
+            &missing_tiles,
+            ctx.cancel,
+            on_progress,
+        )? {
+            discovered_items = items;
+            let progress_date = discovered_items
+                .first()
+                .and_then(|t| t.datetime.as_deref())
+                .and_then(UtcDate::parse_iso)
+                .map(UtcDate::format_iso)
+                .unwrap_or_else(|| eval.epoch_b_label.clone());
+            on_progress(AnalyticsProgress::sampling(0, 1, 0, 1, progress_date, true));
+            let (opened_extra, open_err) = open_epoch_scenes(
+                target,
+                eval,
+                series,
+                &discovered_items,
+                &hydrated,
+                false,
+                ctx.cancel,
+            )?;
+            first_open_err = open_err;
+            combined_scenes.extend(opened_extra);
+        }
+
+        if combined_scenes.is_empty() {
+            if let Some(first_tick) = discovered_items.first() {
+                let date_label = first_tick
+                    .datetime
+                    .as_deref()
+                    .and_then(UtcDate::parse_iso)
+                    .map(UtcDate::format_iso)
+                    .unwrap_or_else(|| eval.epoch_b_label.clone());
+                let ts = normalize_iso8601_utc(&date_label, &date_label);
+                let rows = failed_zonal_rows(
+                    &polygons,
+                    0,
+                    &date_label,
+                    &ts,
+                    first_open_err
+                        .as_deref()
+                        .unwrap_or("Scene could not be opened"),
+                );
+                return Ok(ZonalSeriesResult {
+                    layer_id: target.layer_id,
+                    layer_name: target.layer_name.clone(),
+                    aoi_name: aoi_name.to_owned(),
+                    formula_or_band: series.formula_label.clone(),
+                    unit: None,
+                    crs: String::new(),
+                    qa_mask_bits,
+                    weighting,
+                    polygons,
+                    epochs: vec![ZonalEpochInfo {
+                        epoch_index: 0,
+                        date_label,
+                        timestamp_utc: ts,
+                    }],
+                    rows,
+                    secondary_metrics: Vec::new(),
+                });
+            }
+            if !eval.scenes_b.is_empty() {
+                return scan_current_date_stack(
+                    target,
+                    &eval.scenes_b,
+                    &eval.epoch_b_label,
+                    &eval.formula_label,
+                    aoi_name,
+                    polygons,
+                    weighting,
+                    qa_mask_bits,
+                    true,
+                    ctx,
+                    on_progress,
+                );
+            }
+            return Err(empty_catalog_fallback_error("AOI", can_discover));
+        }
+
+        let fallback_date = combined_scenes
+            .iter()
+            .filter_map(|s| UtcDate::parse_iso(&s.provenance.date_label))
+            .max()
+            .map(UtcDate::format_iso)
+            .unwrap_or_else(|| eval.epoch_b_label.clone());
+        let res = scan_current_date_stack(
+            target,
+            &combined_scenes,
+            &fallback_date,
+            &series.formula_label,
+            aoi_name,
+            polygons,
+            weighting,
+            qa_mask_bits,
+            true,
+            ctx,
+            on_progress,
+        );
+        drop(combined_scenes);
+        return res;
+    }
+
     let discovered = if can_discover {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
         discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel, on_progress)?
@@ -1204,13 +1614,14 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             if ctx.cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            on_progress(AnalyticsProgress {
-                completed_epochs: epoch_idx,
-                total_epochs: total,
-                completed_chunks: 0,
-                total_chunks: 1,
-                current_label: ep.date_label.clone(),
-            });
+            on_progress(AnalyticsProgress::sampling(
+                epoch_idx,
+                total,
+                0,
+                1,
+                ep.date_label.clone(),
+                true,
+            ));
 
             let (epoch_scenes, first_err) = open_epoch_scenes(
                 target, eval, series, &ep.items, &hydrated, false, ctx.cancel,
@@ -1249,6 +1660,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
                 &ep.date_label,
                 epoch_idx,
                 total,
+                true,
                 ctx,
                 on_progress,
             );
@@ -1320,6 +1732,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             fallback_label,
             epoch_idx,
             total_epochs,
+            false,
             ctx,
             on_progress,
         )
@@ -1338,6 +1751,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             &eval.epoch_b_label,
             epoch_idx,
             total_epochs,
+            false,
             ctx,
             on_progress,
         )

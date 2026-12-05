@@ -115,8 +115,11 @@ pub(crate) const MAX_CATALOG_SERIES_EPOCHS: usize = 24;
 pub(crate) const MAX_CATALOG_SERIES_MGRS_TILES: usize = 4;
 
 /// Default trailing seasonal lookback window (days) ending at the active
-/// `SceneClock` date for live `CatalogTemporalMosaic` time-series scans.
-pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 365;
+/// `SceneClock` date for live `CatalogTemporalMosaic` time-series scans (`90d`).
+pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 90;
+
+/// Default acquisition epoch cap for the `90d` lookback window.
+pub(crate) const DEFAULT_CATALOG_SERIES_EPOCHS: usize = 14;
 
 /// Analytics-only bounded seasonal series plan for live
 /// [`CatalogTemporalMosaic`] layers, keeping [`CatalogMosaicEvalTarget`] lean
@@ -130,6 +133,10 @@ pub(crate) struct CatalogMosaicSeriesPlan {
     pub(crate) max_cloud_cover: f32,
     pub(crate) anchor_date: UtcDate,
     pub(crate) reference_date: Option<UtcDate>,
+    /// When `true`, AOI Zonal evaluates ONLY the active date / trailing
+    /// composite (reusing already-open `scenes_b` with zero multi-month STAC
+    /// discovery).
+    pub(crate) current_date_only: bool,
     pub(crate) lookback_days: i64,
     pub(crate) max_epochs: usize,
     pub(crate) max_mgrs_tiles: usize,
@@ -142,6 +149,8 @@ pub(crate) enum AnalyticsTargetKind {
     Static(ScalarEvalSpec),
     Timeline {
         epochs: Vec<AnalyticsEpochPlan>,
+        active_epoch_idx: usize,
+        current_date_only: bool,
         band_math_style: Option<BandMathStyleSpec>,
         band_math_formula_label: Option<String>,
         preferred_band: Option<BandKey>,
@@ -226,6 +235,33 @@ impl<K> EvalLayerTarget<K> {
     /// epoch streaming.
     pub(crate) fn net(&self) -> Option<Arc<NetContext>> {
         self.ctx.net()
+    }
+}
+
+impl EvalLayerTarget<AnalyticsTargetKind> {
+    /// Apply explicit temporal scope (`Current Date` vs `Time Series`) and
+    /// lookback range presets (`30d` / `90d` / `6M` / `1Y`) to temporal
+    /// analytics targets before worker dispatch.
+    pub(crate) fn configure_temporal_series(
+        &mut self,
+        current_date_only: bool,
+        lookback_days: i64,
+        max_epochs: usize,
+    ) {
+        match &mut self.kind {
+            AnalyticsTargetKind::CatalogMosaic { series, .. } => {
+                series.current_date_only = current_date_only;
+                series.lookback_days = lookback_days.clamp(7, 366);
+                series.max_epochs = max_epochs.clamp(1, MAX_CATALOG_SERIES_EPOCHS);
+            }
+            AnalyticsTargetKind::Timeline {
+                current_date_only: tl_current_only,
+                ..
+            } => {
+                *tl_current_only = current_date_only;
+            }
+            AnalyticsTargetKind::Static(_) | AnalyticsTargetKind::DemMosaic(_) => {}
+        }
     }
 }
 
@@ -482,8 +518,9 @@ fn snapshot_catalog_mosaic_for_analytics(
         max_cloud_cover: cm.max_cloud_cover(),
         anchor_date,
         reference_date,
+        current_date_only: false,
         lookback_days: DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS,
-        max_epochs: MAX_CATALOG_SERIES_EPOCHS,
+        max_epochs: DEFAULT_CATALOG_SERIES_EPOCHS,
         max_mgrs_tiles: MAX_CATALOG_SERIES_MGRS_TILES,
     });
     Ok(AnalyticsTargetKind::CatalogMosaic { eval, series })
@@ -689,6 +726,8 @@ fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTa
         .map_or(NodataOverride::Source, |s| s.nodata_override.sanitized());
     Ok(AnalyticsTargetKind::Timeline {
         epochs,
+        active_epoch_idx: tl.active_idx(),
+        current_date_only: false,
         band_math_style,
         band_math_formula_label,
         preferred_band,

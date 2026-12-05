@@ -418,6 +418,10 @@ fn paint_zonal_time_series_chart(
         draw_order.sort_by_key(|&i| usize::from(res.polygons[i].polygon_index == active_idx));
     }
 
+    // Track per-epoch amber QA-masked pass indicators along the top strip so
+    // masked/cloudy passes never look like unexplained missing chart data.
+    let mut qa_masked_epochs: Vec<(usize, usize, usize)> = Vec::new();
+
     for poly_pos in draw_order {
         let poly = &res.polygons[poly_pos];
         let base_col = series_color(poly.polygon_index);
@@ -464,9 +468,23 @@ fn paint_zonal_time_series_chart(
                 hit_candidates.push((pos, poly.polygon_index, row_idx));
                 prev_pos = Some(pos);
             } else {
+                if let Some((row_idx, row)) = row
+                    && row.status == EpochRowStatus::QaMasked
+                    && is_highlighted
+                    && !qa_masked_epochs.iter().any(|&(e, _, _)| e == ep_pos)
+                {
+                    qa_masked_epochs.push((ep_pos, poly.polygon_index, row_idx));
+                }
                 prev_pos = None;
             }
         }
+    }
+
+    for &(ep_pos, poly_idx, row_idx) in &qa_masked_epochs {
+        let x = x_pos_for_index(ep_pos, ep_count, plot_rect);
+        let pos = egui::pos2(x, plot_rect.top() + 8.0);
+        painter.circle_stroke(pos, 3.0, egui::Stroke::new(1.4, WARN_TEXT_COLOR));
+        hit_candidates.push((pos, poly_idx, row_idx));
     }
 
     let mut out_hovered = None;

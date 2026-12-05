@@ -707,10 +707,14 @@ impl VeldmapApp {
             .analytics
             .reconcile_layers(&layer_summaries, &layers);
         let metric = self.panels.inspector.analytics.metric;
+        let series_range = self.panels.inspector.analytics.series_range;
         if prev_tab != InspectorTab::Analytics {
             let _ = self.sync_analytics_choropleth();
         }
-        if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric) {
+        if let Err(err) = self
+            .scene
+            .start_pixel_analytics(layer_id, point, metric, series_range)
+        {
             self.set_status_notice(err);
         }
     }

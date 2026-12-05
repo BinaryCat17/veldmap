@@ -825,31 +825,49 @@ impl SceneState {
     }
 
     /// Start an off-UI-thread 1D single-pixel time-series / inspection scan on
-    /// `layer_id` at `point`.
+    /// `layer_id` at `point` using `series_range` for temporal catalog layers.
     pub(crate) fn start_pixel_analytics(
         &mut self,
         layer_id: LayerId,
         point: veldmap_core::geo::GeoPoint,
         metric: crate::analytics::AnalyticsMetric,
+        series_range: crate::analytics::SeriesRangePreset,
     ) -> Result<(), String> {
-        let target = self.overlays.snapshot_analytics_target(layer_id)?;
+        let mut target = self.overlays.snapshot_analytics_target(layer_id)?;
+        target.configure_temporal_series(
+            false,
+            series_range.lookback_days(),
+            series_range.max_epochs(),
+        );
         self.mutate_analytics(|a| a.start_pixel_series(target, point, metric));
         Ok(())
     }
 
     /// Start an off-UI-thread multi-polygon AOI zonal statistics / time-series
-    /// scan on `layer_id` over polygon vector layer `vector_id`, optionally
-    /// joining one or more native-grid secondary metric passes strictly by
+    /// scan on `layer_id` over polygon vector layer `vector_id`, honoring
+    /// `temporal_scope` (`CurrentDate` vs `TimeSeries`) and `series_range`, and
+    /// optionally joining native-grid secondary metric passes strictly by
     /// `feature_row_index` with independent missing-layer degradation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "AOI zonal analytics dispatch forwards target layer, AOI vector, weighting, metric, temporal scope, range preset, and secondary joins"
+    )]
     pub(crate) fn start_zonal_analytics(
         &mut self,
         layer_id: LayerId,
         vector_id: VectorLayerId,
         weighting: WeightMode,
         metric: crate::analytics::AnalyticsMetric,
+        temporal_scope: crate::analytics::ZonalTemporalScope,
+        series_range: crate::analytics::SeriesRangePreset,
         secondary: Vec<crate::analytics::SecondaryZonalRequest>,
     ) -> Result<(), String> {
-        let target = self.overlays.snapshot_analytics_target(layer_id)?;
+        let mut target = self.overlays.snapshot_analytics_target(layer_id)?;
+        target.configure_temporal_series(
+            temporal_scope == crate::analytics::ZonalTemporalScope::CurrentDate,
+            series_range.lookback_days(),
+            series_range.max_epochs(),
+        );
         let aoi_name = self
             .vectors
             .layer_name(vector_id)

@@ -272,17 +272,23 @@ pub(crate) fn run_pixel_series_job(
     mut on_progress: impl FnMut(AnalyticsProgress),
 ) -> Result<PixelSeriesResult, String> {
     let ctx = target.decode_context(cancel);
+    let mut high_water = 0.0_f32;
+    let mut emit_progress = |mut prog: AnalyticsProgress| {
+        prog.clamp_monotonic(&mut high_water);
+        on_progress(prog);
+    };
 
     match &target.kind {
         AnalyticsTargetKind::Static(spec_template) => {
             let mut spec = spec_template.clone();
-            on_progress(AnalyticsProgress {
-                completed_epochs: 0,
-                total_epochs: 1,
-                completed_chunks: 0,
-                total_chunks: 1,
-                current_label: target.layer_name.clone(),
-            });
+            emit_progress(AnalyticsProgress::sampling(
+                0,
+                1,
+                0,
+                1,
+                target.layer_name.clone(),
+                false,
+            ));
             let (outcome, qa_value, qa_label) =
                 eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, &ctx)?;
             let (status, value) = outcome_to_pixel_status(outcome);
@@ -322,13 +328,14 @@ pub(crate) fn run_pixel_series_job(
             let Some(coord) = GeocellCoord::from_lat_lon(point.lat, point.lon) else {
                 return Err("Selected point has invalid geodetic coordinates".to_owned());
             };
-            on_progress(AnalyticsProgress {
-                completed_epochs: 0,
-                total_epochs: 1,
-                completed_chunks: 0,
-                total_chunks: 1,
-                current_label: coord.short_label(),
-            });
+            emit_progress(AnalyticsProgress::sampling(
+                0,
+                1,
+                0,
+                1,
+                coord.short_label(),
+                false,
+            ));
             let outcome = if let Some(band) = dm.resolve_geocell(&target.ctx, coord, cancel)? {
                 let mut spec = ScalarEvalSpec::Single {
                     input: band,
@@ -370,6 +377,7 @@ pub(crate) fn run_pixel_series_job(
             band_math_formula_label,
             preferred_band,
             single_nodata_override,
+            ..
         } => {
             if band_math_style.is_some() {
                 reject_slope_metric(metric)?;
@@ -404,13 +412,14 @@ pub(crate) fn run_pixel_series_job(
                 if cancel.is_cancelled() {
                     return Err("cancelled".to_owned());
                 }
-                on_progress(AnalyticsProgress {
-                    completed_epochs: done_idx,
-                    total_epochs: total,
-                    completed_chunks: 0,
-                    total_chunks: 1,
-                    current_label: ep.date_label.clone(),
-                });
+                emit_progress(AnalyticsProgress::sampling(
+                    done_idx,
+                    total,
+                    0,
+                    1,
+                    ep.date_label.clone(),
+                    false,
+                ));
                 let timestamp_utc = normalize_iso8601_utc(&ep.sort_key, &ep.date_label);
 
                 let opened = open_timeline_epoch_for_eval(
@@ -517,7 +526,7 @@ pub(crate) fn run_pixel_series_job(
             point,
             metric,
             &ctx,
-            &mut on_progress,
+            &mut emit_progress,
         ),
     }
 }
@@ -540,6 +549,11 @@ pub(crate) fn run_zonal_series_job(
         ));
     }
     let ctx = target.decode_context(cancel);
+    let mut high_water = 0.0_f32;
+    let mut emit_progress = |mut prog: AnalyticsProgress| {
+        prog.clamp_monotonic(&mut high_water);
+        on_progress(prog);
+    };
 
     match &target.kind {
         AnalyticsTargetKind::Static(spec_template) => {
@@ -556,9 +570,10 @@ pub(crate) fn run_zonal_series_job(
                     timestamp_utc: "",
                     completed_epochs: 0,
                     total_epochs: 1,
+                    multi_phase: false,
                 },
                 &ctx,
-                &mut on_progress,
+                &mut emit_progress,
             )
             .map_err(EpochScanError::into_string)?;
             let (formula_or_band, unit) = match metric {
@@ -604,13 +619,14 @@ pub(crate) fn run_zonal_series_job(
                     return Err("cancelled".to_owned());
                 }
                 let cell_label = coord.short_label();
-                on_progress(AnalyticsProgress {
-                    completed_epochs: cell_idx,
-                    total_epochs: total_cells,
-                    completed_chunks: 0,
-                    total_chunks: 1,
-                    current_label: cell_label.clone(),
-                });
+                emit_progress(AnalyticsProgress::sampling(
+                    cell_idx,
+                    total_cells,
+                    0,
+                    1,
+                    cell_label.clone(),
+                    false,
+                ));
                 let Some(mut band) = dm.resolve_geocell(&target.ctx, coord, cancel)? else {
                     continue;
                 };
@@ -620,6 +636,7 @@ pub(crate) fn run_zonal_series_job(
                     timestamp_utc: "",
                     completed_epochs: cell_idx,
                     total_epochs: total_cells,
+                    multi_phase: false,
                 };
                 let scan_res = if metric == AnalyticsMetric::SlopeDeg {
                     scan_zonal_slope_into(
@@ -632,7 +649,7 @@ pub(crate) fn run_zonal_series_job(
                         &mut pixel_budget,
                         &cell_meta,
                         &ctx,
-                        &mut on_progress,
+                        &mut emit_progress,
                     )
                 } else {
                     let area_scale = if weighting == WeightMode::CosLat {
@@ -656,7 +673,7 @@ pub(crate) fn run_zonal_series_job(
                         &ctx,
                         |frame, w, h, px, py| pixel_owned_by_geocell(frame, w, h, px, py, coord),
                         |_, _| {},
-                        &mut on_progress,
+                        &mut emit_progress,
                     );
                     drop(spec);
                     res
@@ -690,6 +707,8 @@ pub(crate) fn run_zonal_series_job(
         }
         AnalyticsTargetKind::Timeline {
             epochs,
+            active_epoch_idx,
+            current_date_only,
             band_math_style,
             band_math_formula_label,
             preferred_band,
@@ -698,7 +717,18 @@ pub(crate) fn run_zonal_series_job(
             if band_math_style.is_some() {
                 reject_slope_metric(metric)?;
             }
-            let total = epochs.len();
+            let selected_epochs: Vec<&crate::layers::eval::AnalyticsEpochPlan> =
+                if *current_date_only {
+                    epochs
+                        .iter()
+                        .find(|e| e.epoch_idx == *active_epoch_idx)
+                        .or_else(|| epochs.last())
+                        .into_iter()
+                        .collect()
+                } else {
+                    epochs.iter().collect()
+                };
+            let total = selected_epochs.len();
             let mut epoch_infos = Vec::with_capacity(total);
             let mut all_rows = Vec::with_capacity(total.saturating_mul(polygons.len()));
             let mut formula_or_band = if metric == AnalyticsMetric::SlopeDeg {
@@ -711,7 +741,7 @@ pub(crate) fn run_zonal_series_job(
             let mut unit: Option<String> =
                 (metric == AnalyticsMetric::SlopeDeg).then(|| "°".to_owned());
             let mut crs = String::new();
-            let has_any_qa = epochs.iter().any(|e| {
+            let has_any_qa = selected_epochs.iter().any(|e| {
                 matches!(
                     e.source,
                     crate::layers::TimelineEpochSourceSpec::BandMath { qa: Some(_), .. }
@@ -725,7 +755,7 @@ pub(crate) fn run_zonal_series_job(
                 })
                 .flatten();
 
-            for (done_idx, ep) in epochs.iter().enumerate() {
+            for (done_idx, ep) in selected_epochs.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err("cancelled".to_owned());
                 }
@@ -735,13 +765,14 @@ pub(crate) fn run_zonal_series_job(
                     date_label: ep.date_label.clone(),
                     timestamp_utc: timestamp_utc.clone(),
                 });
-                on_progress(AnalyticsProgress {
-                    completed_epochs: done_idx,
-                    total_epochs: total,
-                    completed_chunks: 0,
-                    total_chunks: 1,
-                    current_label: ep.date_label.clone(),
-                });
+                emit_progress(AnalyticsProgress::sampling(
+                    done_idx,
+                    total,
+                    0,
+                    1,
+                    ep.date_label.clone(),
+                    false,
+                ));
 
                 let opened = open_timeline_epoch_for_eval(
                     &target.ctx,
@@ -795,9 +826,10 @@ pub(crate) fn run_zonal_series_job(
                         timestamp_utc: &timestamp_utc,
                         completed_epochs: done_idx,
                         total_epochs: total,
+                        multi_phase: false,
                     },
                     &ctx,
-                    &mut on_progress,
+                    &mut emit_progress,
                 );
                 drop(spec);
 
@@ -841,7 +873,7 @@ pub(crate) fn run_zonal_series_job(
             weighting,
             metric,
             &ctx,
-            &mut on_progress,
+            &mut emit_progress,
         ),
     }
 }
@@ -871,20 +903,7 @@ fn remap_pass_progress(
     pass_title: &str,
     inner: AnalyticsProgress,
 ) -> AnalyticsProgress {
-    let frac = inner.fraction();
-    let scaled = (frac * 1000.0).round().clamp(0.0, 1000.0) as usize;
-    AnalyticsProgress {
-        completed_epochs: pass_idx,
-        total_epochs: total_passes.max(1),
-        completed_chunks: scaled,
-        total_chunks: 1000,
-        current_label: format!(
-            "Pass {}/{} ({pass_title}) · {}",
-            pass_idx + 1,
-            total_passes.max(1),
-            inner.current_label
-        ),
-    }
+    AnalyticsProgress::join_pass(pass_idx, total_passes, pass_title, inner)
 }
 
 fn secondary_metric_from_zonal_result(
@@ -958,6 +977,11 @@ pub(crate) fn run_zonal_join_job(
     }
 
     let total_passes = secondary_passes.len() + 1;
+    let mut high_water = 0.0_f32;
+    let mut emit_progress = |mut prog: AnalyticsProgress| {
+        prog.clamp_monotonic(&mut high_water);
+        on_progress(prog);
+    };
     let mut secondary_metrics: Vec<SecondaryZonalMetric> =
         Vec::with_capacity(secondary_passes.len() + missing_secondary.len());
     let mut any_secondary_ok = false;
@@ -982,7 +1006,7 @@ pub(crate) fn run_zonal_join_job(
             sec.metric,
             cancel,
             |inner| {
-                on_progress(remap_pass_progress(
+                emit_progress(remap_pass_progress(
                     pass_idx,
                     total_passes,
                     pass_title,
@@ -1045,14 +1069,14 @@ pub(crate) fn run_zonal_join_job(
         cancel,
         |inner| {
             if total_passes > 1 {
-                on_progress(remap_pass_progress(
+                emit_progress(remap_pass_progress(
                     primary_pass_idx,
                     total_passes,
                     primary_title,
                     inner,
                 ));
             } else {
-                on_progress(inner);
+                emit_progress(inner);
             }
         },
     );

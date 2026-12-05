@@ -235,9 +235,10 @@ pub trait RasterSource: Send + Sync {
         )))
     }
 
-    /// Zoom-invariant native-resolution CPU sample readout for active stream
-    /// `spec` at `(px, py)` (strictly cache-only on remote sources for zero-HTTP
-    /// interactive hover).
+    /// Zoom-invariant CPU sample readout for active stream `spec` at base
+    /// pixel `(px, py)` (strictly cache-only on remote sources for zero-HTTP
+    /// interactive hover, falling back to the finest cached overview IFD in
+    /// `SharedChunkCache` when base IFD 0 is uncached).
     fn sample_band(
         &self,
         spec: TileStreamSpec,
@@ -245,6 +246,22 @@ pub trait RasterSource: Send + Sync {
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError>;
+
+    /// Cache-only native **base-IFD** (`image == 0`) single-pixel probe without
+    /// falling back to reduced-resolution overview IFDs.
+    ///
+    /// Used by Click-to-Inspect as a zero-HTTP fast path before issuing a
+    /// native-resolution remote fetch, ensuring clicks never return coarse
+    /// overview pixels when base IFD 0 is uncached.
+    fn sample_band_base_cached(
+        &self,
+        spec: TileStreamSpec,
+        px: u32,
+        py: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<BandSample, RasterError> {
+        self.sample_band(spec, px, py, ctx)
+    }
 
     /// Exact native-precision single-pixel readout for explicit user queries
     /// (such as Click-to-Inspect) where the caller has already prefetched or

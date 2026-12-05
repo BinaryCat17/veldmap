@@ -82,6 +82,7 @@ pub(crate) struct InspectorState {
     pub(crate) table_vector_id: Option<VectorLayerId>,
     pub(crate) table_search: String,
     pub(crate) table_filter_column: Option<String>,
+    pub(super) table_h_scroll_offset: f32,
     pub(super) parcel_filter_cache: ParcelFilterCache,
 }
 
@@ -99,6 +100,7 @@ impl Default for InspectorState {
             table_vector_id: None,
             table_search: String::new(),
             table_filter_column: None,
+            table_h_scroll_offset: 0.0,
             parcel_filter_cache: ParcelFilterCache::default(),
         }
     }

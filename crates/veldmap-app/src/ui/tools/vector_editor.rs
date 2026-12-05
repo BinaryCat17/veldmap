@@ -198,10 +198,15 @@ pub(crate) fn show_feature_properties_card(
                 .inner_margin(egui::Margin::same(10)),
         )
         .show(ctx, |ui| {
+            let feat_label = if summary.feature_count == 1 {
+                "1 feature".to_owned()
+            } else {
+                format!("{} features", summary.feature_count)
+            };
             ui.label(
                 egui::RichText::new(format!(
-                    "{} · {} · {} features",
-                    summary.target_layer_name, summary.source_crs_label, summary.feature_count
+                    "{} · {} · {feat_label}",
+                    summary.target_layer_name, summary.source_crs_label,
                 ))
                 .small()
                 .color(theme::TEXT_MUTED),
@@ -234,9 +239,14 @@ pub(crate) fn show_feature_properties_card(
 
             if let Some(m) = summary.live_metrics {
                 ui.separator();
+                let vertex_noun = if m.vertex_count == 1 {
+                    "vertex"
+                } else {
+                    "vertices"
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} ({} vertices)",
+                        "{} ({} {vertex_noun})",
                         m.geometry_kind, m.vertex_count
                     ))
                     .small()

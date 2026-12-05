@@ -154,7 +154,7 @@ fn probe_remote_region_single_pixel(
         match input
             .managed
             .source
-            .sample_band(input.managed.spec, px, py, ctx)
+            .sample_band_base_cached(input.managed.spec, px, py, ctx)
         {
             Ok(BandSample::Unavailable) => {}
             Ok(other) => return ProbeStep::Ok(other),
@@ -203,6 +203,7 @@ impl ClickInspectSampler<'_> {
                 py,
                 width,
                 height,
+                false,
                 self.cancel,
             ) {
                 ProbeStep::Cancelled => return ProbeStep::Cancelled,
@@ -283,6 +284,7 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                 self.eval_ctx.runtime(),
                 input,
                 qa_mask,
+                false,
                 self.cancel,
             );
         }
@@ -291,6 +293,7 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                 self.eval_ctx.runtime(),
                 input,
                 qa_mask,
+                false,
                 self.cancel,
             ) {
                 ProbeStep::Cancelled => return ProbeStep::Cancelled,
@@ -378,6 +381,8 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                 let input = ProbeBandInput {
                     label: "DEM".to_owned(),
                     managed: band_spec.managed,
+                    fingerprint_hex: String::new(),
+                    max_level: 0,
                     pixel: Some((px, py)),
                     value_scale: 1.0,
                     qa_maskable_nodata: None,
@@ -425,11 +430,11 @@ fn probe_remote_display_single_pixel(
     py: u32,
     ctx: &DecodeContext<'_>,
 ) -> ProbeStep<BandSample> {
-    // Fast path: already warm in `SharedChunkCache`.
+    // Fast path: already warm at base IFD 0 in `SharedChunkCache`.
     match input
         .managed
         .source
-        .sample_band(input.managed.spec, px, py, ctx)
+        .sample_band_base_cached(input.managed.spec, px, py, ctx)
     {
         Ok(BandSample::Unavailable) => {}
         Ok(other) => return ProbeStep::Ok(other),

@@ -22,10 +22,19 @@ fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior()
         value: CursorReadoutValue::Unavailable,
     };
     let (text, tip) = format_cursor_readout(&base, true);
-    assert_eq!(text, "n/a @ (10,20)");
+    assert_eq!(text, "—");
+    assert!(
+        !text.contains("@ ("),
+        "status bar readout must never emit raw pixel coordinates @ (x,y), got {text}"
+    );
     assert!(tip.contains("cache-only"), "expected remote hint: {tip}");
+    assert!(
+        tip.contains("(10,20)"),
+        "hover tooltip may still preserve pixel coords: {tip}"
+    );
 
-    let (_, inspect_tip) = format_cursor_readout(&base, false);
+    let (inspect_text, inspect_tip) = format_cursor_readout(&base, false);
+    assert_eq!(inspect_text, "n/a @ (10,20)");
     assert!(!inspect_tip.contains("cache-only"));
     assert!(inspect_tip.contains("failed or timed out"));
 
@@ -541,5 +550,153 @@ fn status_bar_collapsed_layers_basemap_trigger_opens_popover_and_emits_selection
         Some(StatusBarAction::SelectBasemap(
             BasemapSelection::NasaGibsBlueMarble
         ))
+    );
+}
+
+#[test]
+fn status_bar_never_emits_pixel_coords_or_contradictory_na_qa_and_keeps_center_stable() {
+    let base = CursorReadout {
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        is_remote: true,
+        pixel: Some((4110, 6249)),
+        source_pixel_size_m: Some((10.0, 10.0)),
+        units: None,
+        has_affine_scaling: false,
+        log10_db: false,
+        provenance: None,
+        value: CursorReadoutValue::Unavailable,
+    };
+
+    // 1. Unavailable NDVI with cached SCL=4 Vegetation MUST suppress the QA suffix:
+    //    NEVER emit "NDVI: n/a · Vegetation"!
+    let ndvi_na_with_scl = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: None,
+            channels: vec![
+                ("NIR".to_owned(), BandChannelSample::Unavailable),
+                ("Red".to_owned(), BandChannelSample::Unavailable),
+            ],
+            qa_value: Some(4),
+            qa_label: Some("Vegetation".to_owned()),
+            qa_masked: false,
+            qa_masked_by: None,
+            qa_masked_label: None,
+            has_unavailable: true,
+        }),
+        ..base.clone()
+    };
+    let (ndvi_txt, _) = format_cursor_readout(&ndvi_na_with_scl, true);
+    assert_eq!(ndvi_txt, "NDVI: —");
+    assert!(!ndvi_txt.contains("n/a"));
+    assert!(!ndvi_txt.contains("Vegetation"));
+
+    // 2. NO status-bar readout variant may emit raw pixel coordinates `@ (col,row)`.
+    let variants = [
+        CursorReadoutValue::Rgba([120, 180, 90, 255]),
+        CursorReadoutValue::Scalar {
+            raw: 1450.0,
+            physical: 1450.0,
+        },
+        CursorReadoutValue::Categorical {
+            class_id: 4,
+            class_name: Some("Vegetation"),
+        },
+        CursorReadoutValue::Pending,
+        CursorReadoutValue::Nodata,
+        CursorReadoutValue::Unavailable,
+    ];
+    for val in variants {
+        let ro = CursorReadout {
+            value: val,
+            ..base.clone()
+        };
+        let (txt, _) = format_cursor_readout(&ro, true);
+        assert!(
+            !txt.contains("@ (") && !txt.contains("4110"),
+            "status bar text must never contain raw pixel coordinates: {txt}"
+        );
+    }
+
+    // 3. Full rendered status bar on wide desktop viewport: bare Unavailable readout omits
+    //    `@ (4110,6249)` and `Center:` stays stable as cursor raster readout widths vary.
+    let camera = Camera::at(42.03, -93.62, 9_500.0);
+    let basemap_status = BasemapStatusSnapshot::default();
+    let vp_wide = egui::vec2(1440.0, 800.0);
+    let mut harness = HeadlessUiHarness::new(vp_wide);
+
+    let render_with = |harness: &mut HeadlessUiHarness, ro: Option<&CursorReadout>| {
+        harness.run_two_frames(|ui| {
+            show_status_bar(
+                ui,
+                StatusBarInputs {
+                    cursor_geo: Some((42.03, -93.62)),
+                    cursor_readout: ro,
+                    topmost_source_px: Some((10.0, 10.0)),
+                    camera: &camera,
+                    viewport_height_px: f64::from(vp_wide.y),
+                    status_notice: None,
+                    offline_mode: false,
+                    offline_locked: false,
+                    auto_stream_paused: false,
+                    received_bytes: 0,
+                    network_activity: NetworkActivityBreakdown::default(),
+                    active_basemap_live: true,
+                    basemap_status: &basemap_status,
+                    basemap_attribution: None,
+                    dev_remote_endpoint: None,
+                    timeline_rect: None,
+                    layers_open: true,
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                },
+            )
+        })
+    };
+
+    let unavail_frame = render_with(&mut harness, Some(&base));
+    assert!(!output_contains_text(
+        &unavail_frame.output.shapes,
+        "@ (4110"
+    ));
+    assert!(!output_contains_text(&unavail_frame.output.shapes, "n/a"));
+
+    let short_ndvi = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: Some(0.42),
+            channels: vec![],
+            qa_value: Some(6),
+            qa_label: Some("Water".to_owned()),
+            qa_masked: false,
+            qa_masked_by: None,
+            qa_masked_label: None,
+            has_unavailable: false,
+        }),
+        ..base.clone()
+    };
+    let longer_ndvi = CursorReadout {
+        value: CursorReadoutValue::BandMath(BandMathReadout {
+            formula_label: "NDVI".to_owned(),
+            is_scalar: true,
+            computed: Some(0.684),
+            channels: vec![],
+            qa_value: Some(4),
+            qa_label: Some("Vegetation".to_owned()),
+            qa_masked: false,
+            qa_masked_by: None,
+            qa_masked_label: None,
+            has_unavailable: false,
+        }),
+        ..base
+    };
+    let f_short = render_with(&mut harness, Some(&short_ndvi));
+    let f_long = render_with(&mut harness, Some(&longer_ndvi));
+    assert_eq!(
+        output_contains_text(&f_short.output.shapes, "Center:"),
+        output_contains_text(&f_long.output.shapes, "Center:"),
+        "Center: visibility must not flicker between adjacent raster pixel readouts"
     );
 }

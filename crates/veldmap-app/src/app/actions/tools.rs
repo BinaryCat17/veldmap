@@ -142,6 +142,8 @@ impl VeldmapApp {
                     vector_layer_id,
                     weighting,
                     metric,
+                    temporal_scope,
+                    series_range,
                     secondary,
                 } => {
                     if let Err(err) = self.scene.start_zonal_analytics(
@@ -149,15 +151,23 @@ impl VeldmapApp {
                         vector_layer_id,
                         weighting,
                         metric,
+                        temporal_scope,
+                        series_range,
                         secondary,
                     ) {
                         self.set_status_notice(err);
                     }
                     needs_repaint = true;
                 }
-                AnalyticsUiAction::RunPixel { layer_id, metric } => {
+                AnalyticsUiAction::RunPixel {
+                    layer_id,
+                    metric,
+                    series_range,
+                } => {
                     if let Some(pt) = self.scene.analytics().picked_point()
-                        && let Err(err) = self.scene.start_pixel_analytics(layer_id, pt, metric)
+                        && let Err(err) =
+                            self.scene
+                                .start_pixel_analytics(layer_id, pt, metric, series_range)
                     {
                         self.set_status_notice(err);
                     }
@@ -766,6 +776,7 @@ mod tests {
         let analytics_actions = vec![AnalyticsUiAction::RunPixel {
             layer_id,
             metric: AnalyticsMetric::Default,
+            series_range: crate::analytics::SeriesRangePreset::Days90,
         }];
 
         struct MockApp {

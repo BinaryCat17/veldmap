@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
-use veldmap_core::tile::{SourceId, StreamKey, TileKey};
+use veldmap_core::tile::{DecodedTile, SourceId, StreamKey, TileKey, TileStreamSpec};
 use veldmap_net::{CatalogProvider, CogHeaderCache, NetContext, StacItemFlightCache};
 use veldmap_raster::{
     AdmittedPass, AdmittedTile, DecodeContext, DecodeJob, DecodePoolHandle, PyramidMeta,
     SharedChunkCache, SubmitError, TileFailureOutcome, TileScheduler,
 };
-use veldmap_storage::{LocalFingerprintCache, TileDiskCache};
+use veldmap_storage::{DiskTileKey, LocalFingerprintCache, TileDiskCache};
 
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadSender};
 use crate::tile_writer::TileWriteHandle;
@@ -29,6 +29,173 @@ const SUBMIT_BACKOFF_DELAY: Duration = Duration::from_millis(50);
 /// onto [`NetContext`] so zooming into remote scenes applies bounded
 /// backpressure instead of spawning unbounded Tokio / SQLite blocking tasks.
 const MAX_REMOTE_PREFETCH_IN_FLIGHT: usize = 96;
+
+/// Bounded entry cap for the in-memory LRU cache of disk-decoded hover tiles.
+const HOVER_DISK_TILE_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Bounded byte cap (`16 MiB`) for the in-memory LRU cache of disk-decoded hover tiles.
+const HOVER_DISK_TILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum per-`(SourceId, TileStreamSpec)` pyramid level hints retained.
+const HOVER_DISK_LEVEL_HINT_MAX_ENTRIES: usize = 128;
+
+struct HoverDiskTileEntry {
+    source_id: SourceId,
+    key: DiskTileKey,
+    tile: Arc<DecodedTile>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct HoverDiskTileCacheInner {
+    /// LRU order: oldest entry at index `0`, most-recently-used at the back.
+    entries: Vec<HoverDiskTileEntry>,
+    total_bytes: usize,
+    /// Last-hit cached pyramid level per `(SourceId, TileStreamSpec)` so
+    /// subsequent hover probes inside a coarse overview tile check RAM LRU
+    /// before querying SQLite for missing finer levels `0..level`.
+    level_hints: HashMap<(SourceId, TileStreamSpec), u8>,
+    #[cfg(test)]
+    ram_hits: u64,
+    #[cfg(test)]
+    disk_inserts: u64,
+}
+
+/// Thread-safe bounded LRU cache (`<= 16` tiles and `<= 16 MiB`) of mip0
+/// [`DecodedTile`]s loaded from [`TileDiskCache`] during hover probing.
+#[derive(Default)]
+struct HoverDiskTileCache {
+    inner: Mutex<HoverDiskTileCacheInner>,
+}
+
+impl HoverDiskTileCache {
+    fn get(&self, key: &DiskTileKey) -> Option<Arc<DecodedTile>> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let pos = guard.entries.iter().position(|e| e.key == *key)?;
+        let last = guard.entries.len() - 1;
+        if pos != last {
+            let entry = guard.entries.remove(pos);
+            guard.entries.push(entry);
+        }
+        #[cfg(test)]
+        {
+            guard.ram_hits = guard.ram_hits.saturating_add(1);
+        }
+        Some(Arc::clone(&guard.entries[last].tile))
+    }
+
+    fn insert(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+        key: DiskTileKey,
+        tile: Arc<DecodedTile>,
+        level: u8,
+    ) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if guard.level_hints.len() >= HOVER_DISK_LEVEL_HINT_MAX_ENTRIES
+            && !guard.level_hints.contains_key(&(source_id, spec))
+        {
+            guard.level_hints.clear();
+        }
+        guard.level_hints.insert((source_id, spec), level);
+        #[cfg(test)]
+        {
+            guard.disk_inserts = guard.disk_inserts.saturating_add(1);
+        }
+
+        if let Some(pos) = guard.entries.iter().position(|e| e.key == key) {
+            let old = guard.entries.remove(pos);
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.bytes);
+        }
+        let bytes = tile.data().len();
+        if bytes > HOVER_DISK_TILE_CACHE_MAX_BYTES {
+            return;
+        }
+        while !guard.entries.is_empty()
+            && (guard.entries.len() >= HOVER_DISK_TILE_CACHE_MAX_ENTRIES
+                || guard.total_bytes.saturating_add(bytes) > HOVER_DISK_TILE_CACHE_MAX_BYTES)
+        {
+            let evicted = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(evicted.bytes);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.entries.push(HoverDiskTileEntry {
+            source_id,
+            key,
+            tile,
+            bytes,
+        });
+    }
+
+    fn level_hint(&self, source_id: SourceId, spec: TileStreamSpec) -> Option<u8> {
+        lock_unpoisoned(&self.inner)
+            .level_hints
+            .get(&(source_id, spec))
+            .copied()
+    }
+
+    fn set_level_hint(&self, source_id: SourceId, spec: TileStreamSpec, level: u8) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if guard.level_hints.len() >= HOVER_DISK_LEVEL_HINT_MAX_ENTRIES
+            && !guard.level_hints.contains_key(&(source_id, spec))
+        {
+            guard.level_hints.clear();
+        }
+        guard.level_hints.insert((source_id, spec), level);
+    }
+
+    fn note_arrived_level(&self, source_id: SourceId, spec: TileStreamSpec, level: u8) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if let Some(hint) = guard.level_hints.get_mut(&(source_id, spec))
+            && level < *hint
+        {
+            *hint = level;
+        }
+    }
+
+    fn invalidate_source(&self, source_id: SourceId) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.entries.retain(|e| e.source_id != source_id);
+        guard.total_bytes = guard.entries.iter().map(|e| e.bytes).sum();
+        guard.level_hints.retain(|&(src, _), _| src != source_id);
+    }
+
+    fn invalidate_stream_rev(&self, stream_key: StreamKey, decode_rev: u32) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.entries.retain(|e| {
+            !(e.source_id == stream_key.source
+                && e.key.band == stream_key.band
+                && e.key.format == stream_key.format
+                && e.key.decode_rev == decode_rev)
+        });
+        guard.total_bytes = guard.entries.iter().map(|e| e.bytes).sum();
+        guard.level_hints.retain(|&(src, spec), _| {
+            !(src == stream_key.source
+                && spec.band == stream_key.band
+                && spec.format == stream_key.format
+                && spec.decode_rev == decode_rev)
+        });
+    }
+
+    fn clear(&self) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.entries.clear();
+        guard.total_bytes = 0;
+        guard.level_hints.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, u64, u64) {
+        let guard = lock_unpoisoned(&self.inner);
+        (
+            guard.entries.len(),
+            guard.total_bytes,
+            guard.ram_hits,
+            guard.disk_inserts,
+        )
+    }
+}
 
 /// RAII permit bounding concurrent remote COG pointwise prefetch tasks.
 pub(super) struct RemotePrefetchPermit {
@@ -80,6 +247,7 @@ pub(super) struct OverlayRuntime {
     source_write_tokens: Mutex<HashMap<SourceId, (u64, CancelToken)>>,
     next_write_gen: AtomicU64,
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
+    hover_disk_tiles: HoverDiskTileCache,
     pub(super) tile_writer: Option<TileWriteHandle>,
     net: Option<Arc<NetContext>>,
     cog_header_cache: Option<Arc<dyn CogHeaderCache>>,
@@ -126,6 +294,7 @@ impl OverlayRuntime {
             source_write_tokens: Mutex::new(HashMap::new()),
             next_write_gen: AtomicU64::new(1),
             disk_cache,
+            hover_disk_tiles: HoverDiskTileCache::default(),
             tile_writer,
             net,
             cog_header_cache,
@@ -153,9 +322,58 @@ impl OverlayRuntime {
     /// Advance the monotonic workspace epoch (called on `OverlayManager::clear_all`)
     /// and return the new epoch value.
     pub(super) fn bump_workspace_epoch(&self) -> u64 {
+        self.hover_disk_tiles.clear();
         self.workspace_epoch
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1)
+    }
+
+    /// Look up a mip0 disk-cached hover tile in the bounded in-memory LRU cache.
+    pub(super) fn get_hover_disk_tile(&self, key: &DiskTileKey) -> Option<Arc<DecodedTile>> {
+        self.hover_disk_tiles.get(key)
+    }
+
+    /// Insert a decoded mip0 disk-cached hover tile into the bounded in-memory
+    /// LRU cache and update its per-stream last-hit pyramid level hint.
+    pub(super) fn insert_hover_disk_tile(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+        key: DiskTileKey,
+        tile: Arc<DecodedTile>,
+        level: u8,
+    ) {
+        self.hover_disk_tiles
+            .insert(source_id, spec, key, tile, level);
+    }
+
+    /// Read the per-stream last-hit pyramid level hint for hover disk-cache lookup.
+    pub(super) fn hover_disk_tile_level_hint(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+    ) -> Option<u8> {
+        self.hover_disk_tiles.level_hint(source_id, spec)
+    }
+
+    /// Update the per-stream last-hit pyramid level hint after a RAM LRU hit.
+    pub(super) fn set_hover_disk_tile_level_hint(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+        level: u8,
+    ) {
+        self.hover_disk_tiles.set_level_hint(source_id, spec, level);
+    }
+
+    /// Clear all cached hover disk tiles and per-stream level hints.
+    pub(super) fn clear_hover_disk_tiles(&self) {
+        self.hover_disk_tiles.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn hover_disk_tile_stats(&self) -> (usize, usize, u64, u64) {
+        self.hover_disk_tiles.stats()
     }
 
     /// Shared workspace [`StacItemFlightCache`] coalescing `401`/`403` STAC
@@ -544,6 +762,11 @@ impl OverlayRuntime {
         if arrived {
             self.bump_flight_rev();
         }
+        drop(sched);
+        if arrived {
+            self.hover_disk_tiles
+                .note_arrived_level(key.source, key.stream_spec(), key.level);
+        }
         arrived
     }
 
@@ -589,8 +812,14 @@ impl OverlayRuntime {
 
     pub(super) fn on_pass_tile_arrived(&self, stream_key: StreamKey, pass_id: u64, key: &TileKey) {
         let mut sched = lock_unpoisoned(&self.scheduler);
-        if sched.on_pass_tile_arrived(stream_key, pass_id, key) {
+        let arrived = sched.on_pass_tile_arrived(stream_key, pass_id, key);
+        if arrived {
             self.bump_flight_rev();
+        }
+        drop(sched);
+        if arrived {
+            self.hover_disk_tiles
+                .note_arrived_level(key.source, key.stream_spec(), key.level);
         }
     }
 
@@ -721,6 +950,8 @@ impl OverlayRuntime {
             }
             tokens
         };
+        self.hover_disk_tiles
+            .invalidate_stream_rev(stream_key, decode_rev);
         for tok in tokens {
             tok.cancel();
         }
@@ -763,6 +994,7 @@ impl OverlayRuntime {
     pub(super) fn purge_source_runtime(&self, source_id: SourceId) {
         self.cancel_sources([source_id]);
         self.chunk_cache.invalidate_source(source_id);
+        self.hover_disk_tiles.invalidate_source(source_id);
     }
 
     #[cfg(test)]

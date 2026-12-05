@@ -495,3 +495,125 @@ fn nodata_override_isolates_chunk_cache_revs_and_applies_value_and_disabled() {
         scalar(0.0)
     );
 }
+
+#[test]
+fn sample_band_falls_back_to_cached_overview_ifd_with_zero_remote_io_while_base_cached_stays_strict()
+ {
+    struct CountingRemoteByteSource {
+        inner: MemoryByteSource,
+        reads: AtomicUsize,
+    }
+
+    impl ByteSource for CountingRemoteByteSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn is_remote(&self) -> bool {
+            true
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            buf: &mut [u8],
+            cancel: &CancelToken,
+        ) -> Result<usize, IoError> {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            self.inner.read_at(offset, buf, cancel)
+        }
+    }
+
+    // Build a 2-IFD tiled remote GeoTIFF:
+    //   IFD 0 (base):     1024x1024 Float32 (value = 100.0)
+    //   IFD 1 (overview):  512x512  Float32 (value = 250.0, NewSubfileType = 1)
+    let mut file = Cursor::new(Vec::new());
+    {
+        let mut enc = TiffEncoder::new(&mut file).expect("tiff encoder");
+        {
+            let mut dir0 = enc.image_directory().expect("dir0");
+            write_ifd_header(
+                &mut dir0,
+                &TiffIfdHeader {
+                    bits_per_sample: &[32],
+                    sample_format: Some(3), // IEEE float
+                    ..TiffIfdHeader::gray8(1024, 1024)
+                },
+            );
+            let tile_bytes: Vec<u8> = std::iter::repeat_n(100.0_f32.to_le_bytes(), 256 * 256)
+                .flatten()
+                .collect();
+            let _ = write_tile_grid_u32(&mut dir0, 256, 256, 4, 4, |_, _| tile_bytes.clone());
+            dir0.finish().expect("finish dir0");
+        }
+        {
+            let mut dir1 = enc.image_directory().expect("dir1");
+            write_ifd_header(
+                &mut dir1,
+                &TiffIfdHeader {
+                    bits_per_sample: &[32],
+                    sample_format: Some(3), // IEEE float
+                    ..TiffIfdHeader::gray8(512, 512)
+                },
+            );
+            dir1.write_tag(::tiff::tags::Tag::NewSubfileType, 1u32)
+                .expect("overview subfile tag");
+            let tile_bytes: Vec<u8> = std::iter::repeat_n(250.0_f32.to_le_bytes(), 256 * 256)
+                .flatten()
+                .collect();
+            let _ = write_tile_grid_u32(&mut dir1, 256, 256, 2, 2, |_, _| tile_bytes.clone());
+            dir1.finish().expect("finish dir1");
+        }
+    }
+
+    let remote = Arc::new(CountingRemoteByteSource {
+        inner: MemoryByteSource::from_vec(file.into_inner()),
+        reads: AtomicUsize::new(0),
+    });
+    let budget = MemoryBudget::default();
+    let cancel = CancelToken::new();
+    let src = TiffSource::open(
+        Arc::clone(&remote) as Arc<dyn ByteSource>,
+        SourceFingerprint::from_digest([77u8; 32]),
+        &budget,
+        &cancel,
+    )
+    .expect("open 2-ifd remote cog");
+    assert_eq!(src.overview_count(), 1);
+
+    let chunk_cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
+    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
+    let ctx = DecodeContext::new(&chunk_cache, &tracker, &budget, &cancel);
+    let spec = crate::pipeline::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+
+    // Warm ONLY overview IFD 1 via pyramid level 1 tile decode (base IFD 0 remains uncached).
+    let _tile = src
+        .decode_pointwise_tile(spec, 1, 0, 0, &ctx)
+        .expect("decode overview level 1 tile");
+    remote.reads.store(0, Ordering::Release);
+
+    // 1. Hover `sample_band` falls back to cached overview IFD 1 with ZERO remote reads!
+    let hover_sample = src
+        .sample_band(spec, 128, 128, &ctx)
+        .expect("hover sample via cached overview");
+    assert_eq!(
+        hover_sample,
+        BandSample::Scalar {
+            raw: 250.0,
+            physical: 250.0,
+        }
+    );
+    assert_eq!(
+        remote.reads.load(Ordering::Acquire),
+        0,
+        "overview-IFD hover fallback must perform 0 HTTP/remote reads"
+    );
+
+    // 2. Click-to-Inspect `sample_band_base_cached` stays strict on base IFD 0 (returns Unavailable
+    //    with 0 reads so clicks proceed to fetch exact native base resolution instead of overview).
+    let base_only = src
+        .sample_band_base_cached(spec, 128, 128, &ctx)
+        .expect("base-only cached probe");
+    assert_eq!(base_only, BandSample::Unavailable);
+    assert_eq!(remote.reads.load(Ordering::Acquire), 0);
+}

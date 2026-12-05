@@ -1032,6 +1032,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
             layer_id,
             GeoPoint::new(47.5, 10.5),
             AnalyticsMetric::Default,
+            crate::analytics::SeriesRangePreset::Days90,
         )
         .expect("start pixel analytics while paused");
     let ana_deadline = Instant::now() + Duration::from_secs(5);

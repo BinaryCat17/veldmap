@@ -114,6 +114,7 @@ impl TiffSource {
         px: u32,
         py: u32,
         allow_remote_io: bool,
+        allow_overview_fallback: bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError> {
         if px >= self.description.width || py >= self.description.height {
@@ -126,6 +127,7 @@ impl TiffSource {
                 spec,
                 (px, py),
                 allow_remote_io,
+                allow_overview_fallback,
                 || self.display_mapping(ctx),
                 ctx,
             );
@@ -143,6 +145,7 @@ impl TiffSource {
             self.band_scale_offset(spec.band),
             (px, py),
             allow_remote_io,
+            allow_overview_fallback,
             ctx,
         )
     }
@@ -561,7 +564,17 @@ impl RasterSource for TiffSource {
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError> {
-        self.sample_band_impl(spec, px, py, false, ctx)
+        self.sample_band_impl(spec, px, py, false, true, ctx)
+    }
+
+    fn sample_band_base_cached(
+        &self,
+        spec: TileStreamSpec,
+        px: u32,
+        py: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<BandSample, RasterError> {
+        self.sample_band_impl(spec, px, py, false, false, ctx)
     }
 
     fn sample_band_exact(
@@ -571,7 +584,7 @@ impl RasterSource for TiffSource {
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError> {
-        self.sample_band_impl(spec, px, py, true, ctx)
+        self.sample_band_impl(spec, px, py, true, false, ctx)
     }
 
     fn band_stats(

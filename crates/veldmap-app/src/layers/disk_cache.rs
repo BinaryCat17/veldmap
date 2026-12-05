@@ -25,14 +25,16 @@ fn encoding_for_format(format: PixelFormat) -> TileBlobEncoding {
     }
 }
 
-/// Look up and decode a cached overlay tile (`Qoi` or `Lz4Raw`) from `disk`,
-/// recording its debounced LRU touch ONLY after validation succeeds and
-/// regenerating CPU mip chains (`Rgba8UnormSrgb` / `R32Float` / scientific
-/// `R16Uint`).
-pub(super) fn load_cached_tile(
+/// Look up and decode a cached overlay tile's base mip0 (`Qoi` or `Lz4Raw`)
+/// from `disk` without regenerating CPU mip chains, recording its debounced LRU
+/// touch only after validation succeeds and purging corrupt entries.
+///
+/// Used directly by off-UI-thread hover probing (`HoverSampler`) so warm disk
+/// tiles answer single-pixel / `3×3` / QA neighborhood queries in `< 0.5 ms`
+/// without rebuilding GPU mipmaps.
+pub(super) fn load_cached_tile_mip0(
     disk: &TileDiskCache,
     disk_key: &DiskTileKey,
-    scientific_u16_nodata: Option<u16>,
 ) -> Option<DecodedTile> {
     let expected_encoding = encoding_for_format(disk_key.format);
     let (entry, _, payload) = disk
@@ -51,15 +53,8 @@ pub(super) fn load_cached_tile(
     };
 
     match decoded {
-        Ok(mut tile) => {
+        Ok(tile) => {
             disk.touch_entry(entry);
-            let spec = TileStreamSpec::new(
-                disk_key.band,
-                disk_key.format,
-                disk_key.gutter,
-                disk_key.decode_rev,
-            );
-            generate_stream_tile_mipmaps(&mut tile, spec, scientific_u16_nodata);
             Some(tile)
         }
         Err(err) => {
@@ -76,6 +71,26 @@ pub(super) fn load_cached_tile(
             None
         }
     }
+}
+
+/// Look up and decode a cached overlay tile (`Qoi` or `Lz4Raw`) from `disk`,
+/// recording its debounced LRU touch ONLY after validation succeeds and
+/// regenerating CPU mip chains (`Rgba8UnormSrgb` / `R32Float` / scientific
+/// `R16Uint`).
+pub(super) fn load_cached_tile(
+    disk: &TileDiskCache,
+    disk_key: &DiskTileKey,
+    scientific_u16_nodata: Option<u16>,
+) -> Option<DecodedTile> {
+    let mut tile = load_cached_tile_mip0(disk, disk_key)?;
+    let spec = TileStreamSpec::new(
+        disk_key.band,
+        disk_key.format,
+        disk_key.gutter,
+        disk_key.decode_rev,
+    );
+    generate_stream_tile_mipmaps(&mut tile, spec, scientific_u16_nodata);
+    Some(tile)
 }
 
 /// Bounded write buffer amortizing SQLite WAL commits across sequential-pass

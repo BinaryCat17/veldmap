@@ -201,15 +201,21 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
         match bm.computed {
             Some(v) => {
                 let unit = format_unit_suffix(readout.units.as_deref());
-                format!("{}: {}{unit}", bm.formula_label, format::format_scalar(v))
+                format!(
+                    "{}: {}{unit}{short_qa}",
+                    bm.formula_label,
+                    format::format_scalar(v)
+                )
             }
             None => {
+                // Suppress QA class suffix whenever the primary scalar readout
+                // is unavailable or nodata (never emit "NDVI: n/a · Vegetation").
                 let missing = if bm
                     .channels
                     .iter()
                     .any(|(_, s)| matches!(s, BandChannelSample::Unavailable))
                 {
-                    "n/a"
+                    "—"
                 } else {
                     "nodata"
                 };
@@ -217,15 +223,29 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
             }
         }
     } else {
-        let compact_vals = bm
+        let has_any_value = bm
             .channels
             .iter()
-            .map(|(_, sample)| format_band_channel_sample(*sample))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{}: ({compact_vals})", bm.formula_label)
+            .any(|(_, s)| matches!(s, BandChannelSample::Value(_)));
+        let any_unavailable = bm
+            .channels
+            .iter()
+            .any(|(_, s)| matches!(s, BandChannelSample::Unavailable));
+        if !has_any_value && any_unavailable {
+            format!("{}: —", bm.formula_label)
+        } else if !has_any_value {
+            format!("{}: nodata", bm.formula_label)
+        } else {
+            let compact_vals = bm
+                .channels
+                .iter()
+                .map(|(_, sample)| format_band_channel_sample(*sample))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}: ({compact_vals}){short_qa}", bm.formula_label)
+        }
     };
-    (format!("{main_str}{short_qa}"), hover_extra)
+    (main_str, hover_extra)
 }
 
 /// Format one epoch's sample ([`crate::layers::DiffEpochSample`]) for a
@@ -247,13 +267,24 @@ pub(crate) fn format_cursor_readout(
     show_remote_cache_hint: bool,
 ) -> (String, String) {
     let mut hover_extra: Option<String> = None;
-    let px_suffix = format_pixel_suffix(readout.pixel);
+    let tip_px_suffix = format_pixel_suffix(readout.pixel);
+    // Never display raw raster pixel coordinates `@ (col,row)` in the slim 24 pt
+    // status bar (`show_remote_cache_hint == true`); keep them strictly in hover
+    // tooltips and inside the detailed Click-to-Inspect `Point Readout` popover.
+    let inline_px_suffix = if show_remote_cache_hint {
+        String::new()
+    } else {
+        tip_px_suffix.clone()
+    };
     let val_text = match &readout.value {
         CursorReadoutValue::Rgba([r, g, b, a]) => {
+            if !tip_px_suffix.is_empty() && show_remote_cache_hint {
+                hover_extra = Some(format!("Pixel{}", tip_px_suffix.trim_start_matches(" @")));
+            }
             if *a == 255 {
-                format!("RGB({r},{g},{b}){px_suffix}")
+                format!("RGB({r},{g},{b}){inline_px_suffix}")
             } else {
-                format!("RGBA({r},{g},{b},{a}){px_suffix}")
+                format!("RGBA({r},{g},{b},{a}){inline_px_suffix}")
             }
         }
         CursorReadoutValue::Scalar { raw, physical } => {
@@ -268,18 +299,26 @@ pub(crate) fn format_cursor_readout(
             } else {
                 String::new()
             };
+            if !tip_px_suffix.is_empty() && show_remote_cache_hint {
+                hover_extra = Some(format!("Pixel{}", tip_px_suffix.trim_start_matches(" @")));
+            }
             format!(
-                "Val: {}{unit}{db_part}{raw_part}{px_suffix}",
+                "Val: {}{unit}{db_part}{raw_part}{inline_px_suffix}",
                 format::format_scalar(*physical),
             )
         }
         CursorReadoutValue::Categorical {
             class_id,
             class_name,
-        } => match class_name {
-            Some(name) => format!("SCL {class_id}: {name}{px_suffix}"),
-            None => format!("Class {class_id}{px_suffix}"),
-        },
+        } => {
+            if !tip_px_suffix.is_empty() && show_remote_cache_hint {
+                hover_extra = Some(format!("Pixel{}", tip_px_suffix.trim_start_matches(" @")));
+            }
+            match class_name {
+                Some(name) => format!("SCL {class_id}: {name}{inline_px_suffix}"),
+                None => format!("Class {class_id}{inline_px_suffix}"),
+            }
+        }
         CursorReadoutValue::BandMath(bm) => {
             let (text, extra) = format_band_math_readout(readout, bm);
             hover_extra = Some(extra);
@@ -287,7 +326,7 @@ pub(crate) fn format_cursor_readout(
         }
         CursorReadoutValue::TemporalDiff(td) => {
             hover_extra = Some(format!(
-                "A ({}): {}\nB ({}): {}{px_suffix}",
+                "A ({}): {}\nB ({}): {}{tip_px_suffix}",
                 td.label_a,
                 format_diff_epoch_sample(td.sample_a),
                 td.label_b,
@@ -306,7 +345,7 @@ pub(crate) fn format_cursor_readout(
                     )
                 }
                 None if any_masked => format!("{}: Masked", td.formula_label),
-                None if td.has_unavailable => format!("{}: n/a", td.formula_label),
+                None if td.has_unavailable => format!("{}: —", td.formula_label),
                 None => format!("{}: nodata", td.formula_label),
             }
         }
@@ -334,13 +373,33 @@ pub(crate) fn format_cursor_readout(
                 (None, None) => String::new(),
             };
             hover_extra = Some(format!(
-                "Elevation: {elev_str}{slope_str}{aspect_str}{px_suffix}",
+                "Elevation: {elev_str}{slope_str}{aspect_str}{tip_px_suffix}",
             ));
             format!("Elev: {elev_str}{slope_str}{aspect_str}")
         }
-        CursorReadoutValue::Pending => format!("…{px_suffix}"),
-        CursorReadoutValue::Nodata => format!("nodata{px_suffix}"),
-        CursorReadoutValue::Unavailable => format!("n/a{px_suffix}"),
+        CursorReadoutValue::Pending => {
+            if show_remote_cache_hint {
+                "…".to_owned()
+            } else {
+                format!("…{inline_px_suffix}")
+            }
+        }
+        CursorReadoutValue::Nodata => {
+            if !tip_px_suffix.is_empty() && show_remote_cache_hint {
+                hover_extra = Some(format!("Pixel{}", tip_px_suffix.trim_start_matches(" @")));
+            }
+            format!("nodata{inline_px_suffix}")
+        }
+        CursorReadoutValue::Unavailable => {
+            if !tip_px_suffix.is_empty() && show_remote_cache_hint {
+                hover_extra = Some(format!("Pixel{}", tip_px_suffix.trim_start_matches(" @")));
+            }
+            if show_remote_cache_hint {
+                "—".to_owned()
+            } else {
+                format!("n/a{inline_px_suffix}")
+            }
+        }
     };
     let remote_cache_hint = readout.is_remote
         && match &readout.value {
@@ -419,7 +478,9 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
         ),
         None => ("Cursor: —".to_owned(), theme::TEXT_MUTED),
     };
-    let readout_pair = cursor_readout.map(|r| format_cursor_readout(r, true));
+    let readout_pair = cursor_readout
+        .filter(|r| !matches!(r.value, CursorReadoutValue::Unavailable))
+        .map(|r| format_cursor_readout(r, true));
     let (clat, clon) = camera.center();
     let center_text = format!("Center: {}", format::format_lat_lon(clat, clon));
     let alt_text = format!("Alt: {}", format::format_distance_m(camera.height_m()));
@@ -444,15 +505,29 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
 
     // Atomic priority shedding with a clean 12 pt gutter before the right zone
     // so NO telemetry token is ever clipped mid-word against `[REMOTE]` or `© Credits`.
-    const SEP_W: f32 = 14.0;
+    // Reserve a stable width floor for `Cursor:` + raster readout when deciding
+    // whether secondary telemetry (`GSD:`, `Src:`, `Center:`) fits so `Center:`
+    // never flickers in and out as cursor coordinates or raster values vary.
+    let sep_w = ui.spacing().item_spacing.x * 3.0;
+    const READOUT_STABLE_FLOOR_W: f32 = 180.0;
     let budget_w = (ui.available_width() - 12.0).max(0.0);
     let vp_w = ui.ctx().content_rect().width();
 
-    let mut used = measure(&cursor_text);
+    let cursor_w = measure(&cursor_text);
+    let cursor_stable_w = if cursor_geo.is_some() {
+        cursor_w.max(measure(
+            "Cursor: 88.88888° N, 188.88888° W · 37UEQ 8888 8888",
+        ))
+    } else {
+        cursor_w
+    };
+    let mut used = cursor_w;
+    let mut stable_used = cursor_stable_w;
     let show_readout = if let Some((ref val_text, _)) = readout_pair {
-        let w = SEP_W + measure(val_text);
+        let w = sep_w + measure(val_text);
         if used + w <= budget_w {
             used += w;
+            stable_used += w.max(sep_w + READOUT_STABLE_FLOOR_W);
             true
         } else {
             false
@@ -461,18 +536,20 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
         false
     };
     let show_alt = {
-        let w = SEP_W + measure(&alt_text);
+        let w = sep_w + measure(&alt_text);
         if used + w <= budget_w {
             used += w;
+            stable_used += w;
             true
         } else {
             false
         }
     };
     let show_hdg = if let Some(ref h) = hdg_text {
-        let w = SEP_W + measure(h);
+        let w = sep_w + measure(h);
         if used + w <= budget_w {
             used += w;
+            stable_used += w;
             true
         } else {
             false
@@ -482,20 +559,23 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
     };
     // Shed whole segments cleanly in reverse priority order:
     // Center: first below ~1220 pt (when cursor is active), then Src: below ~1080 pt,
-    // then GSD: below ~940 pt — and always check exact measured pixel budget.
+    // then GSD: below ~940 pt — checking both actual and stabilized budgets so
+    // moving the cursor across raster pixels never flickers `Center:` in/out.
     let show_gsd = {
-        let w = SEP_W + measure(&gsd_text);
+        let w = sep_w + measure(&gsd_text);
         if vp_w >= 940.0 && used + w <= budget_w {
             used += w;
+            stable_used += w;
             true
         } else {
             false
         }
     };
     let show_src = if let Some(ref s) = src_text {
-        let w = SEP_W + measure(s);
+        let w = sep_w + measure(s);
         if vp_w >= 1080.0 && used + w <= budget_w {
             used += w;
+            stable_used += w;
             true
         } else {
             false
@@ -504,8 +584,10 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
         false
     };
     let show_center = {
-        let w = SEP_W + measure(&center_text);
-        (cursor_geo.is_none() || vp_w >= 1220.0) && used + w <= budget_w
+        let w = sep_w + measure(&center_text);
+        (cursor_geo.is_none() || vp_w >= 1220.0)
+            && used + w <= budget_w
+            && stable_used + w <= budget_w
     };
 
     ui.horizontal(|ui| {

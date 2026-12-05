@@ -1026,3 +1026,48 @@ fn at_most_one_zoom_in_cta_renders_across_timeline_dem_and_catalog_mosaics() {
         );
     }
 }
+
+#[test]
+fn vector_layer_card_pluralizes_singular_and_plural_feature_counts() {
+    use crate::ui::test_harness::base_vector_summary;
+    use crate::vectors::VectorLayerId;
+
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut single = base_vector_summary(VectorLayerId::from_raw_for_test(1), "AOI One");
+    single.feature_count = 1;
+    let mut multi = base_vector_summary(VectorLayerId::from_raw_for_test(2), "AOI Many");
+    multi.feature_count = 2;
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = LayersPanelState::default();
+    let settled = harness.run_two_frames(|ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
+                show_graticule: false,
+                layer_summaries: &[],
+                vector_summaries: &[single.clone(), multi.clone()],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
+                state: &mut state,
+            },
+        )
+    });
+    assert!(
+        output_contains_text(&settled.output.shapes, "1 feature"),
+        "single-feature vector card must format singular '1 feature'"
+    );
+    assert!(
+        !output_contains_text(&settled.output.shapes, "1 features"),
+        "single-feature vector card must never emit '1 features'"
+    );
+    assert!(
+        output_contains_text(&settled.output.shapes, "2 features"),
+        "multi-feature vector card must format plural '2 features'"
+    );
+}

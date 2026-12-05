@@ -46,6 +46,7 @@ pub(super) struct EpochScanMeta<'a> {
     pub(super) timestamp_utc: &'a str,
     pub(super) completed_epochs: usize,
     pub(super) total_epochs: usize,
+    pub(super) multi_phase: bool,
 }
 
 pub(super) enum EpochScanError {
@@ -361,13 +362,14 @@ pub(super) fn scan_zonal_slope_into(
         if ctx.cancel.is_cancelled() {
             return Err(EpochScanError::Cancelled);
         }
-        on_progress(AnalyticsProgress {
-            completed_epochs: meta.completed_epochs,
-            total_epochs: meta.total_epochs,
-            completed_chunks: done_chunks,
+        on_progress(AnalyticsProgress::sampling(
+            meta.completed_epochs,
+            meta.total_epochs,
+            done_chunks,
             total_chunks,
-            current_label: meta.date_label.to_owned(),
-        });
+            meta.date_label.to_owned(),
+            meta.multi_phase,
+        ));
 
         let mut ax0 = u32::MAX;
         let mut ay0 = u32::MAX;
@@ -493,13 +495,14 @@ pub(super) fn scan_zonal_scene_stack(
         if ctx.cancel.is_cancelled() {
             return Err(EpochScanError::Cancelled);
         }
-        on_progress(AnalyticsProgress {
-            completed_epochs: meta.completed_epochs,
-            total_epochs: meta.total_epochs,
-            completed_chunks: done_chunks,
+        on_progress(AnalyticsProgress::sampling(
+            meta.completed_epochs,
+            meta.total_epochs,
+            done_chunks,
             total_chunks,
-            current_label: meta.date_label.to_owned(),
-        });
+            meta.date_label.to_owned(),
+            meta.multi_phase,
+        ));
         let mut active_rects = Vec::new();
         for plan in &plans[range.clone()] {
             for proj in &projected {
@@ -847,6 +850,7 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
     fallback_date_label: &str,
     completed_epochs: usize,
     total_epochs: usize,
+    multi_phase: bool,
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), EpochScanError> {
@@ -869,6 +873,7 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
             timestamp_utc: "",
             completed_epochs,
             total_epochs,
+            multi_phase,
         };
         scan_zonal_scene_stack(
             target,
@@ -971,6 +976,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
     weighting: WeightMode,
     epoch_a_label: &str,
     epoch_b_label: &str,
+    multi_phase: bool,
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
@@ -1080,13 +1086,14 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
             if ctx.cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            on_progress(AnalyticsProgress {
-                completed_epochs: group_idx,
-                total_epochs: total_groups,
-                completed_chunks: done_chunks,
+            on_progress(AnalyticsProgress::sampling(
+                group_idx,
+                total_groups,
+                done_chunks,
                 total_chunks,
-                current_label: progress_label.clone(),
-            });
+                progress_label.clone(),
+                multi_phase,
+            ));
 
             let mut active_rects = Vec::new();
             for plan in &plans[range.clone()] {

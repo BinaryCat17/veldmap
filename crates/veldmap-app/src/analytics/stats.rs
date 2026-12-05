@@ -240,6 +240,7 @@ impl ZonalAccumulator {
             valid_px: self.valid_px,
             qa_masked_px: self.qa_masked_px,
             nodata_px: self.nodata_px,
+            sum_w: self.sum_w,
             area_m2: self.area_m2,
             quantiles_approx: self.approximate,
             mean: Some(self.mean),

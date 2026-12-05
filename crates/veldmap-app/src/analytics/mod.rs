@@ -36,16 +36,16 @@ pub(crate) use engine::{MissingSecondaryMetric, ZonalPassSpec};
 pub(crate) use engine::{run_pixel_series_job, run_zonal_join_job, run_zonal_series_job};
 pub(crate) use kpi::{
     AnalyticsViewConfig, BurnSeverityClass, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
-    FieldAlertStatus, ZonalAlertConfig, ZonalSortColumn, build_zonal_choropleth_colors,
-    build_zonal_summary_rows, find_slope_secondary_metric, sort_zonal_summary_rows,
-    sync_ref_epoch_with_compare_epoch_a,
+    FieldAlertStatus, ZonalAlertConfig, ZonalSortColumn, ZonalSummaryRow, aggregate_zonal_kpi,
+    build_zonal_choropleth_colors, build_zonal_summary_rows, find_slope_secondary_metric,
+    sort_zonal_summary_rows, sync_ref_epoch_with_compare_epoch_a,
 };
 #[cfg(test)]
 pub(crate) use kpi::{DEFAULT_ZONAL_ALERT_DELTA, QaMaskPercent};
 #[cfg(test)]
 pub(crate) use types::{
-    PixelEpochPoint, PolygonZonalStats, SecondaryMetricPolygonRow, SecondaryZonalMetric,
-    ZonalEpochInfo,
+    AnalyticsPhase, PixelEpochPoint, PolygonZonalStats, SecondaryMetricPolygonRow,
+    SecondaryZonalMetric, ZonalEpochInfo,
 };
 #[cfg(test)]
 pub(crate) mod types_for_test {
@@ -80,7 +80,8 @@ pub(crate) mod types_for_test {
 }
 pub(crate) use types::{
     AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
-    PixelSeriesResult, PolygonEpochRow, SecondaryZonalRequest, WeightMode, ZonalSeriesResult,
+    PixelSeriesResult, PolygonEpochRow, SecondaryZonalRequest, SeriesRangePreset, WeightMode,
+    ZonalSeriesResult, ZonalTemporalScope,
 };
 
 const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
@@ -332,7 +333,7 @@ impl AnalyticsController {
         &mut self,
         layer_ids: Vec<LayerId>,
         vector_layer_id: Option<VectorLayerId>,
-        layer_name: &str,
+        initial_progress: AnalyticsProgress,
         picked_point: Option<GeoPoint>,
         cmd: AnalyticsCmd,
     ) {
@@ -349,17 +350,37 @@ impl AnalyticsController {
         self.picked_point = picked_point;
         self.hovered_polygon_idx = None;
         self.rebuild_highlight_geometry();
-        let initial_progress = AnalyticsProgress {
-            completed_epochs: 0,
-            total_epochs: 1,
-            completed_chunks: 0,
-            total_chunks: 1,
-            current_label: layer_name.to_owned(),
-        };
         if self.jobs.start(cmd, initial_progress).is_err() {
             self.active_layer_ids.clear();
             self.active_vector_id = None;
             self.last_error = Some("Analytics worker is unavailable".to_owned());
+        }
+    }
+
+    pub(crate) fn initial_progress_for_target(
+        target: &EvalLayerTarget<AnalyticsTargetKind>,
+        is_pixel: bool,
+    ) -> AnalyticsProgress {
+        let starts_with_discovery = match &target.kind {
+            AnalyticsTargetKind::CatalogMosaic { eval, series } => {
+                let online = target.ctx.net().is_some_and(|n| !n.is_offline());
+                if !online {
+                    false
+                } else if is_pixel {
+                    true
+                } else if eval.is_scalar_diff {
+                    series.reference_date.is_some()
+                        && (eval.scenes_a.is_empty() || eval.scenes_b.is_empty())
+                } else {
+                    !series.current_date_only || eval.scenes_b.is_empty()
+                }
+            }
+            _ => false,
+        };
+        if starts_with_discovery {
+            AnalyticsProgress::discovering(0, 1, format!("Preparing {}…", target.layer_name))
+        } else {
+            AnalyticsProgress::sampling(0, 1, 0, 1, target.layer_name.clone(), false)
         }
     }
 
@@ -371,11 +392,11 @@ impl AnalyticsController {
         metric: AnalyticsMetric,
     ) {
         let layer_id = target.layer_id;
-        let layer_name = target.layer_name.clone();
+        let initial_progress = Self::initial_progress_for_target(&target, true);
         self.start_job(
             vec![layer_id],
             None,
-            &layer_name,
+            initial_progress,
             Some(point),
             AnalyticsCmd::PixelSeries {
                 target: Box::new(target),
@@ -400,11 +421,21 @@ impl AnalyticsController {
         let mut layer_ids: Vec<LayerId> =
             secondary_passes.iter().map(|p| p.target.layer_id).collect();
         layer_ids.push(primary.target.layer_id);
-        let layer_name = primary.target.layer_name.clone();
+        let initial_progress = if let Some(first_sec) = secondary_passes.first() {
+            let pass_title = if first_sec.metric == AnalyticsMetric::SlopeDeg {
+                "Slope (°)"
+            } else {
+                first_sec.target.layer_name.as_str()
+            };
+            let inner = Self::initial_progress_for_target(&first_sec.target, false);
+            AnalyticsProgress::join_pass(0, secondary_passes.len() + 1, pass_title, inner)
+        } else {
+            Self::initial_progress_for_target(&primary.target, false)
+        };
         self.start_job(
             layer_ids,
             Some(vector_layer_id),
-            &layer_name,
+            initial_progress,
             None,
             AnalyticsCmd::ZonalSeries {
                 primary: Box::new(primary),

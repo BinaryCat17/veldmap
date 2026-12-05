@@ -15,14 +15,15 @@ use eframe::egui;
 use crate::analytics::{
     AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, AnalyticsViewConfig,
     BurnSeverityClass, ChoroplethMetric, EpochRowStatus, FieldAlertStatus, SecondaryZonalRequest,
-    WeightMode, ZonalSeriesResult, ZonalSortColumn, build_zonal_summary_rows,
-    find_slope_secondary_metric, sort_zonal_summary_rows,
+    SeriesRangePreset, WeightMode, ZonalSeriesResult, ZonalSortColumn, ZonalSummaryRow,
+    ZonalTemporalScope, aggregate_zonal_kpi, build_zonal_summary_rows, find_slope_secondary_metric,
+    sort_zonal_summary_rows,
 };
 use crate::colormap::ColormapId;
 use crate::format;
 use crate::layers::{
-    CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerListEntry, LayerSummary, LayerSummaryKind,
-    LocalLensSpec, OverlayEdit,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerListEntry,
+    LayerSummary, LayerSummaryKind, LocalLensSpec, OverlayEdit,
 };
 use crate::ui::layers::LayerUiAction;
 use crate::ui::theme;
@@ -45,6 +46,12 @@ pub(crate) struct AnalyticsPanelState {
     pub(crate) selected_vector_id: Option<VectorLayerId>,
     pub(crate) weighting: WeightMode,
     pub(crate) metric: AnalyticsMetric,
+    /// AOI Zonal temporal scope for live catalog / multi-epoch layers
+    /// (defaults to instant [`ZonalTemporalScope::CurrentDate`]).
+    pub(crate) zonal_scope: ZonalTemporalScope,
+    /// Multi-pass lookback preset for `Time Series` mode (`AOI Zonal` and
+    /// `1D Pixel`, defaulting to `90d`).
+    pub(crate) series_range: SeriesRangePreset,
     /// When `true` in `AnalyticsMode::PixelSeries`, the next globe click
     /// directly plots a 1D pixel time-series for `selected_layer` without
     /// detouring through the Point Readout popover.
@@ -117,11 +124,14 @@ pub(crate) enum AnalyticsUiAction {
         vector_layer_id: VectorLayerId,
         weighting: WeightMode,
         metric: AnalyticsMetric,
+        temporal_scope: ZonalTemporalScope,
+        series_range: SeriesRangePreset,
         secondary: Vec<SecondaryZonalRequest>,
     },
     RunPixel {
         layer_id: LayerId,
         metric: AnalyticsMetric,
+        series_range: SeriesRangePreset,
     },
     SetPickPoint(bool),
     Cancel,
@@ -160,10 +170,7 @@ fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
 }
 
 fn weight_mode_short_label(mode: WeightMode) -> &'static str {
-    match mode {
-        WeightMode::Unweighted => "Equal",
-        WeightMode::CosLat => "Area (lat)",
-    }
+    mode.label()
 }
 
 fn show_progress_and_error(
@@ -179,15 +186,10 @@ fn show_progress_and_error(
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Epoch {}/{} · {}",
-                            (prog.completed_epochs + 1).min(prog.total_epochs.max(1)),
-                            prog.total_epochs.max(1),
-                            prog.current_label,
-                        ))
-                        .small()
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
+                        egui::RichText::new(prog.status_headline())
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
                     );
                 });
                 ui.add_space(2.0);
@@ -197,12 +199,9 @@ fn show_progress_and_error(
                         .show_percentage(),
                 );
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Chunks {}/{}",
-                        prog.completed_chunks, prog.total_chunks
-                    ))
-                    .small()
-                    .color(theme::TEXT_MUTED),
+                    egui::RichText::new(prog.status_detail())
+                        .small()
+                        .color(theme::TEXT_MUTED),
                 );
             } else {
                 ui.horizontal(|ui| {
@@ -220,6 +219,143 @@ fn show_progress_and_error(
     if let Some(err) = last_error {
         ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
     }
+}
+
+/// Compact inline legend under time-series charts explaining valid passes,
+/// amber `○` QA-masked / cloudy passes, and line gaps.
+fn show_time_series_chart_legend(ui: &mut egui::Ui, valid_color: egui::Color32) {
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 10.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.0, valid_color);
+        ui.label(
+            egui::RichText::new("Valid pass")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+
+        let (ring_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_stroke(
+            ring_rect.center(),
+            3.0,
+            egui::Stroke::new(1.4, WARN_TEXT_COLOR),
+        );
+        ui.label(
+            egui::RichText::new("○ QA-masked / cloudy")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+
+        ui.label(
+            egui::RichText::new("· Gaps = no clear data")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+    });
+}
+
+fn show_zonal_kpi_summary_card(
+    ui: &mut egui::Ui,
+    rows: &[ZonalSummaryRow],
+    selected_polygon: Option<usize>,
+    selected_feature: Option<FeatureRef>,
+    result_vector_id: Option<VectorLayerId>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let focused_row = if rows.len() == 1 {
+        rows.first()
+    } else {
+        rows.iter().find(|row| {
+            selected_polygon == Some(row.polygon_index)
+                || result_vector_id.is_some_and(|lid| {
+                    selected_feature
+                        == Some(FeatureRef {
+                            layer_id: lid,
+                            row_index: row.feature_row_index,
+                        })
+                })
+        })
+    };
+
+    let (title, area_str, mean_str, valid_str, min_str, max_str, std_str) =
+        if let Some(row) = focused_row {
+            (
+                if rows.len() > 1 {
+                    Some(format!("Selected: {}", row.name))
+                } else {
+                    None
+                },
+                format::format_area_m2(row.area_m2),
+                row.mean
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                row.qa_masked.format_valid_cell(),
+                row.min
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                row.max
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                row.std_dev
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+            )
+        } else {
+            let pooled = aggregate_zonal_kpi(rows);
+            (
+                Some(format!("AOI Summary ({} polygons)", rows.len())),
+                format::format_area_m2(pooled.total_area_m2),
+                pooled
+                    .mean
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                pooled.format_valid_cell(),
+                pooled
+                    .min
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                pooled
+                    .max
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+                pooled
+                    .std_dev
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}")),
+            )
+        };
+
+    ui.add_space(4.0);
+    elevated_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(header) = title {
+            ui.label(
+                egui::RichText::new(header)
+                    .small()
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(2.0);
+        }
+        let col_w = ((ui.available_width() - 16.0) / 3.0).max(70.0);
+        egui::Grid::new("inspector_zonal_kpi_grid")
+            .num_columns(3)
+            .min_col_width(col_w)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                let kpi_cell = |ui: &mut egui::Ui, label: &str, val: &str| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(egui::RichText::new(label).small().color(theme::TEXT_MUTED));
+                        ui.label(small_mono(val).strong().color(theme::TEXT_PRIMARY));
+                    });
+                };
+                kpi_cell(ui, "Area", &area_str);
+                kpi_cell(ui, "Mean", &mean_str);
+                kpi_cell(ui, "Valid %", &valid_str);
+                ui.end_row();
+                kpi_cell(ui, "Min", &min_str);
+                kpi_cell(ui, "Max", &max_str);
+                kpi_cell(ui, "Std", &std_str);
+                ui.end_row();
+            });
+    });
 }
 
 fn show_empty_hint(
@@ -342,7 +478,7 @@ fn show_choropleth_controls(
                 .selected_text(
                     egui::RichText::new(analytics_view.choropleth_colormap.label()).small(),
                 )
-                .width(86.0)
+                .width(124.0)
                 .show_ui(ui, |ui| {
                     for id in [
                         ColormapId::RdYlGn,
@@ -471,13 +607,15 @@ fn show_zonal_results(
         _ => format!("Primary: {optical_crs} ({})", zonal.weighting.label()),
     };
 
+    let pass_count_label = if zonal.epochs.len() == 1 {
+        "1 pass".to_owned()
+    } else {
+        format!("{} passes", zonal.epochs.len())
+    };
     ui.label(
         egui::RichText::new(format!(
-            "{} · {} · {} ({} epochs)",
-            zonal.layer_name,
-            zonal.formula_or_band,
-            latest_label,
-            zonal.epochs.len()
+            "{} · {} · {} ({pass_count_label})",
+            zonal.layer_name, zonal.formula_or_band, latest_label,
         ))
         .small()
         .strong(),
@@ -503,25 +641,31 @@ fn show_zonal_results(
         });
     }
 
-    let chart_w = ui.available_width().max(200.0);
-    let chart_h = 156.0;
-    let interaction = charts::paint_zonal_chart(
-        ui,
-        zonal,
-        inputs.selected_polygon,
-        inputs.hovered_polygon,
-        chart_w,
-        chart_h,
-    );
-    if let Some(clicked) = interaction.clicked_polygon {
-        let toggled = if inputs.selected_polygon == Some(clicked) {
-            None
-        } else {
-            Some(clicked)
-        };
-        analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+    let mut next_hover: Option<usize> = None;
+    if zonal.epochs.len() > 1 || zonal.polygons.len() > 1 {
+        let chart_w = ui.available_width().max(200.0);
+        let chart_h = 156.0;
+        let interaction = charts::paint_zonal_chart(
+            ui,
+            zonal,
+            inputs.selected_polygon,
+            inputs.hovered_polygon,
+            chart_w,
+            chart_h,
+        );
+        if let Some(clicked) = interaction.clicked_polygon {
+            let toggled = if inputs.selected_polygon == Some(clicked) {
+                None
+            } else {
+                Some(clicked)
+            };
+            analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+        }
+        next_hover = interaction.hovered_polygon;
+        if zonal.epochs.len() >= 2 {
+            show_time_series_chart_legend(ui, series_color(0));
+        }
     }
-    let mut next_hover = interaction.hovered_polygon;
 
     let mut rows = build_zonal_summary_rows(
         zonal,
@@ -532,6 +676,14 @@ fn show_zonal_results(
         &mut rows,
         analytics_view.zonal_sort_col,
         analytics_view.zonal_sort_asc,
+    );
+
+    show_zonal_kpi_summary_card(
+        ui,
+        &rows,
+        inputs.selected_polygon,
+        inputs.selected_feature,
+        inputs.result_vector_id,
     );
 
     let show_delta = zonal.epochs.len() >= 2;
@@ -560,7 +712,8 @@ fn show_zonal_results(
                         false,
                         sort_col,
                         sort_asc,
-                    );
+                    )
+                    .on_hover_text("Geodesic area (WGS84)");
                     sort_header_button(
                         ui,
                         "Mean",
@@ -617,6 +770,17 @@ fn show_zonal_results(
                             sort_asc,
                         );
                     }
+                    sort_header_button(ui, "Min", ZonalSortColumn::Min, true, sort_col, sort_asc);
+                    sort_header_button(ui, "Max", ZonalSortColumn::Max, false, sort_col, sort_asc);
+                    sort_header_button(
+                        ui,
+                        "Std",
+                        ZonalSortColumn::StdDev,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    )
+                    .on_hover_text("Population standard deviation within the AOI");
                     ui.end_row();
 
                     for row in &rows {
@@ -660,14 +824,11 @@ fn show_zonal_results(
                             next_hover = Some(row.polygon_index);
                         }
 
-                        ui.label(small_mono(format!("{:.1} ha", row.area_ha)));
+                        ui.label(small_mono(format::format_area_m2(row.area_m2)));
                         if let Some(m) = row.mean {
                             ui.label(small_mono(format!("{m:.3}")));
                         } else {
-                            ui.colored_label(
-                                status_color(row.status),
-                                egui::RichText::new(fmt_opt_4(None)).small(),
-                            );
+                            ui.colored_label(status_color(row.status), small_mono(fmt_opt_4(None)));
                         }
 
                         if show_delta {
@@ -681,7 +842,7 @@ fn show_zonal_results(
                                 };
                                 ui.colored_label(col, small_mono(format!("{d:+.3}")));
                             } else {
-                                ui.weak(egui::RichText::new("—").small());
+                                ui.weak(small_mono("—"));
                             }
                         }
 
@@ -689,12 +850,9 @@ fn show_zonal_results(
                             if let Some(slope) = row.slope_mean_deg {
                                 ui.label(small_mono(format!("{slope:.1}°")));
                             } else if let Some(st) = row.slope_status {
-                                ui.colored_label(
-                                    status_color(st),
-                                    egui::RichText::new("—").small(),
-                                );
+                                ui.colored_label(status_color(st), small_mono("—"));
                             } else {
-                                ui.weak(egui::RichText::new("—").small());
+                                ui.weak(small_mono("—"));
                             }
                         }
 
@@ -713,7 +871,7 @@ fn show_zonal_results(
                                     egui::RichText::new(sev.label()).small().strong(),
                                 );
                             } else {
-                                ui.weak(egui::RichText::new("—").small());
+                                ui.weak(small_mono("—"));
                             }
                         } else if show_delta {
                             match &row.alert {
@@ -737,6 +895,13 @@ fn show_zonal_results(
                                 }
                             }
                         }
+                        for stat in [row.min, row.max, row.std_dev] {
+                            if let Some(v) = stat {
+                                ui.label(small_mono(format!("{v:.3}")));
+                            } else {
+                                ui.weak(small_mono("—"));
+                            }
+                        }
                         ui.end_row();
                     }
                 });
@@ -750,18 +915,24 @@ fn show_zonal_results(
 fn show_pixel_results(ui: &mut egui::Ui, px: &crate::analytics::PixelSeriesResult) {
     let chart_w = ui.available_width().max(200.0);
     let chart_h = 165.0;
+    let pass_label = if px.points.len() == 1 {
+        "1 pass".to_owned()
+    } else {
+        format!("{} passes", px.points.len())
+    };
     ui.label(
         egui::RichText::new(format!(
-            "{} · {} · {} epochs",
-            px.layer_name,
-            px.formula_or_band,
-            px.points.len()
+            "{} · {} · {pass_label}",
+            px.layer_name, px.formula_or_band,
         ))
         .small()
         .strong(),
     );
     ui.label(small_mono(format::format_lat_lon(px.lat_deg, px.lon_deg)).color(theme::TEXT_MUTED));
     charts::paint_pixel_time_series_chart(ui, px, chart_w, chart_h);
+    if px.points.len() >= 2 {
+        show_time_series_chart_legend(ui, BADGE_CLOUD_COLOR);
+    }
     ui.add_space(6.0);
     egui::ScrollArea::both()
         .id_salt("inspector_pixel_table_scroll")
@@ -905,7 +1076,7 @@ pub(super) fn show_analytics_tab(
                         ui.selectable_value(
                             &mut state.analytics.weighting,
                             WeightMode::Unweighted,
-                            "Equal (projected / UTM)",
+                            "Uniform (per pixel)",
                         )
                         .on_hover_text(
                             "Equal pixel weights for equal-area or UTM projected rasters",
@@ -913,7 +1084,7 @@ pub(super) fn show_analytics_tab(
                         ui.selectable_value(
                             &mut state.analytics.weighting,
                             WeightMode::CosLat,
-                            "Area (lat) (EPSG:4326)",
+                            "Area-weighted (EPSG:4326)",
                         )
                         .on_hover_text(
                             "Latitude cosine area weighting for geographic lon/lat rasters",
@@ -922,6 +1093,101 @@ pub(super) fn show_analytics_tab(
                 ui.end_row();
             }
         });
+
+    let selected_summary = state
+        .analytics
+        .selected_layer
+        .and_then(|id| inputs.layer_summaries.iter().find(|s| s.id == id));
+    let is_catalog_mosaic =
+        selected_summary.is_some_and(|s| matches!(s.kind, LayerSummaryKind::CatalogMosaic(_)));
+    let is_compare_diff = selected_summary.is_some_and(|s| {
+        matches!(
+            &s.kind,
+            LayerSummaryKind::CatalogMosaic(cm)
+                if cm.compare == CatalogMosaicCompareMode::ScalarDiff
+        )
+    });
+    let is_zonal_compare_diff = state.analytics.mode == AnalyticsMode::ZonalAoi && is_compare_diff;
+    let is_multi_epoch_timeline = selected_summary.is_some_and(|s| {
+        matches!(
+            &s.kind,
+            LayerSummaryKind::Timeline(tl) if tl.filtered_indices.len() >= 2
+        )
+    });
+    let is_temporal_layer = is_catalog_mosaic || is_multi_epoch_timeline;
+
+    // 2b. Temporal Scope (`Current Date | Time Series`) + Range Preset (`30d | 90d | 6M | 1Y`).
+    if state.analytics.mode == AnalyticsMode::ZonalAoi
+        && is_temporal_layer
+        && !is_zonal_compare_diff
+    {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Scope:").small());
+            if let Some(next_scope) = segmented_control(
+                ui,
+                state.analytics.zonal_scope,
+                &[
+                    (ZonalTemporalScope::CurrentDate, "Current Date"),
+                    (ZonalTemporalScope::TimeSeries, "Time Series"),
+                ],
+            ) {
+                state.analytics.zonal_scope = next_scope;
+            }
+        });
+    }
+
+    let show_range_presets = is_catalog_mosaic
+        && !is_zonal_compare_diff
+        && (state.analytics.mode == AnalyticsMode::PixelSeries
+            || (state.analytics.mode == AnalyticsMode::ZonalAoi
+                && state.analytics.zonal_scope == ZonalTemporalScope::TimeSeries));
+    if show_range_presets {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Range:").small());
+            let range_options = SeriesRangePreset::ALL.map(|p| (p, p.label()));
+            if let Some(next_range) =
+                segmented_control(ui, state.analytics.series_range, &range_options)
+            {
+                state.analytics.series_range = next_range;
+            }
+        });
+    }
+
+    // Plain-English scope summary right above `Run Analysis` / `Pick Point on Map`.
+    let scope_summary: Option<String> = selected_summary.and_then(|s| match &s.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => {
+            if is_zonal_compare_diff {
+                let a = cm.epoch_a_date.as_deref().unwrap_or("Epoch A");
+                Some(format!("Active Compare diff ({a} vs {})", cm.epoch_b_date))
+            } else if state.analytics.mode == AnalyticsMode::ZonalAoi
+                && state.analytics.zonal_scope == ZonalTemporalScope::CurrentDate
+            {
+                if let Some(win) = cm.winning_center_date {
+                    Some(format!("Active composite (latest {})", win.format_iso()))
+                } else {
+                    Some(format!("Active composite ({})", cm.epoch_b_date))
+                }
+            } else {
+                Some(state.analytics.series_range.summary_label().to_owned())
+            }
+        }
+        LayerSummaryKind::Timeline(tl) if tl.filtered_indices.len() >= 2 => {
+            if state.analytics.mode == AnalyticsMode::ZonalAoi
+                && state.analytics.zonal_scope == ZonalTemporalScope::CurrentDate
+            {
+                let active_date = tl
+                    .epochs
+                    .get(tl.active_idx)
+                    .map_or("active", |e| e.date_label.as_str());
+                Some(format!("Active epoch ({active_date})"))
+            } else {
+                Some(format!("All {} timeline passes", tl.filtered_indices.len()))
+            }
+        }
+        _ => None,
+    });
 
     // 3. Optional `+ Include Terrain Slope (°)` secondary zonal pass (when primary is optical/index).
     let dem_layer = find_loaded_dem_layer(inputs.layer_summaries);
@@ -956,10 +1222,6 @@ pub(super) fn show_analytics_tab(
     }
 
     // 3b. RGB lens guidance when in 1D Pixel mode (True Color / False Color / non-scalar).
-    let selected_summary = state
-        .analytics
-        .selected_layer
-        .and_then(|id| inputs.layer_summaries.iter().find(|s| s.id == id));
     let selected_is_rgb_lens = selected_summary.is_some_and(|s| match &s.kind {
         LayerSummaryKind::CatalogMosaic(cm) => !cm.lens.is_analytical() || !cm.band_math.is_scalar,
         LayerSummaryKind::BandMath(bm) => !bm.is_scalar,
@@ -1005,6 +1267,7 @@ pub(super) fn show_analytics_tab(
                                 analytics_actions.push(AnalyticsUiAction::RunPixel {
                                     layer_id: summary.id,
                                     metric: state.analytics.metric,
+                                    series_range: state.analytics.series_range,
                                 });
                             } else {
                                 analytics_actions.push(AnalyticsUiAction::SetPickPoint(true));
@@ -1034,6 +1297,7 @@ pub(super) fn show_analytics_tab(
                                 analytics_actions.push(AnalyticsUiAction::RunPixel {
                                     layer_id: summary.id,
                                     metric: state.analytics.metric,
+                                    series_range: state.analytics.series_range,
                                 });
                             } else {
                                 analytics_actions.push(AnalyticsUiAction::SetPickPoint(true));
@@ -1048,6 +1312,14 @@ pub(super) fn show_analytics_tab(
 
     // 4. Primary action bar (`Run Analysis` / `Pick Point on Map` / `Re-run Pixel`, `Draw AOI`, `Export CSV…`)
     //    with uniform 24 pt height parity across primary and secondary buttons.
+    if let Some(summary_line) = scope_summary {
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(summary_line)
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+    }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().interact_size.y = 24.0;
@@ -1088,6 +1360,8 @@ pub(super) fn show_analytics_tab(
                             vector_layer_id,
                             weighting: state.analytics.weighting,
                             metric: state.analytics.metric,
+                            temporal_scope: state.analytics.zonal_scope,
+                            series_range: state.analytics.series_range,
                             secondary,
                         });
                     }
@@ -1137,6 +1411,7 @@ pub(super) fn show_analytics_tab(
                         analytics_actions.push(AnalyticsUiAction::RunPixel {
                             layer_id,
                             metric: state.analytics.metric,
+                            series_range: state.analytics.series_range,
                         });
                     }
                 }

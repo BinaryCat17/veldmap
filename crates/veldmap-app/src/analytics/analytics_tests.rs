@@ -2433,15 +2433,27 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     assert!(
         progress_log
             .iter()
-            .any(|p| p.current_label.starts_with("Pass 1/2")),
+            .any(|p| p.status_headline().starts_with("Pass 1/2")),
         "expected Pass 1/2 progress update, got {progress_log:?}"
     );
     assert!(
         progress_log
             .iter()
-            .any(|p| p.current_label.starts_with("Pass 2/2")),
+            .any(|p| p.status_headline().starts_with("Pass 2/2")),
         "expected Pass 2/2 progress update, got {progress_log:?}"
     );
+    for p in &progress_log {
+        let headline = p.status_headline();
+        let detail = p.status_detail();
+        assert!(
+            !headline.contains("Sampling pass") || !headline.contains("Pass "),
+            "multi-pass progress headline must not duplicate pass prefix: {headline}"
+        );
+        assert!(
+            !detail.contains("/1000"),
+            "multi-pass progress detail must not emit synthetic permille chunks: {detail}"
+        );
+    }
     assert_eq!(joined.formula_or_band, "dNBR");
     assert_eq!(joined.weighting, WeightMode::Unweighted);
     assert_eq!(joined.secondary_metrics.len(), 1);
@@ -2638,4 +2650,874 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     ctrl.begin_shutdown();
     ctrl_shutdown.cancel();
     ctrl.join();
+}
+
+#[test]
+fn analytics_progress_is_monotonic_across_discover_hydrate_sample_and_honest_copy() {
+    use super::{AnalyticsPhase, AnalyticsProgress};
+
+    let mut high_water = 0.0_f32;
+    let mut sequence = Vec::new();
+    let mut push = |mut p: AnalyticsProgress| {
+        p.clamp_monotonic(&mut high_water);
+        sequence.push(p);
+    };
+
+    // Discovering (0..=6 queries): stays in 0..=10% and never displays "Epoch 1/1".
+    for i in 0..6 {
+        push(AnalyticsProgress::discovering(
+            i,
+            6,
+            format!("Tile 37UEQ · 2026-{:02}", i + 5),
+        ));
+    }
+    // Hydrating (0..2 batches for 10 passes): stays in 10%..=15%.
+    for b in 0..2 {
+        push(AnalyticsProgress::hydrating(
+            b,
+            2,
+            10,
+            "Loading metadata for 10 scenes…".to_owned(),
+        ));
+    }
+    // Sampling (10 passes × 4 chunks each): advances smoothly 15%..=100%.
+    for ep in 0..10 {
+        for ch in 0..4 {
+            push(AnalyticsProgress::sampling(
+                ep,
+                10,
+                ch,
+                4,
+                format!("2026-08-{:02}", ep + 1),
+                true,
+            ));
+        }
+    }
+
+    // Strict monotonicity across every adjacent progress emission (zero backwards jump!).
+    for pair in sequence.windows(2) {
+        assert!(
+            pair[1].fraction() >= pair[0].fraction() - 1e-6,
+            "progress regressed from {:.4} ({:?}) to {:.4} ({:?})",
+            pair[0].fraction(),
+            pair[0].phase,
+            pair[1].fraction(),
+            pair[1].phase
+        );
+    }
+
+    // Honest phase copy & band ranges.
+    let disc_mid = &sequence[3];
+    assert_eq!(disc_mid.phase, AnalyticsPhase::Discovering);
+    assert!(disc_mid.fraction() <= 0.10 + 1e-6);
+    assert_eq!(disc_mid.status_headline(), "Finding passes (4/6)…");
+    assert!(!disc_mid.status_headline().contains("Epoch 1/1"));
+
+    let hyd = &sequence[6];
+    assert_eq!(hyd.phase, AnalyticsPhase::Hydrating);
+    assert!(hyd.fraction() >= 0.10 - 1e-6 && hyd.fraction() <= 0.15 + 1e-6);
+    assert_eq!(hyd.status_headline(), "Preparing 10 passes…");
+
+    let samp_start = &sequence[8];
+    assert_eq!(samp_start.phase, AnalyticsPhase::Sampling);
+    assert!(samp_start.fraction() >= 0.15 - 1e-6);
+    assert!(
+        samp_start
+            .status_headline()
+            .starts_with("Sampling pass 1/10")
+    );
+}
+
+#[test]
+fn catalog_mosaic_current_date_zonal_skips_stac_discovery_and_time_series_honors_range_presets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use veldmap_core::clock::{SceneClock, UtcDate};
+    use veldmap_core::geo::wgs84_to_mgrs_tile;
+    use veldmap_net::{
+        CatalogBoxFuture, CatalogCell, CatalogProvider, CatalogTickItem, CatalogTickPage,
+        StacAsset, StacError, StacItem, YearMonth,
+    };
+
+    use super::SeriesRangePreset;
+    use crate::layers::eval::{AnalyticsTargetKind, CatalogMosaicEvalScene};
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
+
+    let mut h = OverlayTestHarness::with_remote_prefetch(
+        "analytics_current_date_vs_series",
+        2 * 1024 * 1024,
+    );
+    let frame = utm37_frame(128, 128, 10.0);
+    let (lat_c, lon_c) = frame.geodetic(0.5, 0.5);
+    let expected_mgrs = wgs84_to_mgrs_tile(lat_c, lon_c).expect("MGRS tile");
+
+    let write_const_tif = |name: &str, val: f32| -> Vec<u8> {
+        let p = h.path(name);
+        write_tiled_f32_geotiff(&p, 128, 128, 128, 10.0, None, None, |_, _| val)
+            .expect("write tif");
+        std::fs::read(&p).expect("read tif")
+    };
+    let red_bytes = Arc::new(write_const_tif("red.tif", 0.2));
+    let nir_recent = Arc::new(write_const_tif("nir_recent.tif", 0.6)); // NDVI = 0.5
+    let nir_mid = Arc::new(write_const_tif("nir_mid.tif", 0.4)); // NDVI = 1/3
+    let nir_old = Arc::new(write_const_tif("nir_old.tif", 0.8)); // NDVI = 0.6
+
+    let r_srv = Arc::clone(&red_bytes);
+    let nr_srv = Arc::clone(&nir_recent);
+    let nm_srv = Arc::clone(&nir_mid);
+    let no_srv = Arc::clone(&nir_old);
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        let bytes: &[u8] = match req.path() {
+            "/red.tif" => &r_srv,
+            "/nir_recent.tif" => &nr_srv,
+            "/nir_mid.tif" => &nm_srv,
+            "/nir_old.tif" => &no_srv,
+            _ => return Some(MockHttpResponse::not_found()),
+        };
+        Some(serve_byte_range(
+            bytes,
+            req.header("range"),
+            Some("\"mock-s2-range\""),
+        ))
+    });
+    let base_url = server.base_url().to_owned();
+
+    let discover_calls = Arc::new(AtomicUsize::new(0));
+    struct CountingCatalog {
+        mgrs: String,
+        base_url: String,
+        discover_calls: Arc<AtomicUsize>,
+    }
+
+    impl CatalogProvider for CountingCatalog {
+        fn provider_id(&self) -> &str {
+            "counting-series"
+        }
+        fn collection(&self) -> &str {
+            "sentinel-2-l2a"
+        }
+        fn discover_month_ticks<'a>(
+            &'a self,
+            cell: CatalogCell,
+            month: YearMonth,
+            _allow_network: bool,
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
+            self.discover_calls.fetch_add(1, Ordering::AcqRel);
+            let mgrs = self.mgrs.clone();
+            Box::pin(async move {
+                let mut items = Vec::new();
+                if cell == CatalogCell::MgrsTile(mgrs.clone()) {
+                    let entries = [
+                        (2024i32, 2u8, "S2_OLD_20240215", "2024-02-15T10:00:00Z"), // ~156d before anchor
+                        (2024i32, 5u8, "S2_MID_20240515", "2024-05-15T10:00:00Z"), // ~66d before anchor
+                        (2024i32, 7u8, "S2_REC_20240715", "2024-07-15T10:00:00Z"), // ~5d before anchor
+                    ];
+                    for (y, m, id, dt) in entries {
+                        if month.year() == y && month.month() == m {
+                            items.push(CatalogTickItem {
+                                id: id.into(),
+                                collection: Some("sentinel-2-l2a".into()),
+                                datetime: Some(dt.into()),
+                                cloud_cover: Some(2.0),
+                                nodata_percentage: None,
+                                snow_ice_percentage: None,
+                                thin_cirrus_percentage: None,
+                                cloud_shadow_percentage: None,
+                                platform: Some("sentinel-2a".into()),
+                                mgrs_tile: Some(mgrs.clone()),
+                                processing_level: None,
+                                bbox: None,
+                            });
+                        }
+                    }
+                }
+                Ok(Arc::new(CatalogTickPage {
+                    items,
+                    fetched_at_unix_secs: 0,
+                    is_stale: false,
+                }))
+            })
+        }
+        fn hydrate_items<'a>(
+            &'a self,
+            item_ids: &'a [String],
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
+            let mgrs = self.mgrs.clone();
+            let base = self.base_url.clone();
+            let ids = item_ids.to_vec();
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for id in ids {
+                    let (dt, nir_path) = match id.as_str() {
+                        "S2_OLD_20240215" => ("2024-02-15T10:00:00Z", "/nir_old.tif"),
+                        "S2_MID_20240515" => ("2024-05-15T10:00:00Z", "/nir_mid.tif"),
+                        "S2_REC_20240715" => ("2024-07-15T10:00:00Z", "/nir_recent.tif"),
+                        _ => continue,
+                    };
+                    out.push(StacItem {
+                        id,
+                        collection: Some("sentinel-2-l2a".into()),
+                        self_href: None,
+                        datetime: Some(dt.into()),
+                        cloud_cover: Some(2.0),
+                        nodata_percentage: None,
+                        snow_ice_percentage: None,
+                        thin_cirrus_percentage: None,
+                        cloud_shadow_percentage: None,
+                        platform: Some("sentinel-2a".into()),
+                        mgrs_tile: Some(mgrs.clone()),
+                        processing_level: None,
+                        bbox: None,
+                        geometry: None,
+                        assets: vec![
+                            StacAsset {
+                                key: "nir".into(),
+                                href: format!("{base}{nir_path}"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                            StacAsset {
+                                key: "red".into(),
+                                href: format!("{base}/red.tif"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                        ],
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    h.overlays.set_catalog_provider(Arc::new(CountingCatalog {
+        mgrs: expected_mgrs.clone(),
+        base_url,
+        discover_calls: Arc::clone(&discover_calls),
+    }));
+    let clock = SceneClock::from_utc_date(UtcDate::new(2024, 7, 20).expect("anchor"));
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 NDVI".into(),
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+
+    let poly_table = aoi_table(vec![GeoJsonFeature::new(
+        Some("F-1".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 128, 128, 16.0, 16.0, 96.0, 96.0),
+            holes: Vec::new(),
+        }),
+    )]);
+    let cancel = CancelToken::new();
+
+    // Inject one already-open local scene into `scenes_b` (simulating active viewport streaming).
+    let nir_id = h.open_local_sync(&h.path("nir_recent.tif"));
+    let red_id = h.open_local_sync(&h.path("red.tif"));
+    let (bm_id, _, _) = h
+        .overlays
+        .create_band_math_from_loaded(LocalBandMathSpec {
+            title: "Open Scene".to_owned(),
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: false,
+            output_unit: None,
+            inputs: vec![
+                LocalBandMathInput {
+                    layer_id: nir_id,
+                    band: BandKey::Index(0),
+                    label: "NIR".to_owned(),
+                },
+                LocalBandMathInput {
+                    layer_id: red_id,
+                    band: BandKey::Index(0),
+                    label: "Red".to_owned(),
+                },
+            ],
+            qa: None,
+            qa_schema: None,
+        })
+        .expect("create BandMath");
+    let open_spec = match h
+        .overlays
+        .snapshot_analytics_target(bm_id)
+        .expect("snapshot bm")
+        .kind
+    {
+        AnalyticsTargetKind::Static(s) => s,
+        _ => panic!("expected static spec"),
+    };
+
+    let base_target = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot catalog");
+
+    // 1. `Current Date` mode (`ZonalTemporalScope::CurrentDate`) with already-open `scenes_b`:
+    //    MUST evaluate 1 epoch and issue ZERO STAC discovery calls!
+    let mut cur_target = base_target.clone();
+    if let AnalyticsTargetKind::CatalogMosaic { ref mut eval, .. } = cur_target.kind {
+        eval.scenes_b.push(CatalogMosaicEvalScene {
+            provenance: crate::layers::SceneProvenance {
+                scene_id: "S2_REC_20240715".to_owned(),
+                date_label: "2024-07-15".to_owned(),
+                acquisition_utc: Some("2024-07-15T10:00:00Z".to_owned()),
+                mgrs_tile: Some(expected_mgrs.clone()),
+                cloud_cover: Some(2.0),
+            },
+            spec: open_spec,
+        });
+    }
+    cur_target.configure_temporal_series(
+        true,
+        SeriesRangePreset::Days90.lookback_days(),
+        SeriesRangePreset::Days90.max_epochs(),
+    );
+    let cur_res = run_zonal_series_job(
+        &cur_target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("current-date zonal");
+    assert_eq!(cur_res.epochs.len(), 1);
+    assert_eq!(
+        discover_calls.load(Ordering::Acquire),
+        0,
+        "Current Date mode with open scenes must issue 0 STAC discovery calls"
+    );
+    assert!((cur_res.rows[0].stats.mean.expect("mean") - 0.5).abs() < 1e-4);
+
+    // 2. `Time Series` presets (`30d` -> 1 pass, `90d` -> 2 passes, `6M` -> 3 passes) + monotonic progress!
+    for (preset, expected_epochs) in [
+        (SeriesRangePreset::Days30, 1usize),
+        (SeriesRangePreset::Days90, 2usize),
+        (SeriesRangePreset::Months6, 3usize),
+    ] {
+        let mut ts_target = base_target.clone();
+        ts_target.configure_temporal_series(false, preset.lookback_days(), preset.max_epochs());
+        let mut progress_log = Vec::new();
+        let res = run_zonal_series_job(
+            &ts_target,
+            "fields.gpkg",
+            &poly_table,
+            WeightMode::Unweighted,
+            AnalyticsMetric::Default,
+            &cancel,
+            |p| progress_log.push(p),
+        )
+        .expect("time-series zonal");
+        assert_eq!(
+            res.epochs.len(),
+            expected_epochs,
+            "preset {:?} ({}d) expected {} epochs, got {}",
+            preset,
+            preset.lookback_days(),
+            expected_epochs,
+            res.epochs.len()
+        );
+        assert!(
+            progress_log.len() >= 2,
+            "expected multi-step progress updates for {:?}",
+            preset
+        );
+        for w in progress_log.windows(2) {
+            assert!(
+                w[1].fraction() >= w[0].fraction() - 1e-6,
+                "progress jumped backward in {:?}: {:.4} -> {:.4}",
+                preset,
+                w[0].fraction(),
+                w[1].fraction()
+            );
+        }
+        for p in &progress_log {
+            assert!(
+                !p.status_headline().contains("Epoch 1/1"),
+                "progress headline must never emit 'Epoch 1/1': {}",
+                p.status_headline()
+            );
+        }
+    }
+    drop(server);
+}
+
+#[test]
+fn catalog_mosaic_current_date_supplements_off_viewport_aoi_and_composites_multi_mgrs_per_tile() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use veldmap_core::clock::{SceneClock, UtcDate};
+    use veldmap_core::geo::wgs84_to_mgrs_tile;
+    use veldmap_net::{
+        CatalogBoxFuture, CatalogCell, CatalogProvider, CatalogTickItem, CatalogTickPage,
+        StacAsset, StacError, StacItem, YearMonth,
+    };
+
+    use super::{AnalyticsPhase, SeriesRangePreset};
+    use crate::layers::eval::{AnalyticsTargetKind, CatalogMosaicEvalScene};
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
+
+    let mut h = OverlayTestHarness::with_remote_prefetch(
+        "analytics_current_date_multi_mgrs",
+        2 * 1024 * 1024,
+    );
+
+    let proj = Projection::from_epsg(32637).expect("UTM 37N");
+    let frame_a = Frame::from_pixel_affine(
+        proj.clone(),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        64,
+        64,
+    )
+    .expect("frame_a");
+    let frame_b = Frame::from_pixel_affine(
+        proj,
+        [10.0, 0.0, 620_000.0, 0.0, -10.0, 5_250_000.0],
+        64,
+        64,
+    )
+    .expect("frame_b");
+    let (lat_a, lon_a) = frame_a.geodetic(0.5, 0.5);
+    let (lat_b, lon_b) = frame_b.geodetic(0.5, 0.5);
+    let mgrs_a = wgs84_to_mgrs_tile(lat_a, lon_a).expect("mgrs_a");
+    let mgrs_b = wgs84_to_mgrs_tile(lat_b, lon_b).expect("mgrs_b");
+    assert_ne!(mgrs_a, mgrs_b, "fixtures must span 2 distinct MGRS tiles");
+
+    let build_const_tif = |name: &str, origin_x: f64, val: f32| -> Vec<u8> {
+        let p = h.path(name);
+        write_tiled_f32_geotiff(&p, 64, 64, 64, 10.0, None, None, |_, _| val)
+            .expect("write tiled cog");
+        let mut bytes = std::fs::read(&p).expect("read tiled cog");
+        if (origin_x - 500_000.0).abs() > 1e-6 {
+            let mut needle = [0u8; 16];
+            needle[..8].copy_from_slice(&500_000.0_f64.to_le_bytes());
+            needle[8..].copy_from_slice(&5_250_000.0_f64.to_le_bytes());
+            let pos = bytes
+                .windows(16)
+                .position(|w| w == needle)
+                .expect("ModelTiepointTag origin bytes");
+            bytes[pos..pos + 8].copy_from_slice(&origin_x.to_le_bytes());
+        }
+        bytes
+    };
+
+    // Tile A: Red=0.2, NIR=0.6 -> NDVI = 0.5. Tile B: Red=0.2, NIR=0.8 -> NDVI = 0.6.
+    let red_a = Arc::new(build_const_tif("multi_red_a.tif", 500_000.0, 0.2));
+    let nir_a = Arc::new(build_const_tif("multi_nir_a.tif", 500_000.0, 0.6));
+    let red_b = Arc::new(build_const_tif("multi_red_b.tif", 620_000.0, 0.2));
+    let nir_b = Arc::new(build_const_tif("multi_nir_b.tif", 620_000.0, 0.8));
+
+    let ra_srv = Arc::clone(&red_a);
+    let na_srv = Arc::clone(&nir_a);
+    let rb_srv = Arc::clone(&red_b);
+    let nb_srv = Arc::clone(&nir_b);
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        let bytes: &[u8] = match req.path() {
+            "/red_a.tif" => &ra_srv,
+            "/nir_a.tif" => &na_srv,
+            "/red_b.tif" => &rb_srv,
+            "/nir_b.tif" => &nb_srv,
+            _ => return Some(MockHttpResponse::not_found()),
+        };
+        Some(serve_byte_range(
+            bytes,
+            req.header("range"),
+            Some("\"mock-multi-mgrs\""),
+        ))
+    });
+    let base_url = server.base_url().to_owned();
+
+    let discover_log: Arc<Mutex<Vec<(String, i32, u8)>>> = Arc::new(Mutex::new(Vec::new()));
+    struct MultiMgrsCatalog {
+        mgrs_a: String,
+        mgrs_b: String,
+        base_url: String,
+        discover_log: Arc<Mutex<Vec<(String, i32, u8)>>>,
+    }
+
+    impl CatalogProvider for MultiMgrsCatalog {
+        fn provider_id(&self) -> &str {
+            "multi-mgrs-current-date"
+        }
+        fn collection(&self) -> &str {
+            "sentinel-2-l2a"
+        }
+        fn discover_month_ticks<'a>(
+            &'a self,
+            cell: CatalogCell,
+            month: YearMonth,
+            _allow_network: bool,
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
+            let tile_str = match &cell {
+                CatalogCell::MgrsTile(t) => t.clone(),
+                CatalogCell::GeoCell1Deg {
+                    lat_floor,
+                    lon_floor,
+                } => format!("{lat_floor}_{lon_floor}"),
+            };
+            self.discover_log.lock().expect("log").push((
+                tile_str.clone(),
+                month.year(),
+                month.month(),
+            ));
+            let mgrs_a = self.mgrs_a.clone();
+            let mgrs_b = self.mgrs_b.clone();
+            Box::pin(async move {
+                let mut items = Vec::new();
+                // Tile A: clear pass on 2024-07-18 (within trailing 45d).
+                if tile_str == mgrs_a && month.year() == 2024 && month.month() == 7 {
+                    items.push(CatalogTickItem {
+                        id: "S2_TILE_A_20240718".into(),
+                        collection: Some("sentinel-2-l2a".into()),
+                        datetime: Some("2024-07-18T10:00:00Z".into()),
+                        cloud_cover: Some(3.0),
+                        nodata_percentage: None,
+                        snow_ice_percentage: None,
+                        thin_cirrus_percentage: None,
+                        cloud_shadow_percentage: None,
+                        platform: Some("sentinel-2a".into()),
+                        mgrs_tile: Some(mgrs_a),
+                        processing_level: None,
+                        bbox: None,
+                    });
+                }
+                // Tile B: cloudy in July (85% > max_cloud_cover 20%), clear pass on 2024-05-06
+                // (adjacent orbit & requires 45d -> 120d lookback expansion!).
+                if tile_str == mgrs_b && month.year() == 2024 && month.month() == 7 {
+                    items.push(CatalogTickItem {
+                        id: "S2_TILE_B_CLOUDY_20240716".into(),
+                        collection: Some("sentinel-2-l2a".into()),
+                        datetime: Some("2024-07-16T10:00:00Z".into()),
+                        cloud_cover: Some(85.0),
+                        nodata_percentage: None,
+                        snow_ice_percentage: None,
+                        thin_cirrus_percentage: None,
+                        cloud_shadow_percentage: None,
+                        platform: Some("sentinel-2b".into()),
+                        mgrs_tile: Some(mgrs_b.clone()),
+                        processing_level: None,
+                        bbox: None,
+                    });
+                }
+                if tile_str == mgrs_b && month.year() == 2024 && month.month() == 5 {
+                    items.push(CatalogTickItem {
+                        id: "S2_TILE_B_CLEAR_20240506".into(),
+                        collection: Some("sentinel-2-l2a".into()),
+                        datetime: Some("2024-05-06T10:00:00Z".into()),
+                        cloud_cover: Some(4.0),
+                        nodata_percentage: None,
+                        snow_ice_percentage: None,
+                        thin_cirrus_percentage: None,
+                        cloud_shadow_percentage: None,
+                        platform: Some("sentinel-2b".into()),
+                        mgrs_tile: Some(mgrs_b),
+                        processing_level: None,
+                        bbox: None,
+                    });
+                }
+                Ok(Arc::new(CatalogTickPage {
+                    items,
+                    fetched_at_unix_secs: 0,
+                    is_stale: false,
+                }))
+            })
+        }
+        fn hydrate_items<'a>(
+            &'a self,
+            item_ids: &'a [String],
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
+            let mgrs_a = self.mgrs_a.clone();
+            let mgrs_b = self.mgrs_b.clone();
+            let base = self.base_url.clone();
+            let ids = item_ids.to_vec();
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for id in ids {
+                    let (dt, mgrs, nir_p, red_p) = match id.as_str() {
+                        "S2_TILE_A_20240718" => (
+                            "2024-07-18T10:00:00Z",
+                            mgrs_a.clone(),
+                            "/nir_a.tif",
+                            "/red_a.tif",
+                        ),
+                        "S2_TILE_B_CLEAR_20240506" => (
+                            "2024-05-06T10:00:00Z",
+                            mgrs_b.clone(),
+                            "/nir_b.tif",
+                            "/red_b.tif",
+                        ),
+                        _ => continue,
+                    };
+                    out.push(StacItem {
+                        id,
+                        collection: Some("sentinel-2-l2a".into()),
+                        self_href: None,
+                        datetime: Some(dt.into()),
+                        cloud_cover: Some(3.0),
+                        nodata_percentage: None,
+                        snow_ice_percentage: None,
+                        thin_cirrus_percentage: None,
+                        cloud_shadow_percentage: None,
+                        platform: Some("sentinel-2a".into()),
+                        mgrs_tile: Some(mgrs),
+                        processing_level: None,
+                        bbox: None,
+                        geometry: None,
+                        assets: vec![
+                            StacAsset {
+                                key: "nir".into(),
+                                href: format!("{base}{nir_p}"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                            StacAsset {
+                                key: "red".into(),
+                                href: format!("{base}{red_p}"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                        ],
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    h.overlays.set_catalog_provider(Arc::new(MultiMgrsCatalog {
+        mgrs_a: mgrs_a.clone(),
+        mgrs_b: mgrs_b.clone(),
+        base_url,
+        discover_log: Arc::clone(&discover_log),
+    }));
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2024, 7, 20).expect("anchor"));
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Multi-MGRS".into(),
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+
+    // Two-polygon AOI: Polygon 0 in Tile A (`mgrs_a`), Polygon 1 in Tile B (`mgrs_b`).
+    let poly_table = aoi_table(vec![
+        GeoJsonFeature::new(
+            Some("Field-A".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&frame_a, 64, 64, 8.0, 8.0, 48.0, 48.0),
+                holes: Vec::new(),
+            }),
+        ),
+        GeoJsonFeature::new(
+            Some("Field-B".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&frame_b, 64, 64, 8.0, 8.0, 48.0, 48.0),
+                holes: Vec::new(),
+            }),
+        ),
+    ]);
+
+    // Build an already-open local scene for Tile A to simulate zoomed-in viewport on Tile A.
+    let nir_a_path = h.path("open_nir_a.tif");
+    let red_a_path = h.path("open_red_a.tif");
+    std::fs::write(&nir_a_path, red_a.as_ref()).expect("write tmp");
+    std::fs::write(&nir_a_path, nir_a.as_ref()).expect("write nir_a");
+    std::fs::write(&red_a_path, red_a.as_ref()).expect("write red_a");
+    let nir_a_id = h.open_local_sync(&nir_a_path);
+    let red_a_id = h.open_local_sync(&red_a_path);
+    let (bm_a_id, _, _) = h
+        .overlays
+        .create_band_math_from_loaded(LocalBandMathSpec {
+            title: "Open Tile A".to_owned(),
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: false,
+            output_unit: None,
+            inputs: vec![
+                LocalBandMathInput {
+                    layer_id: nir_a_id,
+                    band: BandKey::Index(0),
+                    label: "NIR".to_owned(),
+                },
+                LocalBandMathInput {
+                    layer_id: red_a_id,
+                    band: BandKey::Index(0),
+                    label: "Red".to_owned(),
+                },
+            ],
+            qa: None,
+            qa_schema: None,
+        })
+        .expect("create bm_a");
+    let open_spec_a = match h
+        .overlays
+        .snapshot_analytics_target(bm_a_id)
+        .expect("snapshot bm_a")
+        .kind
+    {
+        AnalyticsTargetKind::Static(s) => s,
+        _ => panic!("expected static spec"),
+    };
+
+    let base_target = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot catalog");
+    let cancel = CancelToken::new();
+
+    // (a) Zoomed-in off-viewport AOI supplementation:
+    //     `eval.scenes_b` has ONLY Tile A open; Field-B lies in off-viewport Tile B.
+    let mut partial_target = base_target.clone();
+    if let AnalyticsTargetKind::CatalogMosaic { ref mut eval, .. } = partial_target.kind {
+        eval.scenes_b.push(CatalogMosaicEvalScene {
+            provenance: crate::layers::SceneProvenance {
+                scene_id: "S2_TILE_A_20240718".to_owned(),
+                date_label: "2024-07-18".to_owned(),
+                acquisition_utc: Some("2024-07-18T10:00:00Z".to_owned()),
+                mgrs_tile: Some(mgrs_a.clone()),
+                cloud_cover: Some(3.0),
+            },
+            spec: open_spec_a,
+        });
+    }
+    partial_target.configure_temporal_series(
+        true,
+        SeriesRangePreset::Days90.lookback_days(),
+        SeriesRangePreset::Days90.max_epochs(),
+    );
+    let partial_res = run_zonal_series_job(
+        &partial_target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("off-viewport supplemented current-date zonal");
+    assert_eq!(partial_res.epochs.len(), 1);
+    assert_eq!(partial_res.rows.len(), 2);
+    assert_eq!(partial_res.rows[0].status, EpochRowStatus::Ok);
+    assert_eq!(partial_res.rows[1].status, EpochRowStatus::Ok);
+    assert!((partial_res.rows[0].stats.mean.expect("Field-A") - 0.5).abs() < 1e-4);
+    assert!((partial_res.rows[1].stats.mean.expect("Field-B") - 0.6).abs() < 1e-4);
+    {
+        let log = discover_log.lock().expect("log");
+        assert!(
+            log.iter().all(|(t, _, _)| t == &mgrs_b),
+            "already-covered viewport tile {mgrs_a} must NOT be re-queried: {log:?}"
+        );
+        // Every `(tile, year, month)` must be queried at most once (zero duplicate fetches on 45d->120d!).
+        let mut counts: HashMap<(String, i32, u8), usize> = HashMap::new();
+        for entry in log.iter() {
+            *counts.entry(entry.clone()).or_default() += 1;
+        }
+        assert!(
+            counts.values().all(|&c| c == 1),
+            "45d -> 120d expansion must reuse already-fetched months without duplicates: {counts:?}"
+        );
+    }
+
+    // (b) Zoomed-out multi-MGRS `Current Date` compositing (`scenes_b.is_empty()`):
+    //     Verify `initial_progress_for_target` emits `Discovering`, and verify per-tile
+    //     latest-clear-pass selection composites Tile A (`2024-07-18`) + Tile B (`2024-05-06`)
+    //     into ONE `Current Date` stack with zero duplicate month queries!
+    discover_log.lock().expect("log").clear();
+    let mut zoomed_out_target = base_target;
+    zoomed_out_target.configure_temporal_series(
+        true,
+        SeriesRangePreset::Days90.lookback_days(),
+        SeriesRangePreset::Days90.max_epochs(),
+    );
+    let init_prog = AnalyticsController::initial_progress_for_target(&zoomed_out_target, false);
+    assert_eq!(
+        init_prog.phase,
+        AnalyticsPhase::Discovering,
+        "zoomed-out Current Date job must start in Discovering phase"
+    );
+
+    let zoomed_res = run_zonal_series_job(
+        &zoomed_out_target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("zoomed-out multi-MGRS current-date zonal");
+    assert_eq!(zoomed_res.epochs.len(), 1);
+    assert_eq!(zoomed_res.rows.len(), 2);
+    assert_eq!(zoomed_res.rows[0].status, EpochRowStatus::Ok);
+    assert_eq!(zoomed_res.rows[1].status, EpochRowStatus::Ok);
+    assert!((zoomed_res.rows[0].stats.mean.expect("Field-A") - 0.5).abs() < 1e-4);
+    assert!((zoomed_res.rows[1].stats.mean.expect("Field-B") - 0.6).abs() < 1e-4);
+    assert!(
+        zoomed_res.rows[0]
+            .scene_id
+            .as_deref()
+            .is_some_and(|s| s.contains("S2_TILE_A_20240718")),
+        "Field-A must use Tile A's 2024-07-18 pass: {:?}",
+        zoomed_res.rows[0].scene_id
+    );
+    assert!(
+        zoomed_res.rows[1]
+            .scene_id
+            .as_deref()
+            .is_some_and(|s| s.contains("S2_TILE_B_CLEAR_20240506")),
+        "Field-B must use Tile B's 2024-05-06 pass: {:?}",
+        zoomed_res.rows[1].scene_id
+    );
+    {
+        let log = discover_log.lock().expect("log");
+        // Tile A succeeded in the 45d window (Jun-Jul), so Stage 2 (120d) must NOT query Tile A for Mar-May!
+        assert!(
+            !log.iter().any(|(t, _, m)| t == &mgrs_a && *m <= 5),
+            "Tile A already had a 45d pass and must not be queried for older 120d months: {log:?}"
+        );
+        let mut counts: HashMap<(String, i32, u8), usize> = HashMap::new();
+        for entry in log.iter() {
+            *counts.entry(entry.clone()).or_default() += 1;
+        }
+        assert!(
+            counts.values().all(|&c| c == 1),
+            "every (tile, month) must be fetched at most once: {counts:?}"
+        );
+    }
+
+    drop(server);
 }

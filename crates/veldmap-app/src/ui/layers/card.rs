@@ -494,8 +494,10 @@ fn show_raster_status_and_inline_controls(
 
             if cm.last_error.is_some() || cm.failed_scenes > 0 {
                 ui.horizontal(|ui| {
-                    let lbl = if cm.failed_scenes > 0 {
-                        format!("{} scene(s) failed", cm.failed_scenes)
+                    let lbl = if cm.failed_scenes == 1 {
+                        "1 scene failed".to_owned()
+                    } else if cm.failed_scenes > 1 {
+                        format!("{} scenes failed", cm.failed_scenes)
                     } else {
                         "Catalog error".to_owned()
                     };
@@ -568,11 +570,13 @@ fn show_raster_status_and_inline_controls(
 
             if dm.failed_geocells > 0 {
                 ui.horizontal(|ui| {
-                    let err_resp = ui.colored_label(
-                        ERROR_TEXT_COLOR,
-                        egui::RichText::new(format!("{} tile(s) failed", dm.failed_geocells))
-                            .small(),
-                    );
+                    let failed_lbl = if dm.failed_geocells == 1 {
+                        "1 tile failed".to_owned()
+                    } else {
+                        format!("{} tiles failed", dm.failed_geocells)
+                    };
+                    let err_resp =
+                        ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(failed_lbl).small());
                     if let Some(ref err) = dm.last_error {
                         err_resp.on_hover_text(err);
                     }
@@ -660,11 +664,14 @@ fn show_raster_status_and_inline_controls(
         }
         LayerSummaryKind::Timeline(tl) => {
             ui.horizontal_wrapped(|ui| {
+                let tl_lbl = if tl.epochs.len() == 1 {
+                    "Timeline (1 date)".to_owned()
+                } else {
+                    format!("Timeline ({} dates)", tl.epochs.len())
+                };
                 ui.colored_label(
                     BADGE_RECIPE_COLOR,
-                    egui::RichText::new(format!("Timeline ({} dates)", tl.epochs.len()))
-                        .small()
-                        .strong(),
+                    egui::RichText::new(tl_lbl).small().strong(),
                 );
                 if let Some(ep) = tl.epochs.get(tl.active_idx) {
                     ui.label(small_mono(&ep.date_label).color(theme::TEXT_MUTED));
@@ -948,14 +955,15 @@ pub(super) fn show_vector_card(
 
             // Calm metadata + clickable amber `● Unsaved` badge.
             ui.horizontal_wrapped(|ui| {
+                let feat_label = if vec_layer.feature_count == 1 {
+                    "1 feature".to_owned()
+                } else {
+                    format!("{} features", vec_layer.feature_count)
+                };
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} · {} features",
-                        vec_layer.format.label(),
-                        vec_layer.feature_count
-                    ))
-                    .small()
-                    .color(theme::TEXT_MUTED),
+                    egui::RichText::new(format!("{} · {feat_label}", vec_layer.format.label()))
+                        .small()
+                        .color(theme::TEXT_MUTED),
                 );
                 let show_unsaved = match vec_layer.format {
                     VectorFormatKind::DrawnAoi => vec_layer.feature_count > 0,
