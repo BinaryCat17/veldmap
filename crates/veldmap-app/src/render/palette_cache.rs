@@ -1,6 +1,6 @@
 //! Cached 256-entry linear-light GPU palette LUT uniform buffers and bind
 //! groups shared across scientific (`R32Float`), categorical
-//! (`R8Uint`/`R16Uint`), terrain relief (`Slope`), and Band Math composite
+//! (`R8Uint`/`R16Uint`), terrain relief (`Slope` / `Elevation`), and Band Math composite
 //! overlay draws.
 
 use std::collections::HashMap;

@@ -15,9 +15,9 @@ use veldmap_raster::{
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::render::ReliefTrackParams;
 use crate::terrain::{
-    DEFAULT_SLOPE_MAX_DEG, DEFAULT_SUN_ALTITUDE_DEG, DEFAULT_SUN_AZIMUTH_DEG, DEFAULT_Z_FACTOR,
-    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
-    clamp_sun_azimuth_deg, clamp_z_factor,
+    DEFAULT_ELEV_MAX_M, DEFAULT_ELEV_MIN_M, DEFAULT_SLOPE_MAX_DEG, DEFAULT_SUN_ALTITUDE_DEG,
+    DEFAULT_SUN_AZIMUTH_DEG, DEFAULT_Z_FACTOR, ReliefBlendMode, ReliefMode, clamp_elev_range_m,
+    clamp_slope_max_deg, clamp_sun_altitude_deg, clamp_sun_azimuth_deg, clamp_z_factor,
 };
 
 use super::manager::{ReliefEdit, SingleRasterEdit};
@@ -385,7 +385,7 @@ fn default_categorical_palette(has_color_map: bool) -> CategoricalPaletteId {
     }
 }
 
-/// Live analytical terrain relief (`Hillshade`, `Slope`, `Aspect`) style state.
+/// Live analytical terrain relief (`Hillshade`, `Slope`, `Aspect`, `Elevation`) style state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ReliefStyle {
     mode: ReliefMode,
@@ -396,6 +396,10 @@ pub(super) struct ReliefStyle {
     slope_max_deg: f32,
     colormap: ColormapId,
     invert_colormap: bool,
+    elev_min_m: f32,
+    elev_max_m: f32,
+    elev_colormap: ColormapId,
+    elev_invert_colormap: bool,
 }
 
 impl Default for ReliefStyle {
@@ -409,6 +413,10 @@ impl Default for ReliefStyle {
             slope_max_deg: DEFAULT_SLOPE_MAX_DEG,
             colormap: ColormapId::Inferno,
             invert_colormap: false,
+            elev_min_m: DEFAULT_ELEV_MIN_M,
+            elev_max_m: DEFAULT_ELEV_MAX_M,
+            elev_colormap: ColormapId::Terrain,
+            elev_invert_colormap: false,
         }
     }
 }
@@ -432,6 +440,36 @@ impl ReliefStyle {
 
     pub(super) const fn invert_colormap(&self) -> bool {
         self.invert_colormap
+    }
+
+    pub(super) const fn elev_min_m(&self) -> f32 {
+        self.elev_min_m
+    }
+
+    pub(super) const fn elev_max_m(&self) -> f32 {
+        self.elev_max_m
+    }
+
+    pub(super) const fn elev_colormap(&self) -> ColormapId {
+        self.elev_colormap
+    }
+
+    pub(super) const fn elev_invert_colormap(&self) -> bool {
+        self.elev_invert_colormap
+    }
+
+    pub(super) const fn active_colormap(&self) -> ColormapId {
+        match self.mode {
+            ReliefMode::Elevation => self.elev_colormap,
+            _ => self.colormap,
+        }
+    }
+
+    pub(super) const fn active_invert_colormap(&self) -> bool {
+        match self.mode {
+            ReliefMode::Elevation => self.elev_invert_colormap,
+            _ => self.invert_colormap,
+        }
     }
 
     pub(super) fn is_default_untouched(&self) -> bool {
@@ -461,6 +499,18 @@ impl ReliefStyle {
             self.colormap = cm;
         }
         self.invert_colormap = saved.invert_colormap;
+        if saved.elev_min_m.is_some() || saved.elev_max_m.is_some() {
+            let (lo, hi) = clamp_elev_range_m(
+                saved.elev_min_m.unwrap_or(self.elev_min_m),
+                saved.elev_max_m.unwrap_or(self.elev_max_m),
+            );
+            self.elev_min_m = lo;
+            self.elev_max_m = hi;
+        }
+        if let Some(cm) = saved.elev_colormap {
+            self.elev_colormap = cm;
+        }
+        self.elev_invert_colormap = saved.elev_invert_colormap;
     }
 
     pub(super) fn apply_edit(&mut self, edit: ReliefEdit) -> bool {
@@ -508,6 +558,21 @@ impl ReliefStyle {
                     true
                 }
             }
+            ReliefEdit::ElevRangeM { min_m, max_m } => {
+                let (lo, hi) = clamp_elev_range_m(min_m, max_m);
+                let c0 = set_clamped(&mut self.elev_min_m, lo);
+                let c1 = set_clamped(&mut self.elev_max_m, hi);
+                c0 || c1
+            }
+            ReliefEdit::ElevColormap { colormap, invert } => {
+                if self.elev_colormap == colormap && self.elev_invert_colormap == invert {
+                    false
+                } else {
+                    self.elev_colormap = colormap;
+                    self.elev_invert_colormap = invert;
+                    true
+                }
+            }
         }
     }
 
@@ -521,8 +586,10 @@ impl ReliefStyle {
             sun_altitude_deg: self.sun_altitude_deg,
             z_factor: self.z_factor,
             slope_max_deg: self.slope_max_deg,
-            colormap: self.colormap,
-            invert_colormap: self.invert_colormap,
+            elev_min_m: self.elev_min_m,
+            elev_max_m: self.elev_max_m,
+            colormap: self.active_colormap(),
+            invert_colormap: self.active_invert_colormap(),
         }
     }
 
@@ -542,6 +609,10 @@ impl ReliefStyle {
             slope_max_deg: self.slope_max_deg,
             colormap: self.colormap,
             invert_colormap: self.invert_colormap,
+            elev_min_m: self.elev_min_m,
+            elev_max_m: self.elev_max_m,
+            elev_colormap: self.elev_colormap,
+            elev_invert_colormap: self.elev_invert_colormap,
             scale,
             offset,
             vertical_label,
@@ -566,6 +637,12 @@ impl ReliefStyle {
                 .then_some(self.slope_max_deg),
             colormap: (self.colormap != def.colormap).then_some(self.colormap),
             invert_colormap: self.invert_colormap,
+            elev_min_m: ((self.elev_min_m - def.elev_min_m).abs() > 1e-4)
+                .then_some(self.elev_min_m),
+            elev_max_m: ((self.elev_max_m - def.elev_max_m).abs() > 1e-4)
+                .then_some(self.elev_max_m),
+            elev_colormap: (self.elev_colormap != def.elev_colormap).then_some(self.elev_colormap),
+            elev_invert_colormap: self.elev_invert_colormap,
         }
     }
 }
@@ -594,6 +671,14 @@ pub(crate) struct ReliefStyleSpec {
     pub(crate) colormap: Option<ColormapId>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) invert_colormap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elev_min_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elev_max_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elev_colormap: Option<ColormapId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) elev_invert_colormap: bool,
 }
 
 impl ReliefStyleSpec {
@@ -606,6 +691,10 @@ impl ReliefStyleSpec {
             && self.slope_max_deg.is_none()
             && self.colormap.is_none()
             && !self.invert_colormap
+            && self.elev_min_m.is_none()
+            && self.elev_max_m.is_none()
+            && self.elev_colormap.is_none()
+            && !self.elev_invert_colormap
     }
 
     pub(crate) fn sanitize(&mut self) {
@@ -613,6 +702,18 @@ impl ReliefStyleSpec {
         self.sun_altitude_deg = self.sun_altitude_deg.map(clamp_sun_altitude_deg);
         self.z_factor = self.z_factor.map(clamp_z_factor);
         self.slope_max_deg = self.slope_max_deg.map(clamp_slope_max_deg);
+        if self.elev_min_m.is_some() || self.elev_max_m.is_some() {
+            let (lo, hi) = clamp_elev_range_m(
+                self.elev_min_m.unwrap_or(DEFAULT_ELEV_MIN_M),
+                self.elev_max_m.unwrap_or(DEFAULT_ELEV_MAX_M),
+            );
+            if self.elev_min_m.is_some() {
+                self.elev_min_m = Some(lo);
+            }
+            if self.elev_max_m.is_some() {
+                self.elev_max_m = Some(hi);
+            }
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! (`Rgba8UnormSrgb`), `Scientific` (`R32Float`/`R16Uint` 8-tap nodata-trilinear + live
 //! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`),
 //! analytical `Relief` (`R32Float` 56 B contravariant-tangent Hillshade /
-//! Slope / Aspect), multi-geocell `DemMosaic` (`Rgba8UnormSrgb` `blend: None`
+//! Slope / Aspect / Elevation), multi-geocell `DemMosaic` (`Rgba8UnormSrgb` `blend: None`
 //! scratch + single fullscreen Multiply/Alpha composite), multi-asset
 //! screen-space `BandMath` (`1..=4` `R32Float` scratch passes with MRT fast
 //! path + optional `R8Uint` `QA` mask + fullscreen composite), and dual-epoch
@@ -353,7 +353,10 @@ impl OverlayRenderer {
                     .ensure_colormap(device, palette_layout, diff.colormap);
             }
             DrawOverlayContent::DemMosaic(dm) => {
-                if dm.relief.mode == crate::terrain::ReliefMode::Slope {
+                if matches!(
+                    dm.relief.mode,
+                    crate::terrain::ReliefMode::Slope | crate::terrain::ReliefMode::Elevation
+                ) {
                     self.palettes
                         .ensure_colormap(device, palette_layout, dm.relief.colormap);
                 }

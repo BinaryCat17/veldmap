@@ -20,7 +20,9 @@ use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathBand, BandMathLayerData, BandMathOperand, BandMathStyle};
-use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
+use super::dem_mosaic::{
+    DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP,
+};
 use super::local_lens::{LocalLensSpec, LocalLensState};
 use super::mosaic::{CatalogMosaicOpenRequest, CatalogTemporalMosaic, VISUAL_EXIT_MPP};
 use super::prefetch::RemotePrefetcher;
@@ -840,8 +842,9 @@ impl OverlayLayer {
                 false
             }
             LayerKind::DemMosaic(dm) => {
-                viewport_mpp.is_finite()
-                    && viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP
+                !dm.too_coarse()
+                    && viewport_mpp.is_finite()
+                    && viewport_mpp <= MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP
                     && dm.visible_open_count() > 0
             }
             LayerKind::CatalogMosaic(cm) => {

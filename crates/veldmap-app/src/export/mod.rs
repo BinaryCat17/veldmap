@@ -14,10 +14,10 @@ pub(crate) use geotiff_types::{
     GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome, GeoTiffExportPreview,
     GeoTiffExportProgress,
 };
-pub(crate) use png::composite_cartographic_export;
+pub(crate) use png::{composite_cartographic_export, preflight_png_export_bounds};
 pub(crate) use png_types::{
     CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
-    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportSwipeDivider,
-    ExportVectorLabel, MAX_EXPORT_KPI_ROWS, MAX_EXPORT_LEGEND_SWATCHES, MAX_EXPORT_VECTOR_LABELS,
-    PendingPngExport,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportScaleFactor,
+    ExportSwipeDivider, ExportVectorLabel, MAX_EXPORT_KPI_ROWS, MAX_EXPORT_LEGEND_SWATCHES,
+    MAX_EXPORT_VECTOR_LABELS, PendingPngExport,
 };

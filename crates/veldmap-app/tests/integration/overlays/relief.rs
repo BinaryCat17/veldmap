@@ -36,7 +36,13 @@ fn relief_track(mode: ReliefMode, blend_mode: ReliefBlendMode, azimuth: f32) -> 
         sun_altitude_deg: 45.0,
         z_factor: 1.0,
         slope_max_deg: 45.0,
-        colormap: ColormapId::Inferno,
+        elev_min_m: 0.0,
+        elev_max_m: 4_500.0,
+        colormap: if mode == ReliefMode::Elevation {
+            ColormapId::Terrain
+        } else {
+            ColormapId::Inferno
+        },
         invert_colormap: false,
     })
 }
@@ -253,6 +259,44 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     assert!(
         aspect_c[2] > aspect_c[1] + 40,
         "270 deg West aspect should render purple/violet, got {aspect_c:?}"
+    );
+
+    // 3b) Hypsometric Elevation (m) mode maps physical elevation through the
+    //     Terrain colormap LUT: low west side (~2,000 m) renders lowland
+    //     green/blue while high east side (~5,000 m) renders highland snow/rock,
+    //     and `invert_colormap` reverses the gradient cleanly.
+    let elev_track = |invert_colormap: bool| {
+        DrawOverlayTrack::Relief(ReliefTrackParams {
+            scale: 1.0,
+            offset: 0.0,
+            mode: ReliefMode::Elevation,
+            blend_mode: ReliefBlendMode::Normal,
+            sun_azimuth_deg: 315.0,
+            sun_altitude_deg: 45.0,
+            z_factor: 1.0,
+            slope_max_deg: 45.0,
+            elev_min_m: 2_000.0,
+            elev_max_m: 5_000.0,
+            colormap: ColormapId::Terrain,
+            invert_colormap,
+        })
+    };
+    let elev_px = render_layers(&mut globe, cam, vec![ramp_layer(elev_track(false), 1.0)]);
+    let elev_low = pixel_at(&elev_px, width, width / 2 - 44, height / 2);
+    let elev_high = pixel_at(&elev_px, width, width / 2 + 44, height / 2);
+    assert!(
+        elev_low[3] == 255
+            && elev_high[3] == 255
+            && elev_high[0] > elev_low[0] + 60
+            && elev_low[1] > elev_low[0],
+        "Elevation mode must ramp Terrain LUT from lowland green/blue ({elev_low:?}) to highland rock/snow ({elev_high:?})"
+    );
+    let elev_inv_px = render_layers(&mut globe, cam, vec![ramp_layer(elev_track(true), 1.0)]);
+    let elev_inv_low = pixel_at(&elev_inv_px, width, width / 2 - 44, height / 2);
+    let elev_inv_high = pixel_at(&elev_inv_px, width, width / 2 + 44, height / 2);
+    assert!(
+        elev_inv_low[0] > elev_inv_high[0] + 60,
+        "Inverted Elevation LUT must reverse low ({elev_inv_low:?}) and high ({elev_inv_high:?}) tones"
     );
 
     // Render Scientific (32 B Standard layout) on the exact same (src_dem, relaid=1, 0, 0, 0),
@@ -606,7 +650,13 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
                     sun_altitude_deg: 45.0,
                     z_factor: 1.0,
                     slope_max_deg: 45.0,
-                    colormap: ColormapId::Inferno,
+                    elev_min_m: 0.0,
+                    elev_max_m: 4_500.0,
+                    colormap: if mode == ReliefMode::Elevation {
+                        ColormapId::Terrain
+                    } else {
+                        ColormapId::Inferno
+                    },
                     invert_colormap: false,
                 },
                 geocells: vec![
@@ -770,6 +820,8 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
                     sun_altitude_deg: 45.0,
                     z_factor: 1.0,
                     slope_max_deg: 45.0,
+                    elev_min_m: 0.0,
+                    elev_max_m: 4_500.0,
                     colormap: ColormapId::Inferno,
                     invert_colormap: false,
                 },

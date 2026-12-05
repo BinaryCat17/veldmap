@@ -6,22 +6,26 @@ use crate::render::{
     OverlayVertexLayout,
 };
 
-use super::super::dem_mosaic::{DemMosaicLayerData, GeocellCoord, visible_geocells_for_camera};
+use super::super::dem_mosaic::{
+    DemMosaicLayerData, DemMosaicLodTier, GeocellCoord, REGIONAL_OVERVIEW_MIN_LEVEL,
+    visible_geocells_for_camera_with_hysteresis,
+};
 use super::{
     LayerFrameCtx, PrepareFrameCtx, PreparedAssetPlan, finish_single_asset, per_slot_tile_cap,
-    prepare_single_asset_with_cap,
+    prepare_single_asset_with_cap_and_min_level,
 };
 
 pub(super) fn prepare_dem_mosaic_layer(
     dm: &mut DemMosaicLayerData,
     ctx: &PrepareFrameCtx<'_>,
 ) -> Vec<(GeocellCoord, PreparedAssetPlan)> {
-    let query = visible_geocells_for_camera(
+    let query = visible_geocells_for_camera_with_hysteresis(
         ctx.camera,
         ctx.frustum,
         ctx.viewport_mpp,
         ctx.width_px,
         ctx.height_px,
+        dm.lod_tier(),
     );
     dm.update_visible_geocells(query);
     if dm.too_coarse() {
@@ -44,10 +48,20 @@ pub(super) fn prepare_dem_mosaic_layer(
         ctx,
     );
 
+    let min_level = match dm.lod_tier() {
+        DemMosaicLodTier::RegionalOverview => REGIONAL_OVERVIEW_MIN_LEVEL,
+        DemMosaicLodTier::Detailed | DemMosaicLodTier::TooCoarse => 0,
+    };
+
     let mut plans = Vec::with_capacity(visible_open_count);
     for coord in visible_coords {
         if let Some(asset) = dm.open_asset_mut(coord) {
-            let plan = prepare_single_asset_with_cap(asset, ctx, Some(per_geocell_cap));
+            let plan = prepare_single_asset_with_cap_and_min_level(
+                asset,
+                ctx,
+                Some(per_geocell_cap),
+                min_level,
+            );
             plans.push((coord, plan));
         }
     }

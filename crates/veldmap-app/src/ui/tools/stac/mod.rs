@@ -249,7 +249,7 @@ fn show_timeline_builder_bar(
                 .small(),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if groups.len() > 1 {
                 egui::ComboBox::from_id_salt("stac_tl_group")
                     .selected_text(egui::RichText::new(&initial_group.group_key).small())

@@ -103,15 +103,10 @@ pub(crate) fn format_provenance_pill(
     viewport_mpp: f64,
     layers: &[LayerSummary],
 ) -> Option<ProvenancePillMessage> {
-    let topmost_imagery = layers.iter().rev().find(|layer| {
-        if !layer.visible {
-            return false;
-        }
-        !matches!(
-            &layer.kind,
-            LayerSummaryKind::DemMosaic(dm) if dm.terrain_drape
-        )
-    })?;
+    let topmost_imagery = layers
+        .iter()
+        .rev()
+        .find(|layer| layer.visible && !layer.is_terrain_drape())?;
 
     match &topmost_imagery.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {

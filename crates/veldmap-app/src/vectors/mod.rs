@@ -735,6 +735,210 @@ impl VectorLayerStack {
             .map(|l| Arc::clone(&l.table))
     }
 
+    fn layer_wgs84_bbox(&self, id: VectorLayerId) -> Option<[f64; 4]> {
+        fn push_lon_arc(
+            min_lon: f64,
+            max_lon: f64,
+            intervals: &mut Vec<(f64, f64)>,
+            full_circle: &mut bool,
+        ) {
+            let span = max_lon - min_lon;
+            if span >= 360.0 - 1e-9 {
+                *full_circle = true;
+                return;
+            }
+            let w = if (-180.0..=180.0).contains(&min_lon) && max_lon <= 180.0 {
+                min_lon
+            } else {
+                ((min_lon + 180.0).rem_euclid(360.0)) - 180.0
+            };
+            let e = w + span;
+            if e <= 180.0 {
+                intervals.push((w, e));
+            } else {
+                intervals.push((w, 180.0));
+                intervals.push((-180.0, (e - 360.0).clamp(-180.0, 180.0)));
+            }
+        }
+
+        fn unwind_lon(prev: f64, lon: f64) -> f64 {
+            let d = lon - prev;
+            if d > 180.0 || d < -180.0 {
+                prev + ((d + 180.0).rem_euclid(360.0) - 180.0)
+            } else {
+                lon
+            }
+        }
+
+        fn collect_seq(
+            pts: &[veldmap_core::geo::GeoPoint],
+            closed_ring: bool,
+            south: &mut f64,
+            north: &mut f64,
+            intervals: &mut Vec<(f64, f64)>,
+            full_circle: &mut bool,
+        ) {
+            let mut prev_lon: Option<f64> = None;
+            let mut first_lon: Option<f64> = None;
+            let mut min_lon = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            for pt in pts {
+                if !(pt.lat.is_finite() && pt.lon.is_finite()) {
+                    continue;
+                }
+                *south = south.min(pt.lat);
+                *north = north.max(pt.lat);
+                let unwound = match prev_lon {
+                    None => {
+                        first_lon = Some(pt.lon);
+                        pt.lon
+                    }
+                    Some(prev) => unwind_lon(prev, pt.lon),
+                };
+                prev_lon = Some(unwound);
+                min_lon = min_lon.min(unwound);
+                max_lon = max_lon.max(unwound);
+            }
+            if closed_ring && let (Some(prev), Some(first)) = (prev_lon, first_lon) {
+                let close_lon = unwind_lon(prev, first);
+                min_lon = min_lon.min(close_lon);
+                max_lon = max_lon.max(close_lon);
+            }
+            if prev_lon.is_some() {
+                push_lon_arc(min_lon, max_lon, intervals, full_circle);
+            }
+        }
+
+        let layer = self.layers.iter().find(|l| l.id == id)?;
+        let mut south = f64::INFINITY;
+        let mut north = f64::NEG_INFINITY;
+        let mut intervals: Vec<(f64, f64)> = Vec::new();
+        let mut full_circle = false;
+
+        for geom in layer.table.geometries().iter().flatten() {
+            match geom {
+                GeoJsonGeometry::Point(pt) => {
+                    if pt.lat.is_finite() && pt.lon.is_finite() {
+                        south = south.min(pt.lat);
+                        north = north.max(pt.lat);
+                        push_lon_arc(pt.lon, pt.lon, &mut intervals, &mut full_circle);
+                    }
+                }
+                GeoJsonGeometry::MultiPoint(pts) => {
+                    for pt in pts {
+                        if pt.lat.is_finite() && pt.lon.is_finite() {
+                            south = south.min(pt.lat);
+                            north = north.max(pt.lat);
+                            push_lon_arc(pt.lon, pt.lon, &mut intervals, &mut full_circle);
+                        }
+                    }
+                }
+                GeoJsonGeometry::LineString(pts) => {
+                    collect_seq(
+                        pts,
+                        false,
+                        &mut south,
+                        &mut north,
+                        &mut intervals,
+                        &mut full_circle,
+                    );
+                }
+                GeoJsonGeometry::MultiLineString(lines) => {
+                    for line in lines {
+                        collect_seq(
+                            line,
+                            false,
+                            &mut south,
+                            &mut north,
+                            &mut intervals,
+                            &mut full_circle,
+                        );
+                    }
+                }
+                GeoJsonGeometry::Polygon(poly) => {
+                    collect_seq(
+                        &poly.exterior.points,
+                        true,
+                        &mut south,
+                        &mut north,
+                        &mut intervals,
+                        &mut full_circle,
+                    );
+                    for hole in &poly.holes {
+                        collect_seq(
+                            &hole.points,
+                            true,
+                            &mut south,
+                            &mut north,
+                            &mut intervals,
+                            &mut full_circle,
+                        );
+                    }
+                }
+                GeoJsonGeometry::MultiPolygon(polys) => {
+                    for poly in polys {
+                        collect_seq(
+                            &poly.exterior.points,
+                            true,
+                            &mut south,
+                            &mut north,
+                            &mut intervals,
+                            &mut full_circle,
+                        );
+                        for hole in &poly.holes {
+                            collect_seq(
+                                &hole.points,
+                                true,
+                                &mut south,
+                                &mut north,
+                                &mut intervals,
+                                &mut full_circle,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if !(south.is_finite() && north.is_finite()) {
+            return None;
+        }
+        if full_circle {
+            return Some([-180.0, south, 180.0, north]);
+        }
+        if intervals.is_empty() {
+            return None;
+        }
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+        for (lo, hi) in intervals {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1 + 1e-12
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        let mut max_gap = (merged[0].0 + 360.0) - merged[merged.len() - 1].1;
+        let mut gap_after_idx: Option<usize> = None;
+        for i in 0..merged.len() - 1 {
+            let gap = merged[i + 1].0 - merged[i].1;
+            if gap > max_gap {
+                max_gap = gap;
+                gap_after_idx = Some(i);
+            }
+        }
+        if max_gap <= 1e-9 {
+            return Some([-180.0, south, 180.0, north]);
+        }
+        let (west, east) = match gap_after_idx {
+            None => (merged[0].0, merged[merged.len() - 1].1),
+            Some(k) => (merged[k + 1].0, merged[k].1),
+        };
+        Some([west, south, east, north])
+    }
+
     fn polygon_aoi_options(&self) -> Vec<PolygonAoiOption> {
         self.layers
             .iter()
@@ -1378,6 +1582,10 @@ impl VectorManager {
 
     /// Return presentation-safe selectable polygon AOI options (for Analytics
     /// and Float32 GeoTIFF export).
+    pub(crate) fn layer_wgs84_bbox(&self, id: VectorLayerId) -> Option<[f64; 4]> {
+        self.stack.layer_wgs84_bbox(id)
+    }
+
     pub(crate) fn polygon_aoi_options(&self) -> Vec<PolygonAoiOption> {
         self.stack.polygon_aoi_options()
     }

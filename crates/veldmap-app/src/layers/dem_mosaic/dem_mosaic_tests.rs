@@ -2,9 +2,9 @@ use veldmap_core::geo::Camera;
 use veldmap_core::sync::CancelToken;
 
 use super::{
-    DEFAULT_COP_DEM_GLO30_BASE_URL, DemMosaicGeocellComplete, DemMosaicLayerData,
+    DEFAULT_COP_DEM_GLO30_BASE_URL, DemMosaicGeocellComplete, DemMosaicLayerData, DemMosaicLodTier,
     DemMosaicOpenRequest, GeocellBitset, GeocellCoord, MAX_OPEN_GEOCELLS, VisibleGeocellQuery,
-    visible_geocells_for_camera,
+    visible_geocells_for_camera, visible_geocells_for_camera_with_hysteresis,
 };
 
 #[test]
@@ -133,15 +133,18 @@ fn visible_geocells_enforces_coarse_cutoff_and_sorts_center_first() {
         VisibleGeocellQuery::TooCoarse
     );
 
-    // Zoomed in around (46.5, 7.5) at ~60 km height -> N46 E007 must be first.
+    // Zoomed in around (46.5, 7.5) at ~60 km height -> N46 E007 must be first in Detailed tier.
     let fine_cam = Camera::at(46.5, 7.5, 60_000.0);
     let frustum_f = fine_cam.frustum(1.0);
     let mpp_f = fine_cam.metres_per_pixel(800.0);
-    let VisibleGeocellQuery::Geocells(cells) =
-        visible_geocells_for_camera(&fine_cam, &frustum_f, mpp_f, 800, 800)
+    let VisibleGeocellQuery::Geocells {
+        coords: cells,
+        tier,
+    } = visible_geocells_for_camera(&fine_cam, &frustum_f, mpp_f, 800, 800)
     else {
         panic!("expected zoomed-in geocells");
     };
+    assert_eq!(tier, DemMosaicLodTier::Detailed);
     assert!(!cells.is_empty());
     assert_eq!(
         cells[0],
@@ -150,6 +153,246 @@ fn visible_geocells_enforces_coarse_cutoff_and_sorts_center_first() {
             lon_deg: 7
         }
     );
+
+    // Regional alpine overview at 500 km over Mont Blanc (45.83 N, 6.86 E) on an
+    // 800×800 viewport must stream cleanly in RegionalOverview tier (17..=36
+    // geocells), never snapping blank!
+    let mont_blanc_500km = Camera::at(45.83, 6.86, 500_000.0);
+    let frustum_mb500 = mont_blanc_500km.frustum(1.0);
+    let mpp_mb500 = mont_blanc_500km.metres_per_pixel(800.0);
+    let VisibleGeocellQuery::Geocells {
+        coords: mb500_cells,
+        tier: mb500_tier,
+    } = visible_geocells_for_camera_with_hysteresis(
+        &mont_blanc_500km,
+        &frustum_mb500,
+        mpp_mb500,
+        800,
+        800,
+        DemMosaicLodTier::TooCoarse,
+    )
+    else {
+        panic!("500 km Mont Blanc regional view must stream in RegionalOverview, not TooCoarse");
+    };
+    assert!(
+        mb500_cells.len() > 16 && mb500_cells.len() <= 36,
+        "500 km Mont Blanc should span 17..=36 geocells, got {}",
+        mb500_cells.len()
+    );
+    assert_eq!(mb500_tier, DemMosaicLodTier::RegionalOverview);
+
+    // Geocell-count hysteresis (`37..=40` geocells at 500 km, 900×800):
+    // rejected when entering (`TooCoarse`), stays active when already streaming (`RegionalOverview`).
+    let frustum_mb500_wide = mont_blanc_500km.frustum(900.0 / 800.0);
+    assert_eq!(
+        visible_geocells_for_camera_with_hysteresis(
+            &mont_blanc_500km,
+            &frustum_mb500_wide,
+            mpp_mb500,
+            900,
+            800,
+            DemMosaicLodTier::TooCoarse,
+        ),
+        VisibleGeocellQuery::TooCoarse
+    );
+    let VisibleGeocellQuery::Geocells {
+        coords: hyst_cells,
+        tier: hyst_tier,
+    } = visible_geocells_for_camera_with_hysteresis(
+        &mont_blanc_500km,
+        &frustum_mb500_wide,
+        mpp_mb500,
+        900,
+        800,
+        DemMosaicLodTier::RegionalOverview,
+    )
+    else {
+        panic!("37..=40 geocell view must stay active under hysteresis");
+    };
+    assert!(
+        hyst_cells.len() > 36 && hyst_cells.len() <= 40,
+        "expected 37..=40 geocells in hysteresis band, got {}",
+        hyst_cells.len()
+    );
+    assert_eq!(hyst_tier, DemMosaicLodTier::RegionalOverview);
+
+    // Coarse regional m/px (`650..=1,500 m/px`, <= 36 geocells) enters RegionalOverview.
+    let mont_blanc_400km = Camera::at(45.83, 6.86, 400_000.0);
+    let frustum_mb400 = mont_blanc_400km.frustum(1.0);
+    let mpp_mb400 = mont_blanc_400km.metres_per_pixel(450.0);
+    assert!(
+        mpp_mb400 > 650.0 && mpp_mb400 <= 1_500.0,
+        "expected regional mpp between 650..=1500, got {mpp_mb400}"
+    );
+    let VisibleGeocellQuery::Geocells {
+        coords: mb400_cells,
+        tier: mb400_tier,
+    } = visible_geocells_for_camera_with_hysteresis(
+        &mont_blanc_400km,
+        &frustum_mb400,
+        mpp_mb400,
+        450,
+        450,
+        DemMosaicLodTier::TooCoarse,
+    )
+    else {
+        panic!("regional 650..=1500 m/px Mont Blanc view must enter RegionalOverview");
+    };
+    assert_eq!(mb400_tier, DemMosaicLodTier::RegionalOverview);
+    assert!(!mb400_cells.is_empty() && mb400_cells.len() <= 36);
+
+    // Hysteresis between 1,500..=1,650 m/px: rejected when inactive, stays active when active.
+    let hyst_cam = Camera::at(45.83, 6.86, 400_000.0);
+    let frustum_h = hyst_cam.frustum(1.0);
+    assert_eq!(
+        visible_geocells_for_camera_with_hysteresis(
+            &hyst_cam,
+            &frustum_h,
+            1_580.0,
+            800,
+            800,
+            DemMosaicLodTier::TooCoarse,
+        ),
+        VisibleGeocellQuery::TooCoarse
+    );
+    assert!(matches!(
+        visible_geocells_for_camera_with_hysteresis(
+            &hyst_cam,
+            &frustum_h,
+            1_580.0,
+            800,
+            800,
+            DemMosaicLodTier::RegionalOverview,
+        ),
+        VisibleGeocellQuery::Geocells {
+            tier: DemMosaicLodTier::RegionalOverview,
+            ..
+        }
+    ));
+    assert_eq!(
+        visible_geocells_for_camera_with_hysteresis(
+            &hyst_cam,
+            &frustum_h,
+            1_700.0,
+            800,
+            800,
+            DemMosaicLodTier::RegionalOverview,
+        ),
+        VisibleGeocellQuery::TooCoarse
+    );
+
+    // Detailed -> RegionalOverview exit hysteresis (650..=715 m/px with <= 16 geocells):
+    // cold entry / RegionalOverview stays RegionalOverview, while Detailed stays Detailed up to 715 m/px.
+    let detail_hyst_cam = Camera::at(46.5, 7.5, 60_000.0);
+    let frustum_dh = detail_hyst_cam.frustum(1.0);
+    assert!(matches!(
+        visible_geocells_for_camera_with_hysteresis(
+            &detail_hyst_cam,
+            &frustum_dh,
+            680.0,
+            800,
+            800,
+            DemMosaicLodTier::RegionalOverview,
+        ),
+        VisibleGeocellQuery::Geocells {
+            tier: DemMosaicLodTier::RegionalOverview,
+            ..
+        }
+    ));
+    assert!(matches!(
+        visible_geocells_for_camera_with_hysteresis(
+            &detail_hyst_cam,
+            &frustum_dh,
+            680.0,
+            800,
+            800,
+            DemMosaicLodTier::Detailed,
+        ),
+        VisibleGeocellQuery::Geocells {
+            tier: DemMosaicLodTier::Detailed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        visible_geocells_for_camera_with_hysteresis(
+            &detail_hyst_cam,
+            &frustum_dh,
+            720.0,
+            800,
+            800,
+            DemMosaicLodTier::Detailed,
+        ),
+        VisibleGeocellQuery::Geocells {
+            tier: DemMosaicLodTier::RegionalOverview,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn close_zoom_geocell_intersection_never_drops_containing_or_seam_geocell() {
+    for &(lat, lon, expected_lat, expected_lon) in &[
+        (0.25_f64, 0.25_f64, 0_i16, 0_i16),
+        (46.25, 7.25, 46, 7),
+        (72.25, 15.25, 72, 15),
+    ] {
+        for &height_m in &[100.0_f64, 50.0, 20.0] {
+            let cam = Camera::at(lat, lon, height_m);
+            let frustum = cam.frustum(1.0);
+            let mpp = cam.metres_per_pixel(800.0);
+            let VisibleGeocellQuery::Geocells { coords, tier } =
+                visible_geocells_for_camera(&cam, &frustum, mpp, 800, 800)
+            else {
+                panic!("close zoom ({lat}, {lon}, h={height_m}m) must not be TooCoarse");
+            };
+            assert_eq!(tier, DemMosaicLodTier::Detailed);
+            let expected = GeocellCoord {
+                lat_deg: expected_lat,
+                lon_deg: expected_lon,
+            };
+            assert!(
+                coords.contains(&expected),
+                "close zoom ({lat}, {lon}, h={height_m}m) dropped containing geocell {expected:?}, got {coords:?}"
+            );
+        }
+    }
+
+    // Close zoom right next to an integer-degree seam (and antimeridian) must retain BOTH adjacent geocells.
+    let seam_cam = Camera::at(46.0001, 7.25, 50.0);
+    let seam_frustum = seam_cam.frustum(1.0);
+    let seam_mpp = seam_cam.metres_per_pixel(800.0);
+    let VisibleGeocellQuery::Geocells {
+        coords: seam_cells, ..
+    } = visible_geocells_for_camera(&seam_cam, &seam_frustum, seam_mpp, 800, 800)
+    else {
+        panic!("seam close zoom must return geocells");
+    };
+    assert!(seam_cells.contains(&GeocellCoord {
+        lat_deg: 46,
+        lon_deg: 7,
+    }));
+    assert!(seam_cells.contains(&GeocellCoord {
+        lat_deg: 45,
+        lon_deg: 7,
+    }));
+
+    let anti_cam = Camera::at(10.25, 179.9999, 50.0);
+    let anti_frustum = anti_cam.frustum(1.0);
+    let anti_mpp = anti_cam.metres_per_pixel(800.0);
+    let VisibleGeocellQuery::Geocells {
+        coords: anti_cells, ..
+    } = visible_geocells_for_camera(&anti_cam, &anti_frustum, anti_mpp, 800, 800)
+    else {
+        panic!("antimeridian close zoom must return geocells");
+    };
+    assert!(anti_cells.contains(&GeocellCoord {
+        lat_deg: 10,
+        lon_deg: 179,
+    }));
+    assert!(anti_cells.contains(&GeocellCoord {
+        lat_deg: 10,
+        lon_deg: -180,
+    }));
 }
 
 #[test]
@@ -166,7 +409,10 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
         lat_deg: 30,
         lon_deg: -39,
     };
-    dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![c0, c1]));
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+        coords: vec![c0, c1],
+        tier: DemMosaicLodTier::Detailed,
+    });
     let batch1 = dm.take_geocells_to_load(&root_cancel, || {
         let s = seq;
         seq += 1;
@@ -182,7 +428,10 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
     assert!(dm.is_negative_ocean(c0));
 
     // Pan away from c1 -> in-flight c1 must cancel immediately!
-    dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![c0]));
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+        coords: vec![c0],
+        tier: DemMosaicLodTier::Detailed,
+    });
     let batch2 = dm.take_geocells_to_load(&root_cancel, || {
         let s = seq;
         seq += 1;
@@ -208,7 +457,10 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
             lon_deg: lon,
         };
         recorded.push(coord);
-        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![coord]));
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+            coords: vec![coord],
+            tier: DemMosaicLodTier::Detailed,
+        });
         let loads = dm.take_geocells_to_load(&root_cancel, || {
             let s = seq;
             seq += 1;
@@ -345,7 +597,7 @@ fn owns_point_half_open_handles_ieee754_pixel_is_point_seam_drift() {
 }
 
 #[test]
-fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources() {
+fn open_geocell_lru_evicts_oldest_non_visible_at_cap_and_tracks_all_seen_sources() {
     use std::sync::Arc;
     use veldmap_core::budget::MemoryBudget;
     use veldmap_core::io::testing::MemoryByteSource;
@@ -365,7 +617,8 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
     let mut total_evicted = 0usize;
     let mut all_created_sources = Vec::new();
 
-    for i in 0..18_i16 {
+    let total_opens = (MAX_OPEN_GEOCELLS + 2) as i16;
+    for i in 0..total_opens {
         let coord = GeocellCoord::new(40, i).expect("valid coord");
         let bytes = build_tiled_f32_epsg4326_point_cog_bytes(40, i, 17, 64, |_, _| 500.0)
             .expect("build cog");
@@ -406,7 +659,10 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
             meta,
         );
 
-        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![coord]));
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+            coords: vec![coord],
+            tier: DemMosaicLodTier::Detailed,
+        });
         let loads = dm.take_geocells_to_load(&cancel, || {
             let s = seq;
             seq += 1;
@@ -430,7 +686,8 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
     assert_eq!(dm.to_summary().open_geocells, MAX_OPEN_GEOCELLS);
     assert_eq!(
         total_evicted, 2,
-        "opening 18 geocells must evict exactly 2 oldest"
+        "opening {} geocells must evict exactly 2 oldest",
+        total_opens
     );
     assert!(
         dm.open_asset(GeocellCoord::new(40, 0).expect("c0"))
@@ -443,19 +700,22 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
         "second-oldest geocell 1 must be evicted"
     );
     assert!(
-        dm.open_asset(GeocellCoord::new(40, 17).expect("c17"))
+        dm.open_asset(GeocellCoord::new(40, total_opens - 1).expect("last"))
             .is_some(),
-        "newest visible geocell 17 must remain open"
+        "newest visible geocell must remain open"
     );
-    // All 18 historically seen SourceIds must remain tracked so layer removal purges everything.
+    // All historically seen SourceIds must remain tracked so layer removal purges everything.
     let seen = dm.all_source_ids();
-    assert_eq!(seen.len(), 18);
+    assert_eq!(seen.len(), total_opens as usize);
     for src_id in all_created_sources {
         assert!(seen.contains(&src_id));
     }
 
-    // Each of the 17 pan transitions deactivated the previous visible open geocell.
-    assert_eq!(dm.take_deactivated_streams().len(), 17);
+    // Each pan transition deactivated the previous visible open geocell.
+    assert_eq!(
+        dm.take_deactivated_streams().len(),
+        (total_opens - 1) as usize
+    );
 
     // Transitioning to TooCoarse must queue deactivation for the 1 currently visible
     // open geocell strictly once (no steady-state re-emissions) while keeping

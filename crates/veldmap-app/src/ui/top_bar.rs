@@ -21,7 +21,7 @@ use super::theme;
 use super::widgets::{compact_button, icon_button, section_header, submitted_with_enter};
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
 
-const BOOKMARKS_POPOVER_WIDTH_PT: f32 = 280.0;
+const BOOKMARKS_POPOVER_WIDTH_PT: f32 = 296.0;
 const BOOKMARK_BTN_WIDTH_PT: f32 = 26.0;
 
 /// User intent emitted by the floating Top Bar and applied by `VeldmapApp`.
@@ -44,6 +44,7 @@ pub(crate) enum TopBarAction {
     ShowUnavailableSessionLayers,
     SaveBookmark(String),
     GoToBookmark(CameraBookmark),
+    RenameBookmark(usize, String),
     DeleteBookmark(usize),
     Omnibar(OmnibarAction),
 }
@@ -85,6 +86,9 @@ pub(crate) fn format_layers_badge(visible: usize, total: usize) -> String {
 pub(crate) struct TopBarState {
     pub(crate) omnibar: OmnibarUiState,
     bookmark_name: String,
+    renaming_bookmark: Option<(usize, String)>,
+    focus_rename_next: bool,
+    confirm_delete_bookmark: Option<usize>,
     #[cfg(test)]
     pub(crate) last_omnibar_rect: Option<egui::Rect>,
     #[cfg(test)]
@@ -268,6 +272,20 @@ fn show_bookmarks_button_and_popover(
     let inner_w = (popup_w - 22.0).max(158.0);
     let anchor_pos = egui::pos2(right_x, btn_resp.rect.bottom() + 6.0);
 
+    // While an inline bookmark rename or 2-step delete confirmation is active,
+    // consume `Escape` BEFORE `egui::Popup` evaluates it so `Escape` cancels
+    // only the active inline edit/confirm instead of dismissing the entire
+    // Bookmarks popover.
+    let popup_open_now = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if popup_open_now
+        && (state.renaming_bookmark.is_some() || state.confirm_delete_bookmark.is_some())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.renaming_bookmark = None;
+        state.confirm_delete_bookmark = None;
+        state.focus_rename_next = false;
+    }
+
     let popup_resp = egui::Popup::new(
         popup_id,
         ui.ctx().clone(),
@@ -326,43 +344,185 @@ fn show_bookmarks_button_and_popover(
             );
         } else {
             let mut close_now = false;
-            let row_w = (inner_w - 30.0).max(100.0);
+            if state
+                .confirm_delete_bookmark
+                .is_some_and(|idx| idx >= bookmarks.len())
+            {
+                state.confirm_delete_bookmark = None;
+            }
+            if state
+                .renaming_bookmark
+                .as_ref()
+                .is_some_and(|(idx, _)| *idx >= bookmarks.len())
+            {
+                state.renaming_bookmark = None;
+            }
             for (idx, bm) in bookmarks.iter().enumerate() {
+                let is_renaming = state
+                    .renaming_bookmark
+                    .as_ref()
+                    .is_some_and(|(r_idx, _)| *r_idx == idx);
+                if is_renaming {
+                    let mut commit = false;
+                    let mut cancel = false;
+                    if let Some((_, ref mut draft)) = state.renaming_bookmark {
+                        ui.horizontal(|ui| {
+                            let edit_w = (inner_w - 86.0).clamp(100.0, 210.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(draft)
+                                    .id_salt(("top_bar_bookmark_rename", idx))
+                                    .desired_width(edit_w)
+                                    .clip_text(true),
+                            );
+                            if state.focus_rename_next {
+                                resp.request_focus();
+                                state.focus_rename_next = false;
+                            }
+                            if submitted_with_enter(ui, &resp) {
+                                commit = true;
+                            }
+                            if compact_button(ui, "OK").clicked() {
+                                commit = true;
+                            }
+                            if compact_button(ui, "×")
+                                .on_hover_text("Cancel rename")
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    if commit {
+                        if let Some((_, draft)) = state.renaming_bookmark.take() {
+                            let trimmed = draft.trim().to_owned();
+                            if !trimmed.is_empty() {
+                                actions.push(TopBarAction::RenameBookmark(idx, trimmed));
+                            }
+                        }
+                        state.focus_rename_next = false;
+                    } else if cancel {
+                        state.renaming_bookmark = None;
+                        state.focus_rename_next = false;
+                    }
+                    ui.add_space(2.0);
+                    continue;
+                }
+
+                let confirming_delete = state.confirm_delete_bookmark == Some(idx);
+                let controls_w = if confirming_delete { 78.0 } else { 48.0 };
+                let row_w = (inner_w - controls_w).max(110.0);
+                let subtitle = format!(
+                    "{} · {}",
+                    format::format_lat_lon_compact(bm.pose.lat_deg, bm.pose.lon_deg),
+                    format::format_distance_m(bm.pose.height_m),
+                );
+                let tip = format!(
+                    "{}\n{} · Alt {} · Hdg {:.1}°",
+                    bm.name,
+                    format::format_lat_lon(bm.pose.lat_deg, bm.pose.lon_deg),
+                    format::format_distance_m(bm.pose.height_m),
+                    bm.pose.heading_deg
+                );
                 ui.horizontal(|ui| {
-                    let tip = format!(
-                        "{}\n{} · Alt {} · Hdg {:.1}°",
-                        bm.name,
-                        format::format_lat_lon(bm.pose.lat_deg, bm.pose.lon_deg),
-                        format::format_distance_m(bm.pose.height_m),
-                        bm.pose.heading_deg
-                    );
-                    let row_btn = ui
-                        .allocate_ui_with_layout(
-                            egui::vec2(row_w, 22.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_size(egui::vec2(row_w, 22.0));
-                                ui.set_max_size(egui::vec2(row_w, 22.0));
-                                ui.add_sized(
-                                    [row_w, 22.0],
-                                    egui::Button::new(egui::RichText::new(&bm.name).small())
-                                        .truncate(),
-                                )
-                                .on_hover_text(tip)
-                            },
-                        )
-                        .inner;
-                    if row_btn.clicked() {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(egui::vec2(row_w, 32.0), egui::Sense::click());
+                    if ui.is_rect_visible(row_rect) {
+                        let fill = if row_resp.hovered() {
+                            theme::SURFACE_HOVER
+                        } else {
+                            theme::ELEVATED_CARD_BG
+                        };
+                        let stroke = if row_resp.hovered() {
+                            theme::HAIRLINE_BORDER_STRONG
+                        } else {
+                            theme::HAIRLINE_BORDER
+                        };
+                        ui.painter().rect_filled(row_rect, 4.0, fill);
+                        ui.painter().rect_stroke(
+                            row_rect,
+                            4.0,
+                            egui::Stroke::new(1.0, stroke),
+                            egui::StrokeKind::Inside,
+                        );
+                        let inner_rect = row_rect.shrink2(egui::vec2(6.0, 2.0));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_rect)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child.set_clip_rect(inner_rect);
+                        child.spacing_mut().item_spacing.y = 1.0;
+                        child.add(
+                            egui::Label::new(
+                                egui::RichText::new(&bm.name)
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                        child.add(
+                            egui::Label::new(
+                                egui::RichText::new(&subtitle)
+                                    .font(egui::FontId::proportional(10.0))
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
+                    let row_resp = row_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip);
+                    if row_resp.clicked() {
+                        state.confirm_delete_bookmark = None;
                         actions.push(TopBarAction::GoToBookmark(bm.clone()));
                         close_now = true;
                     }
-                    if compact_button(ui, "×")
-                        .on_hover_text("Delete bookmark")
-                        .clicked()
-                    {
-                        actions.push(TopBarAction::DeleteBookmark(idx));
+                    if confirming_delete {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Delete?")
+                                        .small()
+                                        .color(WARN_TEXT_COLOR),
+                                )
+                                .corner_radius(theme::RADIUS_CONTROL),
+                            )
+                            .on_hover_text("Click again to delete this bookmark")
+                            .clicked()
+                        {
+                            state.confirm_delete_bookmark = None;
+                            actions.push(TopBarAction::DeleteBookmark(idx));
+                        }
+                        if compact_button(ui, "No")
+                            .on_hover_text("Keep bookmark")
+                            .clicked()
+                        {
+                            state.confirm_delete_bookmark = None;
+                        }
+                    } else {
+                        if compact_button(ui, "✎")
+                            .on_hover_text("Rename bookmark")
+                            .clicked()
+                        {
+                            state.confirm_delete_bookmark = None;
+                            state.renaming_bookmark = Some((idx, bm.name.clone()));
+                            state.focus_rename_next = true;
+                        }
+                        if compact_button(ui, "×")
+                            .on_hover_text("Delete bookmark")
+                            .clicked()
+                        {
+                            state.renaming_bookmark = None;
+                            state.focus_rename_next = false;
+                            state.confirm_delete_bookmark = Some(idx);
+                        }
                     }
                 });
+                ui.add_space(2.0);
             }
             if close_now {
                 ui.close();
@@ -370,9 +530,20 @@ fn show_bookmarks_button_and_popover(
         }
     });
 
+    let still_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if !still_open {
+        state.renaming_bookmark = None;
+        state.confirm_delete_bookmark = None;
+        state.focus_rename_next = false;
+    }
+
     #[cfg(test)]
     {
-        state.last_bookmarks_popup_rect = popup_resp.map(|r| r.response.rect);
+        state.last_bookmarks_popup_rect = if still_open {
+            popup_resp.map(|r| r.response.rect)
+        } else {
+            None
+        };
     }
     #[cfg(not(test))]
     let _ = popup_resp;

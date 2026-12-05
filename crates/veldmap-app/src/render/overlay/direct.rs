@@ -9,7 +9,7 @@ use veldmap_core::tile::PixelFormat;
 
 use crate::gpu_tiles::GpuTile;
 use crate::terrain::{
-    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
+    ReliefBlendMode, ReliefMode, clamp_elev_range_m, clamp_slope_max_deg, clamp_sun_altitude_deg,
     clamp_sun_azimuth_deg, clamp_z_factor,
 };
 
@@ -143,6 +143,8 @@ pub(super) struct PreparedReliefParams {
     pub(super) relief_mode: u32,
     pub(super) blend_mode: u32,
     pub(super) invert_colormap: u32,
+    pub(super) elev_min_m: f32,
+    pub(super) elev_inv_range: f32,
 }
 
 impl PreparedReliefParams {
@@ -152,6 +154,8 @@ impl PreparedReliefParams {
         } else {
             ReliefBlendMode::Normal
         };
+        let (elev_lo, elev_hi) = clamp_elev_range_m(r.elev_min_m, r.elev_max_m);
+        let (elev_min_m, elev_inv_range) = safe_inv_range(elev_lo, elev_hi);
         Self {
             sun_azimuth_rad: clamp_sun_azimuth_deg(r.sun_azimuth_deg).to_radians(),
             sun_altitude_rad: clamp_sun_altitude_deg(r.sun_altitude_deg).to_radians(),
@@ -160,6 +164,8 @@ impl PreparedReliefParams {
             relief_mode: ReliefShaderMode::from_mode(r.mode).as_u32(),
             blend_mode: ReliefBlendShaderMode::from_blend(effective_blend).as_u32(),
             invert_colormap: u32::from(r.invert_colormap),
+            elev_min_m,
+            elev_inv_range,
         }
     }
 }
@@ -202,8 +208,8 @@ pub(super) fn push_relief_patch_uniforms(
             blend_mode: params.blend_mode,
             carrier_level: u32::from(patch.carrier_level),
             invert_colormap: params.invert_colormap,
-            _pad0: 0,
-            _pad1: 0,
+            elev_min_m: params.elev_min_m,
+            elev_inv_range: params.elev_inv_range,
         },
     )
 }

@@ -64,6 +64,7 @@ pub struct DrawTile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DrawVectorId {
     Layer(u64),
+    MeasurementCasing,
     Measurement,
     StacAoi,
     StacFootprints,

@@ -24,6 +24,8 @@ pub(crate) enum ReliefEdit {
     ZFactor(f32),
     SlopeMaxDeg(f32),
     Colormap { colormap: ColormapId, invert: bool },
+    ElevRangeM { min_m: f32, max_m: f32 },
+    ElevColormap { colormap: ColormapId, invert: bool },
 }
 
 /// Kind-specific infallible edits for `SingleRaster` overlay layers.

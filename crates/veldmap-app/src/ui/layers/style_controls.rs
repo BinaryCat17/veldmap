@@ -10,8 +10,10 @@ use crate::layers::{
     ScientificSummary, SingleRasterEdit, SingleRasterSummary, StretchPreset, TrackKind,
 };
 use crate::terrain::{
-    MAX_SLOPE_MAX_DEG, MAX_Z_FACTOR, MIN_SLOPE_MAX_DEG, MIN_Z_FACTOR, ReliefBlendMode, ReliefMode,
+    MAX_ELEV_M, MAX_SLOPE_MAX_DEG, MAX_Z_FACTOR, MIN_ELEV_M, MIN_SLOPE_MAX_DEG, MIN_Z_FACTOR,
+    ReliefBlendMode, ReliefMode,
 };
+use crate::ui::theme;
 use crate::ui::widgets::{DragCommit, track_drag_commit, track_response_drag_commit};
 
 use super::LayerUiAction;
@@ -261,8 +263,9 @@ fn show_relief_slider(
 }
 
 /// Terrain relief parameters (`Hillshade` sun/blend, `Slope` max/ramp, `Aspect`
-/// legend) **without** a duplicate `Relief` mode dropdown — used when the
-/// owning layer card already shows `Hillshade | Slope | Aspect` segmented pills.
+/// legend, `Elevation` min/max/ramp) **without** a duplicate `Relief` mode
+/// dropdown — used when the owning layer card already shows
+/// `Hillshade | Slope | Aspect | Elev` segmented pills.
 pub(in crate::ui) fn show_relief_controls_body(
     ui: &mut egui::Ui,
     layer_id: LayerId,
@@ -372,6 +375,81 @@ pub(in crate::ui) fn show_relief_controls_body(
             ui.weak(
                 egui::RichText::new("Compass: 0° N · 90° E · 180° S · 270° W · Flat = gray")
                     .small(),
+            );
+        }
+        ReliefMode::Elevation => {
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Min elev",
+                    salt: "relief_elev_min",
+                    value: relief.elev_min_m,
+                    range: MIN_ELEV_M..=(relief.elev_max_m - 10.0).max(MIN_ELEV_M),
+                    logarithmic: false,
+                    decimals: 0,
+                    suffix: " m",
+                },
+                actions,
+                |min_m| ReliefEdit::ElevRangeM {
+                    min_m,
+                    max_m: relief.elev_max_m.max(min_m + 10.0),
+                },
+                &wrap_edit,
+            );
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Max elev",
+                    salt: "relief_elev_max",
+                    value: relief.elev_max_m,
+                    range: (relief.elev_min_m + 10.0).min(MAX_ELEV_M)..=MAX_ELEV_M,
+                    logarithmic: false,
+                    decimals: 0,
+                    suffix: " m",
+                },
+                actions,
+                |max_m| ReliefEdit::ElevRangeM {
+                    min_m: relief.elev_min_m.min(max_m - 10.0),
+                    max_m,
+                },
+                &wrap_edit,
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    egui::RichText::new("Range")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                for (lbl, lo, hi) in [
+                    ("0–1.5 km", 0.0_f32, 1_500.0_f32),
+                    ("0–4.5 km", 0.0, 4_500.0),
+                    ("0–8.8 km", 0.0, 8_850.0),
+                ] {
+                    if ui.small_button(lbl).clicked() {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer_id,
+                            wrap_edit(ReliefEdit::ElevRangeM {
+                                min_m: lo,
+                                max_m: hi,
+                            }),
+                        ));
+                    }
+                }
+            });
+            show_colormap_picker(
+                ui,
+                ("relief_elev_colormap", layer_id),
+                relief.elev_colormap,
+                relief.elev_invert_colormap,
+                |colormap, invert| {
+                    actions.push(LayerUiAction::edit_raster(
+                        layer_id,
+                        wrap_edit(ReliefEdit::ElevColormap { colormap, invert }),
+                    ));
+                },
             );
         }
     }

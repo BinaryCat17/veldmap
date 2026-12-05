@@ -196,6 +196,51 @@ pub(crate) fn format_scalar(v: f64) -> String {
     }
 }
 
+fn format_int_with_commas(value: i64) -> String {
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format a colorbar tick value cleanly using unit-aware precision so degree
+/// ticks display as `0°`, `22.5°`, `45°` and elevation ticks display as `0 m`,
+/// `2,250 m`, `4,500 m` while unitless indices preserve [`format_scalar`].
+pub(crate) fn format_colorbar_tick(v: f64, units: Option<&str>) -> String {
+    if !v.is_finite() {
+        return "—".to_owned();
+    }
+    let clean = if v.abs() < 1e-9 { 0.0 } else { v };
+    match units {
+        Some("°") => {
+            let rounded = clean.round();
+            if (clean - rounded).abs() < 0.05 {
+                format!("{}°", rounded as i64)
+            } else {
+                format!("{clean:.1}°")
+            }
+        }
+        Some("m") => {
+            let rounded = clean.round();
+            if (clean - rounded).abs() < 0.05 {
+                format!("{} m", format_int_with_commas(rounded as i64))
+            } else {
+                format!("{clean:.1} m")
+            }
+        }
+        _ => format_scalar(clean),
+    }
+}
+
 fn format_bytes_with_units(bytes: u64, kib: &str, mib: &str, gib: &str) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -234,6 +279,47 @@ pub(crate) fn format_area_m2(area_m2: f64) -> String {
         format!("{:.3} ha", area_m2 / 10_000.0)
     } else {
         format!("{area_m2:.1} m²")
+    }
+}
+
+const METRES_PER_FOOT: f64 = 0.3048;
+const FEET_PER_MILE: f64 = 5_280.0;
+const SQ_METRES_PER_SQ_FOOT: f64 = METRES_PER_FOOT * METRES_PER_FOOT;
+const SQ_METRES_PER_ACRE: f64 = 4_046.856_422_4;
+const SQ_METRES_PER_SQ_MILE: f64 = 2_589_988.110_336;
+
+/// Format a ground distance cleanly in imperial units (`ft` or `mi`).
+pub(crate) fn format_distance_imperial(metres: f64) -> String {
+    if !metres.is_finite() || metres <= 0.0 {
+        return "0 ft".to_owned();
+    }
+    let feet = metres / METRES_PER_FOOT;
+    if feet >= FEET_PER_MILE {
+        let miles = feet / FEET_PER_MILE;
+        if miles >= 100.0 {
+            format!("{miles:.0} mi")
+        } else if miles >= 10.0 {
+            format!("{miles:.1} mi")
+        } else {
+            format!("{miles:.2} mi")
+        }
+    } else if feet >= 100.0 {
+        format!("{feet:.0} ft")
+    } else {
+        format!("{feet:.1} ft")
+    }
+}
+
+/// Format an area cleanly in imperial units (`ft²`, `ac`, or `mi²`).
+pub(crate) fn format_area_imperial(area_m2: f64) -> String {
+    if !area_m2.is_finite() || area_m2 <= 0.0 {
+        "0 ft²".to_owned()
+    } else if area_m2 >= SQ_METRES_PER_SQ_MILE {
+        format!("{:.3} mi²", area_m2 / SQ_METRES_PER_SQ_MILE)
+    } else if area_m2 >= SQ_METRES_PER_ACRE * 0.1 {
+        format!("{:.2} ac", area_m2 / SQ_METRES_PER_ACRE)
+    } else {
+        format!("{:.1} ft²", area_m2 / SQ_METRES_PER_SQ_FOOT)
     }
 }
 
@@ -359,6 +445,28 @@ mod tests {
         assert_eq!(format_mgrs_compact(f64::NAN, 0.0), "—");
         assert!(format_mgrs_copy(-85.0, 10.0).starts_with("UPS S ("));
         assert_eq!(format_mgrs_copy(f64::NAN, 0.0), "—");
+
+        // Colorbar ticks: clean degree and elevation metre formatting without trailing zeros.
+        assert_eq!(format_colorbar_tick(0.0, Some("°")), "0°");
+        assert_eq!(format_colorbar_tick(22.5, Some("°")), "22.5°");
+        assert_eq!(format_colorbar_tick(45.0, Some("°")), "45°");
+        assert_eq!(format_colorbar_tick(0.0, Some("m")), "0 m");
+        assert_eq!(format_colorbar_tick(2_250.0, Some("m")), "2,250 m");
+        assert_eq!(format_colorbar_tick(4_500.0, Some("m")), "4,500 m");
+        assert_eq!(format_colorbar_tick(-150.0, Some("m")), "-150 m");
+        assert_eq!(format_colorbar_tick(-0.2, None), "-0.200");
+        assert_eq!(format_colorbar_tick(f64::NAN, Some("°")), "—");
+
+        // Imperial distance & area formatters for Measure tool.
+        assert_eq!(format_distance_imperial(0.0), "0 ft");
+        assert_eq!(format_distance_imperial(10.0), "32.8 ft");
+        assert_eq!(format_distance_imperial(500.0), "1640 ft");
+        assert_eq!(format_distance_imperial(1_609.344), "1.00 mi");
+        assert_eq!(format_distance_imperial(25_000.0), "15.5 mi");
+        assert_eq!(format_area_imperial(0.0), "0 ft²");
+        assert_eq!(format_area_imperial(100.0), "1076.4 ft²");
+        assert_eq!(format_area_imperial(4_046.856_422_4), "1.00 ac");
+        assert_eq!(format_area_imperial(5_179_976.220_672), "2.000 mi²");
     }
 
     #[test]

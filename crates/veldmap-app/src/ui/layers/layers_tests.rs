@@ -1071,3 +1071,236 @@ fn vector_layer_card_pluralizes_singular_and_plural_feature_counts() {
         "multi-feature vector card must format plural '2 features'"
     );
 }
+
+#[test]
+fn cop_dem_card_honest_drape_badge_elevation_pill_and_tile_progress() {
+    use crate::layers::{DemMosaicEdit, OverlayEdit, ReliefEdit};
+    use crate::terrain::{ReliefBlendMode, ReliefMode};
+
+    let dem_id = LayerId::from_raw_for_test(42);
+    let mut dem = sample_cop_dem_layer(dem_id);
+    if let LayerSummaryKind::DemMosaic(ref mut dm) = dem.kind {
+        dm.visible_geocells = 16;
+        dm.visible_open_geocells = 12;
+        dm.visible_ocean_geocells = 0;
+        dm.loading_geocells = 4;
+    }
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+    let mut state = LayersPanelState::default();
+
+    // 1. Hillshade + Multiply -> shows "Draped on top", real progress "Loading 12/16 tiles…",
+    //    and all 4 relief pills within <= 280 pt card width.
+    let drape_frame = harness.run_two_frames(|ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
+                show_graticule: false,
+                layer_summaries: std::slice::from_ref(&dem),
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
+                state: &mut state,
+            },
+        )
+    });
+    assert!(drape_frame.value.1.width() <= 280.0);
+    assert!(output_contains_text(
+        &drape_frame.output.shapes,
+        "Draped on top"
+    ));
+    assert!(output_contains_text(
+        &drape_frame.output.shapes,
+        "Loading 12/16 tiles…"
+    ));
+    assert!(output_contains_text(&drape_frame.output.shapes, "Elev"));
+
+    // Clicking "Elev" emits ReliefEdit::Mode(ReliefMode::Elevation).
+    let elev_act = harness.click_text("Elev", |ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
+                show_graticule: false,
+                layer_summaries: std::slice::from_ref(&dem),
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
+                state: &mut state,
+            },
+        )
+        .0
+        .actions
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a,
+                LayerUiAction::EditRaster {
+                    edit: OverlayEdit::DemMosaic(DemMosaicEdit::Relief(ReliefEdit::Mode(
+                        ReliefMode::Elevation
+                    ))),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(elev_act.is_some());
+
+    // 2. Opaque modes (Slope, Elevation, Hillshade Normal) MUST hide "Draped on top"
+    //    and show normal reorder arrows instead!
+    for (mode, blend) in [
+        (ReliefMode::Slope, ReliefBlendMode::Multiply),
+        (ReliefMode::Elevation, ReliefBlendMode::Multiply),
+        (ReliefMode::Hillshade, ReliefBlendMode::Normal),
+    ] {
+        let mut opaque_dem = dem.clone();
+        if let LayerSummaryKind::DemMosaic(ref mut dm) = opaque_dem.kind {
+            dm.relief.mode = mode;
+            dm.relief.blend_mode = blend;
+        }
+        assert!(!opaque_dem.is_terrain_drape());
+        let frame = harness.run_two_frames(|ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: false,
+                    layer_summaries: std::slice::from_ref(&opaque_dem),
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    timeline_zoom_cta_layer: None,
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(
+            !output_contains_text(&frame.output.shapes, "Draped on top"),
+            "opaque ({mode:?}, {blend:?}) must NOT display 'Draped on top' badge"
+        );
+    }
+}
+
+#[test]
+fn relief_four_mode_segmented_control_fits_inside_240pt_left_layers_card_without_clipping() {
+    use crate::layers::{DemMosaicEdit, OverlayEdit, ReliefEdit};
+    use crate::terrain::ReliefMode;
+
+    fn find_clipped_text(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<(egui::Rect, egui::Rect)> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|c| visit(c, needle)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|cs| visit(&cs.shape, needle).map(|text_rect| (text_rect, cs.clip_rect)))
+    }
+
+    // Viewport width 880 pt yields exact 240 pt floating Left Layers card (`880 * 0.27 = 237.6 -> max 240.0`).
+    let narrow_vp = egui::vec2(880.0, 700.0);
+    let mut harness = HeadlessUiHarness::new(narrow_vp);
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, narrow_vp);
+    let dem = sample_cop_dem_layer(LayerId::from_raw_for_test(77));
+    let mut state = LayersPanelState::default();
+
+    let settled = harness.run_two_frames(|ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
+                show_graticule: false,
+                layer_summaries: std::slice::from_ref(&dem),
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
+                state: &mut state,
+            },
+        )
+    });
+    let panel_rect = settled.value.1;
+    assert!(
+        (panel_rect.width() - 240.0).abs() <= 2.0,
+        "expected ~240 pt narrow Left Layers card, got {:.1} pt ({panel_rect:?})",
+        panel_rect.width()
+    );
+
+    let mut prev_right = panel_rect.left();
+    for label in ["Hillshade", "Slope", "Aspect", "Elev"] {
+        let (text_rect, clip_rect) = find_clipped_text(&settled.output.shapes, label)
+            .unwrap_or_else(|| panic!("expected relief button '{label}' inside 240 pt card"));
+        assert!(
+            text_rect.left() >= prev_right - 0.5,
+            "relief button '{label}' ({text_rect:?}) overlapped previous segment (prev_right={prev_right})"
+        );
+        assert!(
+            text_rect.right() <= panel_rect.right() - 8.0,
+            "relief button '{label}' ({text_rect:?}) overflowed 240 pt card right edge ({panel_rect:?})"
+        );
+        assert!(
+            text_rect.left() >= clip_rect.left() - 0.5
+                && text_rect.right() <= clip_rect.right() + 0.5,
+            "relief button '{label}' ({text_rect:?}) was horizontally clipped by {clip_rect:?}"
+        );
+        prev_right = text_rect.right();
+    }
+
+    // Clicking "Elev" at 240 pt width remains interactive and emits ReliefMode::Elevation.
+    let elev_act = harness.click_text("Elev", |ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::BundledBlueMarble,
+                custom_xyz_configured: false,
+                show_graticule: false,
+                layer_summaries: std::slice::from_ref(&dem),
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                timeline_zoom_cta_layer: None,
+                state: &mut state,
+            },
+        )
+        .0
+        .actions
+        .into_iter()
+        .find(|a| {
+            matches!(
+                a,
+                LayerUiAction::EditRaster {
+                    edit: OverlayEdit::DemMosaic(DemMosaicEdit::Relief(ReliefEdit::Mode(
+                        ReliefMode::Elevation
+                    ))),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(elev_act.is_some());
+}

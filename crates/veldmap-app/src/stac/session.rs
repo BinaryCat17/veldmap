@@ -23,16 +23,16 @@ use super::{StacItemView, StacViewSnapshot};
 
 /// Default visual styles (sRGB RGB + linear alpha) for STAC overlays on globe.
 const STAC_FOOTPRINT_STYLE: VectorOverlayStyle = VectorOverlayStyle {
-    fill_color: [0.22, 0.62, 0.96, 0.08],
-    line_color: [0.35, 0.78, 1.0, 0.85],
-    stroke_width_px: 1.8,
+    fill_color: [0.22, 0.62, 0.96, 0.04],
+    line_color: [0.35, 0.78, 1.0, 0.50],
+    stroke_width_px: 1.4,
     hatch_spacing_px: 0.0,
 };
 const STAC_HIGHLIGHT_STYLE: VectorOverlayStyle = VectorOverlayStyle {
-    fill_color: [1.0, 0.72, 0.14, 0.24],
-    line_color: [1.0, 0.86, 0.24, 0.98],
-    stroke_width_px: 3.0,
-    hatch_spacing_px: 10.0,
+    fill_color: [1.0, 0.72, 0.14, 0.14],
+    line_color: [1.0, 0.86, 0.24, 0.92],
+    stroke_width_px: 2.5,
+    hatch_spacing_px: 12.0,
 };
 
 struct SearchDoneMsg {

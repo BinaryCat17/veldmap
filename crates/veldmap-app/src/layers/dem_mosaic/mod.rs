@@ -1,5 +1,5 @@
 //! Global COP-DEM GLO-30 virtual mosaic (`DemMosaicLayer`) state machine:
-//! bounded open-geocell LRU (`<= 16`) via [`AsyncSlotCache`], full-planet
+//! bounded open-geocell LRU (`<= 40`, [`MAX_OPEN_GEOCELLS`]) via [`AsyncSlotCache`], full-planet
 //! `180×360` (`8 KiB`) runtime `404` ocean negative bitset, off-screen stream
 //! deactivation, and single-logical-pyramid VRAM appetite accounting.
 
@@ -13,7 +13,7 @@ use veldmap_core::tile::{SourceId, StreamKey};
 
 use crate::clamp_opacity;
 use crate::render::ScratchDemand;
-use crate::terrain::ReliefBlendMode;
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::asset::{LayerStream, RasterAsset};
 use super::manager::ReliefEdit;
@@ -22,9 +22,12 @@ use super::scene_content::SceneContent;
 use super::slot_cache::AsyncSlotCache;
 use super::style::ReliefStyle;
 
+#[cfg(test)]
+pub(crate) use geocell::visible_geocells_for_camera;
 pub(crate) use geocell::{
-    GeocellBitset, GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP, VisibleGeocellQuery,
-    visible_geocells_for_camera,
+    DemMosaicLodTier, GeocellBitset, GeocellCoord, MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP,
+    MAX_DEM_MOSAIC_REGIONAL_MPP, REGIONAL_OVERVIEW_MIN_LEVEL, VisibleGeocellQuery,
+    visible_geocells_for_camera_with_hysteresis,
 };
 #[cfg(test)]
 pub(crate) use types::DEFAULT_COP_DEM_GLO30_BASE_URL;
@@ -35,8 +38,10 @@ pub(crate) use types::{
     DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, sanitize_dem_mosaic_base_url,
 };
 
-/// Maximum concurrently open `1°×1°` remote DEM geocells per mosaic layer.
-pub(crate) const MAX_OPEN_GEOCELLS: usize = 16;
+/// Maximum concurrently open `1°×1°` remote DEM geocells per mosaic layer
+/// (sized to accommodate the 36-geocell regional overview tier + hysteresis
+/// up to 40 without LRU thrashing).
+pub(crate) const MAX_OPEN_GEOCELLS: usize = 40;
 
 /// Maximum simultaneous in-flight geocell HTTP opens per mosaic layer.
 pub(crate) const MAX_IN_FLIGHT_GEOCELL_OPENS: usize = 4;
@@ -56,7 +61,9 @@ pub(in crate::layers) struct DemMosaicSyncSnapshot {
     pub(in crate::layers) failed_geocells: usize,
     pub(in crate::layers) first_failed_coord: Option<GeocellCoord>,
     pub(in crate::layers) visible_geocells: usize,
-    pub(in crate::layers) too_coarse: bool,
+    pub(in crate::layers) visible_open_geocells: usize,
+    pub(in crate::layers) visible_ocean_geocells: usize,
+    pub(in crate::layers) lod_tier: DemMosaicLodTier,
     pub(in crate::layers) active_stream_count: usize,
 }
 
@@ -72,7 +79,7 @@ pub(in crate::layers) struct DemMosaicLayerData {
     negative_ocean: GeocellBitset,
     visible_geocells: Vec<GeocellCoord>,
     deactivated_streams: Vec<StreamKey>,
-    too_coarse: bool,
+    lod_tier: DemMosaicLodTier,
     observed_tile_bytes: usize,
 }
 
@@ -102,7 +109,7 @@ impl DemMosaicLayerData {
             negative_ocean: GeocellBitset::new(),
             visible_geocells: Vec::new(),
             deactivated_streams: Vec::new(),
-            too_coarse: true,
+            lod_tier: DemMosaicLodTier::TooCoarse,
             observed_tile_bytes: DEFAULT_MOSAIC_LOGICAL_TILE_BYTES,
         }
     }
@@ -123,8 +130,14 @@ impl DemMosaicLayerData {
         &self.style
     }
 
+    /// Return `true` ONLY when this DEM mosaic is actively configured as a
+    /// translucent `Hillshade + Multiply` terrain drape (pinned above optical
+    /// layers). Opaque modes (`Slope`, `Aspect`, `Elevation`, or `Hillshade`
+    /// with `Normal` blend) participate in normal stack z-order.
     pub(in crate::layers) const fn is_terrain_drape(&self) -> bool {
         self.terrain_drape
+            && matches!(self.style.mode(), ReliefMode::Hillshade)
+            && matches!(self.style.blend_mode(), ReliefBlendMode::Multiply)
     }
 
     pub(in crate::layers) fn apply_relief_edit(&mut self, edit: ReliefEdit) -> bool {
@@ -171,7 +184,7 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn visible_open_assets(&self) -> Vec<&RasterAsset> {
-        if self.too_coarse {
+        if self.too_coarse() {
             return Vec::new();
         }
         self.visible_geocells
@@ -195,17 +208,31 @@ impl DemMosaicLayerData {
         &self.visible_geocells
     }
 
+    pub(in crate::layers) const fn lod_tier(&self) -> DemMosaicLodTier {
+        self.lod_tier
+    }
+
     pub(in crate::layers) const fn too_coarse(&self) -> bool {
-        self.too_coarse
+        matches!(self.lod_tier, DemMosaicLodTier::TooCoarse)
     }
 
     pub(in crate::layers) fn visible_open_count(&self) -> usize {
-        if self.too_coarse {
+        if self.too_coarse() {
             return 0;
         }
         self.visible_geocells
             .iter()
             .filter(|c| self.slots.is_ready(c))
+            .count()
+    }
+
+    pub(in crate::layers) fn visible_ocean_count(&self) -> usize {
+        if self.too_coarse() {
+            return 0;
+        }
+        self.visible_geocells
+            .iter()
+            .filter(|c| self.negative_ocean.contains(c))
             .count()
     }
 
@@ -216,7 +243,7 @@ impl DemMosaicLayerData {
     pub(in crate::layers) fn update_visible_geocells(&mut self, query: VisibleGeocellQuery) {
         match query {
             VisibleGeocellQuery::TooCoarse => {
-                self.too_coarse = true;
+                self.lod_tier = DemMosaicLodTier::TooCoarse;
                 self.visible_geocells.clear();
                 for (&coord, content) in self.slots.ready_iter_mut() {
                     if self.was_visible.remove(&coord)
@@ -227,8 +254,8 @@ impl DemMosaicLayerData {
                     content.clear_wanted();
                 }
             }
-            VisibleGeocellQuery::Geocells(coords) => {
-                self.too_coarse = false;
+            VisibleGeocellQuery::Geocells { coords, tier } => {
+                self.lod_tier = tier;
                 self.visible_geocells = coords;
                 let visible_set: HashSet<GeocellCoord> =
                     self.visible_geocells.iter().copied().collect();
@@ -263,7 +290,7 @@ impl DemMosaicLayerData {
         parent_cancel: &CancelToken,
         mut alloc_seq: impl FnMut() -> u64,
     ) -> Vec<PendingGeocellLoad> {
-        let keep: HashSet<GeocellCoord> = if self.too_coarse {
+        let keep: HashSet<GeocellCoord> = if self.too_coarse() {
             HashSet::new()
         } else {
             self.visible_geocells.iter().copied().collect()
@@ -274,7 +301,7 @@ impl DemMosaicLayerData {
         // retries cleanly without requiring a manual click.
         self.slots.clear_failed_except(&keep);
 
-        if self.too_coarse {
+        if self.too_coarse() {
             return Vec::new();
         }
 
@@ -324,7 +351,7 @@ impl DemMosaicLayerData {
             DemMosaicGeocellComplete::Opened(asset) => {
                 let content = SceneContent::Single(asset);
                 content.record_seen_into(&mut self.slots);
-                let visible_set: HashSet<GeocellCoord> = if self.too_coarse {
+                let visible_set: HashSet<GeocellCoord> = if self.too_coarse() {
                     HashSet::new()
                 } else {
                     self.visible_geocells.iter().copied().collect()
@@ -383,7 +410,7 @@ impl DemMosaicLayerData {
 
     /// Active streams belonging to currently visible open geocells.
     pub(in crate::layers) fn active_streams(&self) -> Vec<&LayerStream> {
-        if self.too_coarse {
+        if self.too_coarse() {
             return Vec::new();
         }
         self.visible_geocells
@@ -465,7 +492,9 @@ impl DemMosaicLayerData {
             failed_geocells: self.slots.failed_count(),
             first_failed_coord: self.slots.first_failed_entry().map(|(c, _)| *c),
             visible_geocells: self.visible_geocells.len(),
-            too_coarse: self.too_coarse,
+            visible_open_geocells: self.visible_open_count(),
+            visible_ocean_geocells: self.visible_ocean_count(),
+            lod_tier: self.lod_tier,
             active_stream_count: self.active_stream_count(),
         }
     }
@@ -494,7 +523,10 @@ impl DemMosaicLayerData {
             failed_geocells: self.slots.failed_count(),
             last_error,
             visible_geocells: self.visible_geocells.len(),
-            too_coarse: self.too_coarse,
+            visible_open_geocells: self.visible_open_count(),
+            visible_ocean_geocells: self.visible_ocean_count(),
+            regional_overview: matches!(self.lod_tier, DemMosaicLodTier::RegionalOverview),
+            too_coarse: self.too_coarse(),
             max_open_geocells: MAX_OPEN_GEOCELLS,
         }
     }

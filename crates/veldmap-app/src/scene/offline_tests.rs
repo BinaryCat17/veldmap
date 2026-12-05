@@ -299,7 +299,7 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
     let mut stats_ready = false;
     while Instant::now() < stats_deadline {
         let _ = scene.poll_io_events();
-        let _ = scene.snapshot_for_frame(camera, 320, 240, 1.0, false);
+        let _ = scene.snapshot_for_frame(camera, 320, 240, 1.0, false, false);
         let ready = scene.overlays().layer_summaries().into_iter().any(|s| {
             s.id == layer_id
                 && matches!(
@@ -756,7 +756,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
 
     // --- Phase A: Hard Offline Mode blocks ALL outgoing HTTP ---
     let over_cog_camera = Camera::at(47.5, 10.5, 120_000.0);
-    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false, false);
     assert!(
         scene
             .mutate_stac(|s| s.begin_search(&stac_req, &stac_settings))
@@ -851,7 +851,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     // HTTP requests and must NOT spin re-admitting!
     for _ in 0..5 {
         let _ = scene.poll_io_events();
-        let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+        let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false, false);
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
@@ -882,7 +882,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     //     HTTP across tiles, STAC, cold Click-to-Inspect, and geocoding ---
     assert_eq!(scene.set_offline_mode(true), Ok(true));
     assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
-    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false, false);
     assert!(
         scene
             .mutate_stac(|s| s.begin_search(&stac_req, &stac_settings))
@@ -1088,7 +1088,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     let mut resumed_tiles = false;
     while Instant::now() < resume_deadline {
         let _ = scene.poll_io_events();
-        let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+        let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false, false);
         if tile_hits.load(Ordering::Acquire) > 0 {
             resumed_tiles = true;
         }
@@ -1292,7 +1292,7 @@ fn warm_restart_catalog_mosaic_opens_and_renders_offline_with_zero_http() {
         let mut warmed = false;
         while Instant::now() < deadline {
             let _ = scene.poll_io_events();
-            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false, false);
             let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
                 s.id == layer_id
                     && matches!(
@@ -1378,7 +1378,7 @@ fn warm_restart_catalog_mosaic_opens_and_renders_offline_with_zero_http() {
         let mut rendered_offline = false;
         while Instant::now() < deadline {
             let _ = scene.poll_io_events();
-            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false, false);
             let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
                 s.id == layer_id
                     && matches!(
@@ -1570,7 +1570,7 @@ fn warm_restart_catalog_mosaic_opens_and_renders_air_gapped_with_no_net_context(
         let mut warmed = false;
         while Instant::now() < deadline {
             let _ = scene.poll_io_events();
-            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false, false);
             let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
                 s.id == layer_id
                     && matches!(
@@ -1651,7 +1651,7 @@ fn warm_restart_catalog_mosaic_opens_and_renders_air_gapped_with_no_net_context(
         let mut rendered_airgap = false;
         while Instant::now() < deadline {
             let _ = scene.poll_io_events();
-            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false, false);
             let ticks_and_scene_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
                 s.id == layer_id
                     && matches!(
@@ -1687,7 +1687,7 @@ fn warm_restart_catalog_mosaic_opens_and_renders_air_gapped_with_no_net_context(
         let _ = scene.set_scene_clock_date(uncached_date);
         for _ in 0..5 {
             let _ = scene.poll_io_events();
-            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false, false);
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(http_hits.load(Ordering::SeqCst), hits_after_online);

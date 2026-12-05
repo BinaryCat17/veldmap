@@ -600,6 +600,16 @@ impl AppSession {
         }
     }
 
+    /// Rename the bookmark at `index`, ignoring empty whitespace-only names.
+    pub(crate) fn rename_bookmark(&mut self, index: usize, name: String) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty()
+            && let Some(bm) = self.workspace.bookmarks.get_mut(index)
+        {
+            bm.name = trimmed.to_owned();
+        }
+    }
+
     /// Load `session.json` from `paths` (backing up corrupt files to `.corrupt`).
     pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
         let mut loaded: Self = read_json_or_default_with_backup(&paths.session_path());

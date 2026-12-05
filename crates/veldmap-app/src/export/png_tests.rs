@@ -5,12 +5,12 @@ use crate::colormap::{ColorbarInfo, ColormapId};
 use super::super::font::DejaVuRasterizer;
 use super::super::png_types::{
     CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
-    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportSwipeDivider,
-    ExportVectorLabel, MAX_EXPORT_VECTOR_LABELS, PendingPngExport,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportScaleFactor,
+    ExportSwipeDivider, ExportVectorLabel, MAX_EXPORT_VECTOR_LABELS, PendingPngExport,
 };
 use super::{
     INK_PRIMARY, SHEET_BG, composite_cartographic_export, composite_cartographic_overlays,
-    plan_template_layout, validate_png_canvas_bounds,
+    plan_template_layout, preflight_png_export_bounds, validate_png_canvas_bounds,
 };
 
 fn sample_colorbar() -> ColorbarInfo {
@@ -110,6 +110,7 @@ fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png
     let unicode_caption = "2026-11-27 · ΔNDVI µm² α café Поле";
     let opts = CartographicExportOptions {
         layout: ExportMapLayout::ViewportOverlay,
+        scale_factor: ExportScaleFactor::Screen1x,
         include_scale_bar: true,
         include_north_arrow: true,
         include_colorbar: true,
@@ -213,6 +214,7 @@ fn printable_template_layout_has_zero_overlapping_cards_and_blits_map_1to1() {
     let pending = PendingPngExport {
         options: CartographicExportOptions {
             layout: ExportMapLayout::PrintableTemplate,
+            scale_factor: ExportScaleFactor::Screen1x,
             include_scale_bar: true,
             include_north_arrow: true,
             include_colorbar: true,
@@ -367,6 +369,7 @@ fn printable_template_gates_provenance_on_include_caption_and_keeps_tiny_viewpor
     let pending = PendingPngExport {
         options: CartographicExportOptions {
             layout: ExportMapLayout::PrintableTemplate,
+            scale_factor: ExportScaleFactor::Screen1x,
             include_scale_bar: true,
             include_north_arrow: true,
             include_colorbar: false,
@@ -421,6 +424,7 @@ fn bare_spec(layout: ExportMapLayout) -> CartographicOverlaySpec {
     CartographicOverlaySpec::from_options(
         &CartographicExportOptions {
             layout,
+            scale_factor: ExportScaleFactor::Screen1x,
             include_scale_bar: false,
             include_north_arrow: false,
             include_colorbar: false,
@@ -617,4 +621,214 @@ fn swipe_divider_places_line_at_snap_split_x_with_side_badges_and_no_drag_handle
             composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &edge_spec)
                 .expect("edge split_t composite succeeds");
     }
+}
+
+#[test]
+fn print_2x_scale_factor_doubles_viewport_dimensions_and_encodes_valid_png() {
+    let w = 240u32;
+    let h = 160u32;
+    let opts = CartographicExportOptions {
+        layout: ExportMapLayout::ViewportOverlay,
+        scale_factor: ExportScaleFactor::Print2x,
+        include_scale_bar: true,
+        include_north_arrow: true,
+        include_colorbar: false,
+        include_kpi_table: false,
+        include_crs_badge: false,
+        include_caption: true,
+        caption_text: "2x Print Test".to_owned(),
+    };
+    let spec = CartographicOverlaySpec::from_options(&opts, 1.0, 10.0, 0.0, None);
+    let (out_w, out_h, out_rgba) =
+        composite_cartographic_export(w, h, solid_rgba(w, h, [30, 50, 70, 255]), &spec)
+            .expect("2x viewport export");
+    assert_eq!((out_w, out_h), (w * 2, h * 2));
+    let png = veldmap_raster::encode_png_rgba8(out_w, out_h, &out_rgba).expect("encode 2x png");
+    assert!(veldmap_raster::has_png_magic(&png));
+}
+
+fn longest_horizontal_ink_run(
+    rgba: &[u8],
+    width: u32,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+) -> i32 {
+    let mut best = 0i32;
+    for y in ys {
+        let mut run = 0i32;
+        for x in xs.clone() {
+            if pixel_at(rgba, width, x, y) == INK_PRIMARY {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn print_2x_scale_bar_stays_exact_at_hidpi_ppp_2_5_and_3_0() {
+    let w = 960u32;
+    let h = 640u32;
+    let m_per_pt = 12.5_f64;
+    let bg = [18, 28, 42, 255];
+
+    for ppp in [2.5_f32, 3.0_f32] {
+        // 1. ViewportOverlay: measure exact painted horizontal bar width at 2×.
+        let vp_opts = CartographicExportOptions {
+            layout: ExportMapLayout::ViewportOverlay,
+            scale_factor: ExportScaleFactor::Print2x,
+            include_scale_bar: true,
+            include_north_arrow: false,
+            include_colorbar: false,
+            include_kpi_table: false,
+            include_crs_badge: false,
+            include_caption: false,
+            caption_text: String::new(),
+        };
+        let vp_spec = CartographicOverlaySpec::from_options(&vp_opts, ppp, m_per_pt, 0.0, None);
+        let (out_w, out_h, out_rgba) =
+            composite_cartographic_export(w, h, solid_rgba(w, h, bg), &vp_spec)
+                .expect("2x viewport overlay export");
+        assert_eq!((out_w, out_h), (w * 2, h * 2));
+
+        let vp_w_pt = (w as f32) / ppp;
+        let max_vp_bar_pt = (vp_w_pt * 0.35).clamp(48.0, 160.0);
+        let (_vp_label, vp_bar_pt) = crate::format::compute_scale_bar(m_per_pt, max_vp_bar_pt);
+        let expected_vp_bar_px = (vp_bar_pt * (ppp * 2.0)).round().max(8.0) as i32;
+        let painted_vp_bar_px =
+            longest_horizontal_ink_run(&out_rgba, out_w, 0..(out_w / 2), (out_h / 2)..out_h);
+        assert_eq!(
+            painted_vp_bar_px, expected_vp_bar_px,
+            "ViewportOverlay Print2x scale bar width must be exact at ppp={ppp}"
+        );
+
+        // 2. PrintableTemplate: verify both layout plan and rendered bar width at 2×.
+        let tpl_opts = CartographicExportOptions {
+            layout: ExportMapLayout::PrintableTemplate,
+            scale_factor: ExportScaleFactor::Print2x,
+            include_scale_bar: true,
+            include_north_arrow: false,
+            include_colorbar: false,
+            include_kpi_table: false,
+            include_crs_badge: false,
+            include_caption: false,
+            caption_text: String::new(),
+        };
+        let tpl_spec = CartographicOverlaySpec::from_options(&tpl_opts, ppp, m_per_pt, 0.0, None);
+        let mut scaled_tpl_spec = tpl_spec.clone();
+        scaled_tpl_spec.pixels_per_point = ppp * 2.0;
+        let plan_2x =
+            plan_template_layout(w * 2, h * 2, &scaled_tpl_spec).expect("2x template plan");
+        let max_tpl_bar_pt = (vp_w_pt * 0.35).clamp(48.0, 180.0);
+        let (tpl_label, tpl_bar_pt) = crate::format::compute_scale_bar(m_per_pt, max_tpl_bar_pt);
+        let expected_tpl_bar_px = (tpl_bar_pt * (ppp * 2.0)).round().max(8.0) as i32;
+        assert_eq!(
+            plan_2x.scale_bar_label,
+            Some((tpl_label, expected_tpl_bar_px)),
+            "PrintableTemplate Print2x plan scale bar width must be exact at ppp={ppp}"
+        );
+
+        let (tpl_w, tpl_h, tpl_rgba) =
+            composite_cartographic_export(w, h, solid_rgba(w, h, bg), &tpl_spec)
+                .expect("2x printable template export");
+        assert_eq!((tpl_w, tpl_h), (plan_2x.out_width, plan_2x.out_height));
+        let sb_rect = plan_2x.scale_bar_rect.expect("scale bar rect");
+        let painted_tpl_bar_px = longest_horizontal_ink_run(
+            &tpl_rgba,
+            tpl_w,
+            (sb_rect.x as u32)..((sb_rect.x + sb_rect.w) as u32),
+            (sb_rect.y as u32)..((sb_rect.y + sb_rect.h) as u32),
+        );
+        assert_eq!(
+            painted_tpl_bar_px, expected_tpl_bar_px,
+            "PrintableTemplate Print2x rendered scale bar must match ground metres at ppp={ppp}"
+        );
+    }
+
+    // Extreme hypothetical ppp = 5.0 under Print2x (raw_ppp = 10.0 > cap 8.0):
+    // proportional m_per_pt scaling keeps rendered pixel bar width exact to ground metres!
+    let mut extreme_spec = CartographicOverlaySpec::from_options(
+        &CartographicExportOptions {
+            layout: ExportMapLayout::PrintableTemplate,
+            scale_factor: ExportScaleFactor::Print2x,
+            include_scale_bar: true,
+            include_north_arrow: false,
+            include_colorbar: false,
+            include_kpi_table: false,
+            include_crs_badge: false,
+            include_caption: false,
+            caption_text: String::new(),
+        },
+        5.0,
+        10.0,
+        0.0,
+        None,
+    );
+    extreme_spec.pixels_per_point = 10.0; // raw 2x ppp exceeding cap 8.0
+    let extreme_plan =
+        plan_template_layout(2000, 1200, &extreme_spec).expect("extreme ppp template plan");
+    let (label, bar_px) = extreme_plan.scale_bar_label.expect("extreme ppp scale bar");
+    // Ground metres per pixel = m_per_pt / raw_ppp = 10.0 / 10.0 = 1.0 m/px.
+    let metres = label
+        .strip_suffix(" km")
+        .map(|s| s.parse::<f64>().expect("km") * 1000.0)
+        .or_else(|| {
+            label
+                .strip_suffix(" m")
+                .map(|s| s.parse::<f64>().expect("m"))
+        })
+        .expect("metric label");
+    let expected_px = (metres / 1.0).round() as i32;
+    assert_eq!(
+        bar_px, expected_px,
+        "clamped extreme ppp must preserve exact ground metres per pixel"
+    );
+}
+
+#[test]
+fn print_2x_preflight_rejects_oversized_viewport_and_printable_template_over_64_mipx() {
+    // 4500×3200 at Print2x = 9000×6400 (57.6 MiPx) fits ViewportOverlay,
+    // while adding PrintableTemplate margins + header + footer + KPI sidebar pushes > 64 MiPx.
+    let vp = (4500u32, 3200u32);
+    let vp_2x = CartographicExportOptions {
+        layout: ExportMapLayout::ViewportOverlay,
+        scale_factor: ExportScaleFactor::Print2x,
+        ..CartographicExportOptions::default()
+    };
+    let ok_vp = preflight_png_export_bounds(vp, 2.0, &vp_2x, true, true, true)
+        .expect("57.6 MiPx ViewportOverlay Print2x should pass");
+    assert_eq!((ok_vp.out_width, ok_vp.out_height), (9000, 6400));
+
+    let tpl_2x = CartographicExportOptions {
+        layout: ExportMapLayout::PrintableTemplate,
+        scale_factor: ExportScaleFactor::Print2x,
+        caption_text: "High-Res Map".to_owned(),
+        ..CartographicExportOptions::default()
+    };
+    let err_tpl = preflight_png_export_bounds(vp, 2.0, &tpl_2x, true, true, true)
+        .expect_err("Print2x + PrintableTemplate exceeding 64 MiPx must be rejected pre-flight");
+    assert!(
+        err_tpl.contains("MiPx") || err_tpl.contains("256 MiB"),
+        "expected memory-limit message, got: {err_tpl}"
+    );
+
+    // Same viewport in 1× Screen + PrintableTemplate fits easily.
+    let tpl_1x = CartographicExportOptions {
+        scale_factor: ExportScaleFactor::Screen1x,
+        ..tpl_2x
+    };
+    let ok_1x = preflight_png_export_bounds(vp, 2.0, &tpl_1x, true, true, true)
+        .expect("1x Screen PrintableTemplate must pass");
+    assert!(ok_1x.out_width > vp.0 && ok_1x.out_height > vp.1);
+
+    // Side length > MAX_PNG_ENCODE_SIDE (16,384) rejected pre-flight under Print2x.
+    let err_side = preflight_png_export_bounds((9000, 1000), 1.0, &vp_2x, false, false, false)
+        .expect_err("18,000 px side must be rejected pre-flight");
+    assert!(
+        err_side.contains("16384"),
+        "expected side-cap message, got: {err_side}"
+    );
 }

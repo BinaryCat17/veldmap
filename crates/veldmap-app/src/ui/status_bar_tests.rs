@@ -113,6 +113,8 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
         );
 
         // Click "Online ▴" to open unified network popover, then click Metered toggle.
+        // Popover MUST stay open after toggling Metered so the user sees the mode switch
+        // and can immediately toggle Offline without reopening!
         let _ = harness.click_text("Online ▴", |ui| {
             show_status_bar(ui, make_inputs(false, false, false, None))
         });
@@ -124,14 +126,18 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
             Some(StatusBarAction::SetAutoStreamPaused(true))
         );
 
-        // Reopen unified network popover and click Offline toggle -> emits SetOfflineMode(true).
-        let _ = harness.click_text("Online ▴", |ui| {
-            show_status_bar(ui, make_inputs(false, false, false, None))
-        });
+        // Popover stays open -> click Offline toggle directly without reopening!
         let offline_act = harness.click_text("Offline Mode (Cache only)", |ui| {
-            show_status_bar(ui, make_inputs(false, false, false, None))
+            show_status_bar(ui, make_inputs(false, false, true, None))
         });
         assert_eq!(offline_act, Some(StatusBarAction::SetOfflineMode(true)));
+        let still_open = harness.run_frame(Vec::new(), |ui| {
+            show_status_bar(ui, make_inputs(true, false, true, None))
+        });
+        assert!(
+            output_contains_text(&still_open.output.shapes, "Offline Mode (Cache only)"),
+            "Network popover must remain open after toggling Offline Mode"
+        );
 
         // Click "© Credits" popover and verify basemap attribution text is visible.
         let _ = harness.click_text("© Credits", |ui| {

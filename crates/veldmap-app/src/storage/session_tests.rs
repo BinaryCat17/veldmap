@@ -232,6 +232,7 @@ fn sparse_layer_style_discriminates_by_track_and_omits_opposite_track_fields() {
             slope_max_deg: Some(60.0),
             colormap: Some(ColormapId::Terrain),
             invert_colormap: true,
+            ..ReliefStyleSpec::default()
         })),
         ..LayerStyleSpec::default()
     };
@@ -533,6 +534,7 @@ fn dem_mosaic_entry_persists_tagged_kind_and_sanitizes_custom_url() {
             slope_max_deg: Some(50.0),
             colormap: Some(crate::colormap::ColormapId::Turbo),
             invert_colormap: false,
+            ..ReliefStyleSpec::default()
         },
         terrain_drape: true,
     });

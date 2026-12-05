@@ -5,15 +5,42 @@
 use std::collections::HashSet;
 
 use veldmap_core::geo::{Ball, Camera, CullFrustum, WGS84};
-use veldmap_core::glam::DVec3;
+use veldmap_core::glam::{DMat4, DVec3, DVec4};
 
-/// Coarse-zoom geocell cutoff: stop opening new `1°×1°` geocells when the
-/// visible viewport covers more than this many geocells.
+/// Detailed-tier visible geocell cap: full-resolution pyramid selection stays
+/// active up to this many visible `1°×1°` geocells.
 pub(crate) const MAX_VISIBLE_GEOCELLS: usize = 16;
 
-/// Coarse-zoom ground resolution cutoff (`m/px`) above which new `1°×1°`
-/// COP-DEM geocell opens pause until the user zooms in.
+/// Detailed-tier ground resolution threshold (`m/px`) above which COP-DEM
+/// steps down to the coarse regional overview tier (`level >= 3`).
 pub(crate) const MAX_DEM_MOSAIC_LOAD_MPP: f64 = 650.0;
+
+/// Detailed-tier exit hysteresis ground resolution threshold (`m/px`) when
+/// already streaming in `Detailed` tier so zooming around 650 m/px never flickers.
+pub(crate) const MAX_DEM_MOSAIC_DETAILED_EXIT_MPP: f64 = 715.0;
+
+/// Detailed-tier exit hysteresis geocell cap (`<= 18` geocells) when already
+/// streaming in `Detailed` tier.
+pub(crate) const MAX_DEM_MOSAIC_DETAILED_EXIT_GEOCELLS: usize = 18;
+
+/// Regional overview tier entry threshold (`m/px`): keeps mountain ranges and
+/// terrain relief crisp at regional (~500 km) altitudes using coarse overviews.
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_MPP: f64 = 1_500.0;
+
+/// Regional overview tier hysteresis exit threshold (`m/px`) when already
+/// actively streaming so zooming right around 1,500 m/px never flickers.
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP: f64 = 1_650.0;
+
+/// Regional overview tier entry geocell cap (`<= 36` geocells).
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_GEOCELLS: usize = 36;
+
+/// Regional overview tier hysteresis exit geocell cap (`<= 40` geocells) when
+/// already actively streaming.
+pub(crate) const MAX_DEM_MOSAIC_REGIONAL_EXIT_GEOCELLS: usize = 40;
+
+/// Minimum pyramid level enforced during `RegionalOverview` streaming so
+/// regional views fetch only tiny coarse COG overviews (`level >= 3`).
+pub(crate) const REGIONAL_OVERVIEW_MIN_LEVEL: u8 = 3;
 
 /// Deterministic `1°×1°` geographic geocell addressed by its southwest integer
 /// degree corner `(lat_deg ∈ -90..=89, lon_deg ∈ -180..=179)`.
@@ -115,6 +142,85 @@ impl GeocellCoord {
         let centre = (low + high) * 0.5;
         let radius = pts.iter().map(|&p| centre.distance(p)).fold(0.0, f64::max) + 500.0;
         Ball { centre, radius }
+    }
+
+    /// Tight viewport intersection test for a `1°×1°` geocell: unconditionally
+    /// admits the geocell containing `(center_lat, center_lon)`, rejects cells
+    /// whose projected 3×3 surface grid plus antimeridian-safe clamped closest
+    /// point to `(center_lat, center_lon)` lies completely outside `[-1, 1]^2`
+    /// NDC (avoiding the ~70 km conservative sphere overshoot of
+    /// [`Self::bounding_ball`] that otherwise pulls an entire off-screen border
+    /// ring of geocells), while falling back conservatively to
+    /// `frustum.admits(&self.bounding_ball())` whenever any sample falls near
+    /// or behind the camera plane.
+    pub(crate) fn intersects_viewport(
+        self,
+        vp: &DMat4,
+        eye: DVec3,
+        frustum: &CullFrustum,
+        center_lat: f64,
+        center_lon: f64,
+    ) -> bool {
+        let (s, w, n, e) = self.bounds_deg();
+        let mlat = 0.5 * (s + n);
+        let mlon = 0.5 * (w + e);
+        let has_finite_center = center_lat.is_finite() && center_lon.is_finite();
+        let dlon_from_mid = if has_finite_center {
+            (center_lon - mlon + 540.0).rem_euclid(360.0) - 180.0
+        } else {
+            0.0
+        };
+        if has_finite_center && center_lat >= s && center_lat <= n && dlon_from_mid.abs() <= 0.5 {
+            return true;
+        }
+        if !frustum.admits(&self.bounding_ball()) {
+            return false;
+        }
+        let closest_sample = if has_finite_center {
+            (
+                center_lat.clamp(s, n),
+                mlon + dlon_from_mid.clamp(-0.5, 0.5),
+            )
+        } else {
+            (mlat, mlon)
+        };
+        let samples = [
+            (s, w),
+            (s, mlon),
+            (s, e),
+            (mlat, w),
+            (mlat, mlon),
+            (mlat, e),
+            (n, w),
+            (n, mlon),
+            (n, e),
+            closest_sample,
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut any_front = false;
+        for (lat, lon) in samples {
+            let (p, normal) = WGS84.surface_ecef_and_normal(lat, lon);
+            let rel = p - eye;
+            if normal.dot(-rel) > 0.0 {
+                any_front = true;
+            }
+            let clip = *vp * DVec4::new(rel.x, rel.y, rel.z, 1.0);
+            if !clip.w.is_finite() || clip.w <= 1e-3 {
+                // Straddles near plane (very close zoom) -> trust frustum ball.
+                return true;
+            }
+            let inv_w = 1.0 / clip.w;
+            let nx = clip.x * inv_w;
+            let ny = clip.y * inv_w;
+            min_x = min_x.min(nx);
+            max_x = max_x.max(nx);
+            min_y = min_y.min(ny);
+            max_y = max_y.max(ny);
+        }
+        any_front && max_x >= -1.0 && min_x <= 1.0 && max_y >= -1.0 && min_y <= 1.0
     }
 
     /// Deterministic AWS Open Data COP-DEM GLO-30 COG URL for this geocell.
@@ -303,19 +409,38 @@ impl GeocellBitset {
     }
 }
 
+/// Active streaming detail tier resolved for the current camera frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DemMosaicLodTier {
+    /// Full-resolution 30 m streaming (`<= 650 m/px` and `<= 16` geocells,
+    /// with exit hysteresis up to `715 m/px` / `18` geocells).
+    Detailed,
+    /// Coarse overview-only regional tier (`650..=1,500 m/px` or `17..=36`
+    /// geocells, with exit hysteresis up to `1,650 m/px` / `40` geocells),
+    /// clamping pyramid selection to `level >= 3`.
+    RegionalOverview,
+    /// Zoomed out past the regional cutoff; pause streaming and hide colorbar.
+    #[default]
+    TooCoarse,
+}
+
 /// Result of resolving visible `1°×1°` geocells for the current camera frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VisibleGeocellQuery {
-    /// Camera is zoomed out past the coarse-zoom cutoff (`viewport_mpp` or
+    /// Camera is zoomed out past the regional cutoff (`viewport_mpp` or
     /// visible geocell count exceeds budget); pause new opens until zoomed in.
     TooCoarse,
-    /// Deterministic list of visible geocells sorted closest-to-camera-center first.
-    Geocells(Vec<GeocellCoord>),
+    /// Deterministic list of visible geocells sorted closest-to-camera-center
+    /// first, tagged with the active detail tier (`Detailed` vs `RegionalOverview`).
+    Geocells {
+        coords: Vec<GeocellCoord>,
+        tier: DemMosaicLodTier,
+    },
 }
 
-/// Resolve all `1°×1°` geocells visible in the current camera frustum,
-/// enforcing [`MAX_DEM_MOSAIC_LOAD_MPP`] and [`MAX_VISIBLE_GEOCELLS`] cutoffs
-/// and sorting closest-to-center first.
+/// Resolve all `1°×1°` geocells visible in the current camera frustum using
+/// cold entry thresholds (`prev_tier = DemMosaicLodTier::TooCoarse`).
+#[cfg(test)]
 pub(crate) fn visible_geocells_for_camera(
     camera: &Camera,
     frustum: &CullFrustum,
@@ -323,7 +448,44 @@ pub(crate) fn visible_geocells_for_camera(
     width_px: u32,
     height_px: u32,
 ) -> VisibleGeocellQuery {
-    if !viewport_mpp.is_finite() || viewport_mpp > MAX_DEM_MOSAIC_LOAD_MPP {
+    visible_geocells_for_camera_with_hysteresis(
+        camera,
+        frustum,
+        viewport_mpp,
+        width_px,
+        height_px,
+        DemMosaicLodTier::TooCoarse,
+    )
+}
+
+/// Resolve all `1°×1°` geocells visible in the current camera frustum with
+/// two-band hysteresis driven by `prev_tier`:
+/// - `Detailed -> RegionalOverview` exit extends from `650 m/px` / `16`
+///   geocells to `715 m/px` / `18` geocells;
+/// - active -> `TooCoarse` exit extends from `1,500 m/px` / `36` geocells to
+///   `1,650 m/px` / `40` geocells.
+///
+/// Results are sorted closest-to-center first.
+pub(crate) fn visible_geocells_for_camera_with_hysteresis(
+    camera: &Camera,
+    frustum: &CullFrustum,
+    viewport_mpp: f64,
+    width_px: u32,
+    height_px: u32,
+    prev_tier: DemMosaicLodTier,
+) -> VisibleGeocellQuery {
+    let was_active = !matches!(prev_tier, DemMosaicLodTier::TooCoarse);
+    let max_mpp = if was_active {
+        MAX_DEM_MOSAIC_REGIONAL_EXIT_MPP
+    } else {
+        MAX_DEM_MOSAIC_REGIONAL_MPP
+    };
+    let max_cells = if was_active {
+        MAX_DEM_MOSAIC_REGIONAL_EXIT_GEOCELLS
+    } else {
+        MAX_DEM_MOSAIC_REGIONAL_GEOCELLS
+    };
+    if !viewport_mpp.is_finite() || viewport_mpp > max_mpp {
         return VisibleGeocellQuery::TooCoarse;
     }
     let aspect = f64::from(width_px.max(1)) / f64::from(height_px.max(1));
@@ -337,6 +499,10 @@ pub(crate) fn visible_geocells_for_camera(
     let mut min_dlon = 0.0_f64;
     let mut max_dlon = 0.0_f64;
     let mut missed_any = false;
+    let mut probe_hits = HashSet::new();
+    if let Some(center_cell) = GeocellCoord::from_lat_lon(center_lat, center_lon) {
+        probe_hits.insert(center_cell);
+    }
 
     const STEPS: u32 = 4;
     for gy in 0..=STEPS {
@@ -349,6 +515,9 @@ pub(crate) fn visible_geocells_for_camera(
                 let dlon = (lon - center_lon + 540.0).rem_euclid(360.0) - 180.0;
                 min_dlon = min_dlon.min(dlon);
                 max_dlon = max_dlon.max(dlon);
+                if let Some(cell) = GeocellCoord::from_lat_lon(lat, lon) {
+                    probe_hits.insert(cell);
+                }
             } else {
                 missed_any = true;
             }
@@ -358,12 +527,13 @@ pub(crate) fn visible_geocells_for_camera(
         return VisibleGeocellQuery::TooCoarse;
     }
 
-    // Pad slightly so geocell edges between 5×5 probe rays are never missed.
-    let pad = 0.15;
+    // Small sagitta margin (~2.2 km, >8x geodesic chord bow across 5×5 edge
+    // probes) without needlessly pulling extra off-screen degree rows/cols.
+    let pad = 0.02;
     let lat_lo = (min_lat - pad).clamp(-90.0, 90.0);
     let lat_hi = (max_lat + pad).clamp(-90.0, 90.0);
     let lon_span = (max_dlon - min_dlon) + 2.0 * pad;
-    if (lat_hi - lat_lo) > 8.0 || lon_span > 16.0 {
+    if (lat_hi - lat_lo) > 16.0 || lon_span > 32.0 {
         return VisibleGeocellQuery::TooCoarse;
     }
 
@@ -373,6 +543,8 @@ pub(crate) fn visible_geocells_for_camera(
     let lon_end = (center_lon + max_dlon + pad).floor() as i32;
     let wrap_lon_i = |v: i32| -> i16 { ((v + 180).rem_euclid(360) - 180) as i16 };
 
+    let vp = camera.view_projection(aspect);
+    let eye = camera.eye_ecef();
     let mut seen = HashSet::new();
     let mut visible = Vec::new();
     for lat_i in lat_min_i..=lat_max_i {
@@ -381,9 +553,12 @@ pub(crate) fn visible_geocells_for_camera(
                 lat_deg: lat_i as i16,
                 lon_deg: wrap_lon_i(lon_raw),
             };
-            if seen.insert(coord) && frustum.admits(&coord.bounding_ball()) {
+            if seen.insert(coord)
+                && (probe_hits.contains(&coord)
+                    || coord.intersects_viewport(&vp, eye, frustum, center_lat, center_lon))
+            {
                 visible.push(coord);
-                if visible.len() > MAX_VISIBLE_GEOCELLS {
+                if visible.len() > max_cells {
                     return VisibleGeocellQuery::TooCoarse;
                 }
             }
@@ -401,5 +576,22 @@ pub(crate) fn visible_geocells_for_camera(
         dist_sq(*a).total_cmp(&dist_sq(*b)).then_with(|| a.cmp(b))
     });
 
-    VisibleGeocellQuery::Geocells(visible)
+    let (detailed_mpp, detailed_cells) = if matches!(prev_tier, DemMosaicLodTier::Detailed) {
+        (
+            MAX_DEM_MOSAIC_DETAILED_EXIT_MPP,
+            MAX_DEM_MOSAIC_DETAILED_EXIT_GEOCELLS,
+        )
+    } else {
+        (MAX_DEM_MOSAIC_LOAD_MPP, MAX_VISIBLE_GEOCELLS)
+    };
+    let tier = if viewport_mpp <= detailed_mpp && visible.len() <= detailed_cells {
+        DemMosaicLodTier::Detailed
+    } else {
+        DemMosaicLodTier::RegionalOverview
+    };
+
+    VisibleGeocellQuery::Geocells {
+        coords: visible,
+        tier,
+    }
 }

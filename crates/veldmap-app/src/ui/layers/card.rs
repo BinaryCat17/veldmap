@@ -21,7 +21,7 @@ use crate::ui::theme;
 use crate::ui::tools::DataToolKind;
 use crate::ui::widgets::{
     compact_button, elevated_card_frame, icon_button_sized, paint_color_swatch,
-    paint_loading_shimmer, segmented_control, show_opacity_slider, small_mono,
+    paint_loading_shimmer, segmented_control_with_tooltips, show_opacity_slider, small_mono,
 };
 use crate::ui::{
     BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
@@ -46,10 +46,17 @@ use super::{EditPersist, LayerUiAction};
 const CARD_ICON_BTN_PT: f32 = 20.0;
 
 fn dem_mosaic_calm_status(dm: &DemMosaicSummary, tiles_in_flight: bool) -> (String, String, bool) {
+    let target_land = dm
+        .visible_geocells
+        .saturating_sub(dm.visible_ocean_geocells);
+    let loaded = dm.visible_open_geocells.min(target_land);
     let mut parts = vec![format!(
-        "{} visible · {}/{} open",
+        "{} visible ({loaded}/{target_land} land) · {}/{} open",
         dm.visible_geocells, dm.open_geocells, dm.max_open_geocells
     )];
+    if dm.regional_overview {
+        parts.push("regional overview".to_owned());
+    }
     if dm.loading_geocells > 0 {
         parts.push(format!("{} loading", dm.loading_geocells));
     }
@@ -60,7 +67,14 @@ fn dem_mosaic_calm_status(dm: &DemMosaicSummary, tiles_in_flight: bool) -> (Stri
     if dm.too_coarse {
         ("Zoom in to stream 30 m".to_owned(), telemetry, true)
     } else if dm.loading_geocells > 0 || tiles_in_flight {
-        ("Loading 30 m terrain…".to_owned(), telemetry, false)
+        let label = if target_land > 0 {
+            format!("Loading {loaded}/{target_land} tiles…")
+        } else {
+            "Loading 30 m terrain…".to_owned()
+        };
+        (label, telemetry, false)
+    } else if dm.regional_overview {
+        ("Ready · Regional overview".to_owned(), telemetry, false)
     } else {
         ("Ready · 30 m terrain".to_owned(), telemetry, false)
     }
@@ -318,10 +332,7 @@ fn show_raster_header_row(
     actions: &mut Vec<LayerUiAction>,
 ) {
     let id = layer.id;
-    let is_terrain_drape = matches!(
-        &layer.kind,
-        LayerSummaryKind::DemMosaic(dm) if dm.terrain_drape
-    );
+    let is_terrain_drape = layer.is_terrain_drape();
     let mut hover_tip = layer
         .remote_url
         .clone()
@@ -330,7 +341,7 @@ fn show_raster_header_row(
                 Some(s.path.display().to_string())
             }
             LayerSummaryKind::DemMosaic(dm) => Some(format!(
-                "{} ({})",
+                "{} (Global 30 m, {})",
                 dm.preset.default_title(),
                 dm.preset.vertical_label()
             )),
@@ -589,8 +600,10 @@ fn show_raster_status_and_inline_controls(
                 });
             }
 
-            let relief_options = ReliefMode::ALL.map(|m| (m, m.label()));
-            if let Some(next_mode) = segmented_control(ui, dm.relief.mode, &relief_options) {
+            let relief_options = ReliefMode::ALL.map(|m| (m, m.short_label(), Some(m.label())));
+            if let Some(next_mode) =
+                segmented_control_with_tooltips(ui, dm.relief.mode, &relief_options)
+            {
                 actions.push(LayerUiAction::edit_raster(
                     id,
                     OverlayEdit::DemMosaic(DemMosaicEdit::Relief(ReliefEdit::Mode(next_mode))),
@@ -629,14 +642,10 @@ fn show_raster_status_and_inline_controls(
             show_local_lens_selector(ui, id, single, actions);
             if let Some(ref relief) = single.relief
                 && single.local_lens.style.is_none()
-                && let Some(next_mode) = segmented_control(
+                && let Some(next_mode) = segmented_control_with_tooltips(
                     ui,
                     relief.mode,
-                    &[
-                        (ReliefMode::Hillshade, "Hillshade"),
-                        (ReliefMode::Slope, "Slope"),
-                        (ReliefMode::Aspect, "Aspect"),
-                    ],
+                    &ReliefMode::ALL.map(|m| (m, m.short_label(), Some(m.label()))),
                 )
             {
                 actions.push(LayerUiAction::edit_raster(
@@ -732,7 +741,7 @@ fn show_raster_style_section(
             } else if let Some(ref sci) = single.scientific {
                 show_scientific_controls(ui, id, sci, actions);
             } else if let Some(ref relief) = single.relief {
-                // Inline Hillshade | Slope | Aspect pills already shown on card -> zero duplicate Relief dropdown!
+                // Inline Hillshade | Slope | Aspect | Elev pills already shown on card -> zero duplicate Relief dropdown!
                 show_relief_controls_body(ui, id, relief, actions, |e| {
                     OverlayEdit::SingleRaster(SingleRasterEdit::Relief(e))
                 });

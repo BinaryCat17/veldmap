@@ -103,8 +103,8 @@ pub(in crate::render) struct WarpPatchSetRef<'a> {
 }
 
 /// Parameters for an analytical `R32Float` DEM/DSM terrain relief track
-/// (`Hillshade`, `Slope`, or `Aspect`) rendered over 56 B contravariant-tangent
-/// warp meshes.
+/// (`Hillshade`, `Slope`, `Aspect`, or `Elevation`) rendered over 56 B
+/// contravariant-tangent warp meshes.
 #[derive(Clone, Copy, Debug)]
 pub struct ReliefTrackParams {
     pub scale: f32,
@@ -115,6 +115,8 @@ pub struct ReliefTrackParams {
     pub sun_altitude_deg: f32,
     pub z_factor: f32,
     pub slope_max_deg: f32,
+    pub elev_min_m: f32,
+    pub elev_max_m: f32,
     pub colormap: ColormapId,
     pub invert_colormap: bool,
 }

@@ -6,6 +6,7 @@
 use veldmap_core::geo::GeoPoint;
 
 use crate::analytics::AnalyticsMode;
+use crate::export::GeoTiffExportBounds;
 use crate::layers::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, LayerId, LayerSummaryKind, OverlayEdit,
     TimelineCompareMode, TimelineEdit,
@@ -13,10 +14,13 @@ use crate::layers::{
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::scene::SceneState;
 use crate::stac::StacSession;
+use crate::ui::dialogs::export_geotiff::wgs84_bboxes_intersect;
 use crate::ui::dialogs::settings::SettingsTab;
 use crate::ui::inspector::InspectorTab;
 use crate::ui::tools::DataToolKind;
-use crate::vectors::{VectorEdit, VectorEditTool, VectorFormatKind, VectorLayerId, VectorManager};
+use crate::vectors::{
+    PolygonAoiOption, VectorEdit, VectorEditTool, VectorFormatKind, VectorLayerId, VectorManager,
+};
 
 use super::VeldmapApp;
 use super::swipe::SwipeState;
@@ -34,6 +38,46 @@ pub(super) enum ActiveTool {
     DrawStacBox,
     Measure,
     EditVector,
+}
+
+/// Pick a loaded polygon AOI that actually intersects both the current globe
+/// viewport (`viewport_bbox`) and `target_layer`'s spatial extent (producing a
+/// valid, error-free export preview). Returns `None` when every loaded AOI is
+/// off-screen or outside open scenes so `Export GeoTIFF` defaults cleanly to
+/// `Current Viewport` instead of opening straight into a red error.
+pub(super) fn resolve_in_view_geotiff_aoi(
+    scene: &SceneState,
+    target_layer: Option<LayerId>,
+    aois: &[PolygonAoiOption],
+    previous_aoi: Option<VectorLayerId>,
+    viewport_bbox: Option<[f64; 4]>,
+) -> Option<VectorLayerId> {
+    let aoi_qualifies = |aoi_id: VectorLayerId| -> bool {
+        if let Some(vp_bbox) = viewport_bbox {
+            let Some(aoi_bbox) = scene.vectors().layer_wgs84_bbox(aoi_id) else {
+                return false;
+            };
+            if !wgs84_bboxes_intersect(aoi_bbox, vp_bbox) {
+                return false;
+            }
+        }
+        if let Some(layer_id) = target_layer {
+            matches!(
+                scene.preview_geotiff_export(layer_id, GeoTiffExportBounds::ActiveAoi(aoi_id), None),
+                Ok(preview) if preview.can_export()
+            )
+        } else {
+            true
+        }
+    };
+
+    if let Some(prev) = previous_aoi
+        && aois.iter().any(|a| a.id == prev)
+        && aoi_qualifies(prev)
+    {
+        return Some(prev);
+    }
+    aois.iter().find(|a| aoi_qualifies(a.id)).map(|a| a.id)
 }
 
 /// Return `true` when `id` is a `CatalogMosaic` or `Timeline` currently in a
@@ -721,7 +765,10 @@ impl VeldmapApp {
 
     /// Open the Float32 GeoTIFF export modal, keeping an in-flight export
     /// progress view intact or pre-selecting `preferred_layer` (defaulting to
-    /// the topmost visible analytical optical/scalar raster over DEMs).
+    /// the topmost visible analytical optical/scalar raster over DEMs) and
+    /// selecting `ActiveAoi` ONLY when a loaded AOI actually intersects the
+    /// current viewport and target scene (otherwise defaulting cleanly to
+    /// `CurrentViewport`).
     pub(super) fn open_export_geotiff(&mut self, preferred_layer: Option<LayerId>) {
         if self.scene.geotiff_export().progress().is_some() {
             self.panels.export_geotiff.open = true;
@@ -734,10 +781,19 @@ impl VeldmapApp {
                     &summaries, &entries,
                 )
             });
+            let viewport_bbox = self.viewport.viewport_bbox(&self.camera);
+            let prev_aoi = self.panels.export_geotiff.selected_aoi;
+            let preferred_aoi = resolve_in_view_geotiff_aoi(
+                &self.scene,
+                target_layer,
+                &aois,
+                prev_aoi,
+                viewport_bbox,
+            );
             self.scene.clear_geotiff_export_outcome();
             self.panels
                 .export_geotiff
-                .open_for_layer(target_layer, &aois);
+                .open_for_layer(target_layer, &aois, preferred_aoi);
         }
     }
 
@@ -762,14 +818,13 @@ impl VeldmapApp {
     }
 
     /// Clear transient Cloud/STAC interaction modes (AOI drag, live drag
-    /// preview, hovered footprint highlight, and search footprint overlays)
-    /// whenever closing the STAC panel so orbit navigation and globe overlays
-    /// never stick.
+    /// preview, and hovered footprint highlight) whenever closing the STAC
+    /// panel while **preserving** fetched search results so switching to
+    /// Inspector and returning to STAC Search never wipes user results.
     pub(super) fn cleanup_stac_transient_modes(&mut self) {
         self.deactivate_draw_aoi();
         self.scene.mutate_stac(|s| {
             let _ = s.set_hovered(None);
-            let _ = s.clear_results();
         });
     }
 
@@ -1287,5 +1342,92 @@ mod tool_state_contract_tests {
         assert!(deactivated);
         assert!(!swipe.is_active());
         assert_eq!(h.scene.scene_clock().comparison(), None);
+    }
+
+    #[test]
+    fn stac_draw_layers_hide_when_panel_closed_and_results_persist_across_hover_cleanup() {
+        use veldmap_core::geo::Camera;
+
+        use crate::render::DrawVectorId;
+
+        let mut h = TestSceneHarness::new("tools-stac-overlay-gating");
+        h.scene.mutate_stac(|s| {
+            s.set_aoi_bbox([-6.0, 37.3, -5.9, 37.4], "Viewport".to_owned());
+        });
+        let cam = Camera::at(37.35, -5.95, 50_000.0);
+
+        // When STAC dialog is open (`show_stac_overlays == true`), StacAoi draw layer renders.
+        let snap_open = h.scene.snapshot_for_frame(cam, 640, 480, 1.0, false, true);
+        assert!(
+            snap_open
+                .vectors
+                .iter()
+                .any(|v| v.id == DrawVectorId::StacAoi),
+            "StacAoi must render while STAC panel is open"
+        );
+
+        // Closing STAC panel (`show_stac_overlays == false`) immediately hides StacAoi
+        // (and invalidates cached DrawSnapshot) without wiping STAC session AOI/results!
+        let snap_closed = h.scene.snapshot_for_frame(cam, 640, 480, 1.0, false, false);
+        assert!(
+            snap_closed.vectors.iter().all(|v| !matches!(
+                v.id,
+                DrawVectorId::StacAoi | DrawVectorId::StacFootprints | DrawVectorId::StacHighlight
+            )),
+            "STAC AOI and footprint overlays must NEVER render when STAC panel is closed"
+        );
+        assert!(
+            h.scene
+                .stac()
+                .view_snapshot(&crate::storage::settings::StacSettings::default())
+                .has_aoi,
+            "hiding STAC overlays on close must preserve STAC session state"
+        );
+    }
+
+    #[test]
+    fn export_geotiff_defaults_to_current_viewport_when_active_aoi_is_offscreen() {
+        use veldmap_core::geo::{GeoJsonGeometry, Polygon, Ring};
+
+        use crate::ui::dialogs::export_geotiff::{ExportBoundsChoice, ExportGeoTiffModalState};
+
+        let mut h = TestSceneHarness::new("tools-geotiff-offscreen-aoi");
+        // Seville AOI polygon around (37.38 N, -5.98 W).
+        let seville_poly = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+            points: vec![
+                GeoPoint::new(37.35, -6.00),
+                GeoPoint::new(37.35, -5.95),
+                GeoPoint::new(37.40, -5.95),
+                GeoPoint::new(37.40, -6.00),
+            ],
+        }));
+        let (seville_id, _, _) = h.scene.add_drawn_polygon_aoi(seville_poly);
+        let aois = h.scene.vectors().polygon_aoi_options();
+
+        // Viewing Mont Blanc (45.6..46.1 N, 6.5..7.2 E): Seville AOI is completely off-screen!
+        let mont_blanc_vp = Some([6.5, 45.6, 7.2, 46.1]);
+        let preferred_offscreen =
+            super::resolve_in_view_geotiff_aoi(&h.scene, None, &aois, None, mont_blanc_vp);
+        assert_eq!(
+            preferred_offscreen, None,
+            "off-screen Seville AOI must NOT be selected while viewing Mont Blanc"
+        );
+
+        let mut modal = ExportGeoTiffModalState::default();
+        modal.open_for_layer(None, &aois, preferred_offscreen);
+        assert_eq!(
+            modal.bounds_choice,
+            ExportBoundsChoice::CurrentViewport,
+            "Export GeoTIFF must default cleanly to Current Viewport when Active AOI is off-screen"
+        );
+
+        // Viewing Seville (37.2..37.6 N, -6.2..-5.8 E): Seville AOI IS in view -> selects ActiveAoi!
+        let seville_vp = Some([-6.2, 37.2, -5.8, 37.6]);
+        let preferred_in_view =
+            super::resolve_in_view_geotiff_aoi(&h.scene, None, &aois, None, seville_vp);
+        assert_eq!(preferred_in_view, Some(seville_id));
+        modal.open_for_layer(None, &aois, preferred_in_view);
+        assert_eq!(modal.bounds_choice, ExportBoundsChoice::ActiveAoi);
+        assert_eq!(modal.selected_aoi, Some(seville_id));
     }
 }

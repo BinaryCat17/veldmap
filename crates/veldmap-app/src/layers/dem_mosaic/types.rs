@@ -29,7 +29,7 @@ pub(crate) enum DemMosaicPreset {
 impl DemMosaicPreset {
     pub(crate) const fn default_title(self) -> &'static str {
         match self {
-            Self::CopDemGlo30 => "COP-DEM GLO-30 (Global 30 m)",
+            Self::CopDemGlo30 => "COP-DEM GLO-30",
         }
     }
 
@@ -115,6 +115,9 @@ pub(crate) struct DemMosaicSummary {
     /// `failed_geocells > 0`.
     pub(crate) last_error: Option<String>,
     pub(crate) visible_geocells: usize,
+    pub(crate) visible_open_geocells: usize,
+    pub(crate) visible_ocean_geocells: usize,
+    pub(crate) regional_overview: bool,
     pub(crate) too_coarse: bool,
     pub(crate) max_open_geocells: usize,
 }

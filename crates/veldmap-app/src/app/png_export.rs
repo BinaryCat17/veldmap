@@ -642,8 +642,13 @@ pub(super) fn build_default_export_caption_and_provenance(
             caption = format!("{} \u{00B7} {}", layer.name, bm.recipe_label);
             provenance = Some(format!("Band Math \u{00B7} {}", bm.formula_display));
         }
-        LayerSummaryKind::DemMosaic(_) => {
-            provenance = Some(layer.sample_info.clone());
+        LayerSummaryKind::DemMosaic(dm) => {
+            caption = format!("{} \u{00B7} {}", layer.name, dm.relief.mode.label());
+            provenance = Some(format!(
+                "{} \u{00B7} {}",
+                dm.relief.mode.label(),
+                layer.sample_info
+            ));
         }
     }
 

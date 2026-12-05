@@ -91,6 +91,10 @@ fn sample_dem_drape(id: u64, visible: bool) -> LayerSummary {
                 slope_max_deg: 45.0,
                 colormap: ColormapId::Inferno,
                 invert_colormap: false,
+                elev_min_m: 0.0,
+                elev_max_m: 4_500.0,
+                elev_colormap: ColormapId::Terrain,
+                elev_invert_colormap: false,
                 scale: 1.0,
                 offset: 0.0,
                 vertical_label: Some("m EGM2008".to_owned()),
@@ -98,11 +102,14 @@ fn sample_dem_drape(id: u64, visible: bool) -> LayerSummary {
             },
             terrain_drape: true,
             open_geocells: 1,
-            max_open_geocells: 16,
+            max_open_geocells: 40,
             loading_geocells: 0,
             failed_geocells: 0,
             ocean_geocells_cached: 0,
             visible_geocells: 1,
+            visible_open_geocells: 1,
+            visible_ocean_geocells: 0,
+            regional_overview: false,
             too_coarse: false,
             last_error: None,
         })),
@@ -618,6 +625,37 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
             .as_deref()
             .is_some_and(|p| p.starts_with("Local Raster")),
         "expected Local Raster provenance, got {local_prov:?}"
+    );
+
+    // Topmost *visible* layer wins (hidden layers are ignored), and opaque
+    // COP-DEM Elevation/Slope is NOT a Multiply drape so it supplies the title!
+    let mut hidden_s2 = sample_catalog_mosaic(
+        10,
+        false,
+        false,
+        SceneTemporalMode::SinglePass,
+        CatalogMosaicCompareMode::Single,
+        DiffSign::PostMinusPre,
+    );
+    hidden_s2.name = "Hidden Sentinel-2".to_owned();
+    let mut visible_elev = sample_dem_drape(11, true);
+    visible_elev.name = "COP-DEM GLO-30".to_owned();
+    if let LayerSummaryKind::DemMosaic(ref mut dm) = visible_elev.kind {
+        dm.relief.mode = ReliefMode::Elevation;
+    }
+    let (vis_cap, _) = build_default_export_caption_and_provenance(
+        &[visible_elev, hidden_s2],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        None,
+    );
+    assert!(
+        vis_cap.contains("COP-DEM GLO-30") && vis_cap.contains("Elevation"),
+        "topmost visible opaque COP-DEM Elevation must supply PNG title when Sentinel-2 above it is hidden, got {vis_cap}"
+    );
+    assert!(
+        !vis_cap.contains("Hidden Sentinel-2"),
+        "hidden layer must never supply PNG title: {vis_cap}"
     );
 }
 

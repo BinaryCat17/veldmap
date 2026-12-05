@@ -239,7 +239,7 @@ pub(super) fn record_dem_mosaic_scratch_passes<'a>(
     if rgba_views.is_empty() {
         return false;
     }
-    let palette_bg = if dm.relief.mode == ReliefMode::Slope {
+    let palette_bg = if matches!(dm.relief.mode, ReliefMode::Slope | ReliefMode::Elevation) {
         palettes
             .colormap_bind_group(dm.relief.colormap)
             .unwrap_or_else(|| palettes.dummy_bind_group())

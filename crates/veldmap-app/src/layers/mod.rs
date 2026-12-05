@@ -57,7 +57,8 @@ pub(crate) use cursor::{
     DiffEpochSample,
 };
 pub(crate) use dem_mosaic::{
-    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP,
+    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, GeocellCoord,
+    MAX_DEM_MOSAIC_REGIONAL_MPP,
 };
 pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec, LocalLensSummary};
 pub(crate) use manager::{

@@ -610,6 +610,28 @@ fn top_bar_omits_map_menu_shows_layers_visible_total_badge_and_bookmarks_popover
     let pop = harness.run_frame(Vec::new(), |ui| run(ui, &mut state, &bookmarks));
     assert!(output_contains_text(&pop.output.shapes, "CAMERA BOOKMARKS"));
     assert!(output_contains_text(&pop.output.shapes, "Matterhorn"));
+    // Compact coordinates + altitude subtitle appears underneath each saved Bookmark name.
+    assert!(
+        output_contains_text(&pop.output.shapes, "45.98° N, 7.66° E · 14.0 km"),
+        "Bookmark popover must render compact lat/lon · altitude subtitle"
+    );
+
+    // 2-step delete confirmation: clicking × shows "Delete?" without immediately deleting.
+    let first_del = harness.click_text("×", |ui| {
+        run(ui, &mut state, &bookmarks)
+            .into_iter()
+            .find(|a| matches!(a, TopBarAction::DeleteBookmark(_)))
+    });
+    assert!(
+        first_del.is_none(),
+        "first click on × must ask confirmation instead of deleting immediately"
+    );
+    let confirm_del = harness.click_text("Delete?", |ui| {
+        run(ui, &mut state, &bookmarks)
+            .into_iter()
+            .find(|a| matches!(a, TopBarAction::DeleteBookmark(_)))
+    });
+    assert!(matches!(confirm_del, Some(TopBarAction::DeleteBookmark(0))));
 
     let jump = harness.click_text("Matterhorn", |ui| {
         run(ui, &mut state, &bookmarks)
@@ -870,4 +892,201 @@ fn omnibar_dropdown_expands_cleanly_from_empty_frame1_to_five_rows_on_frame2() {
         output_contains_text(&frame2.output.shapes, "Roscommon"),
         "5th suggestion row must also be visible without premature vertical clipping"
     );
+}
+
+#[test]
+fn bookmark_inline_rename_autofocuses_escape_keeps_popover_open_and_close_clears_stale_state() {
+    let status = OnlineGeocodeStatus::Idle;
+    let empty: [OmnibarSuggestion; 0] = [];
+    let bookmarks = vec![CameraBookmark {
+        name: "Matterhorn".to_owned(),
+        pose: SavedCameraPose {
+            lat_deg: 45.9766,
+            lon_deg: 7.6585,
+            height_m: 14_000.0,
+            heading_deg: 0.0,
+        },
+    }];
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = TopBarState::default();
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    let run = |ui: &mut egui::Ui, state: &mut TopBarState| {
+        show_top_bar(
+            ui.ctx(),
+            vp_rect,
+            TopBarInputs {
+                adapter_label: "Test GPU",
+                visible_source_count: 1,
+                total_source_count: 1,
+                raster_layer_count: 1,
+                unavailable_layer_count: 0,
+                layers_open: false,
+                inspector_open: false,
+                settings_open: false,
+                help_open: false,
+                recent_files: &[],
+                bookmarks: &bookmarks,
+                omnibar: test_omnibar_inputs(&empty, false, false, &status, None),
+            },
+            state,
+        )
+        .0
+    };
+
+    let has_exact_text = |shapes: &[egui::epaint::ClippedShape], exact: &str| -> bool {
+        fn visit(shape: &egui::Shape, exact: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().trim() == exact,
+                egui::Shape::Vec(children) => children.iter().any(|c| visit(c, exact)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| visit(&cs.shape, exact))
+    };
+
+    // 1. Open Bookmarks popover via "★".
+    let _ = harness.run_two_frames(|ui| run(ui, &mut state));
+    let _ = harness.click_text("★", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let opened = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(
+        &opened.output.shapes,
+        "CAMERA BOOKMARKS"
+    ));
+    assert!(state.last_bookmarks_popup_rect.is_some());
+
+    // 2. Clicking "✎" mounts inline rename TextEdit and auto-focuses it so typed
+    //    text appends directly without clicking inside the TextEdit.
+    let _ = harness.click_text("✎", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    // Settle mount + focus grant across two frames, then type text directly.
+    let _ = harness.run_two_frames(|ui| run(ui, &mut state));
+    let typed = harness.run_frame(vec![egui::Event::Text(" Peak".to_owned())], |ui| {
+        run(ui, &mut state)
+    });
+    assert!(
+        output_contains_text(&typed.output.shapes, "Matterhorn Peak"),
+        "clicking ✎ must auto-focus the inline rename TextEdit so typing works immediately"
+    );
+    assert!(has_exact_text(&typed.output.shapes, "OK"));
+    assert!(!has_exact_text(&typed.output.shapes, "✎"));
+
+    // 3. Pressing Escape cancels ONLY the inline rename without closing the Bookmarks popover.
+    let esc_event = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let after_esc = harness.run_frame(vec![esc_event.clone()], |ui| run(ui, &mut state));
+    assert!(
+        !after_esc
+            .value
+            .iter()
+            .any(|a| matches!(a, TopBarAction::RenameBookmark(..))),
+        "Escape during rename must not emit RenameBookmark"
+    );
+    let settled_after_esc = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(
+        state.last_bookmarks_popup_rect.is_some()
+            && output_contains_text(&settled_after_esc.output.shapes, "CAMERA BOOKMARKS"),
+        "Escape during inline rename must keep the Bookmarks popover open"
+    );
+    assert!(
+        !has_exact_text(&settled_after_esc.output.shapes, "OK")
+            && !output_contains_text(&settled_after_esc.output.shapes, "Matterhorn Peak"),
+        "Escape must exit inline rename mode"
+    );
+    assert!(has_exact_text(&settled_after_esc.output.shapes, "✎"));
+
+    // 4. Pressing Escape while delete confirmation is armed cancels ONLY delete confirmation.
+    let _ = harness.click_text("×", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let armed = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(&armed.output.shapes, "Delete?"));
+    let _ = harness.run_frame(vec![esc_event.clone()], |ui| run(ui, &mut state));
+    let after_del_esc = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(
+        state.last_bookmarks_popup_rect.is_some()
+            && output_contains_text(&after_del_esc.output.shapes, "CAMERA BOOKMARKS"),
+        "Escape during delete confirm must keep the Bookmarks popover open"
+    );
+    assert!(!output_contains_text(
+        &after_del_esc.output.shapes,
+        "Delete?"
+    ));
+
+    // 5. Closing the popover while rename or delete confirmation is active clears stale state.
+    let _ = harness.click_text("✎", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let rename_open = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(has_exact_text(&rename_open.output.shapes, "OK"));
+    // Click outside the popover to dismiss it.
+    let _ = harness.click_at(egui::pos2(40.0, 400.0), |ui| run(ui, &mut state));
+    let closed = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(state.last_bookmarks_popup_rect.is_none());
+    assert!(!output_contains_text(
+        &closed.output.shapes,
+        "CAMERA BOOKMARKS"
+    ));
+
+    // Re-open via "★": inline rename must be cleared (no stale "OK" button).
+    let _ = harness.click_text("★", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let reopened = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(
+        &reopened.output.shapes,
+        "CAMERA BOOKMARKS"
+    ));
+    assert!(
+        !has_exact_text(&reopened.output.shapes, "OK")
+            && has_exact_text(&reopened.output.shapes, "✎"),
+        "closing bookmarks popover must clear stale inline rename state"
+    );
+
+    // Same stale-reset check for armed delete confirmation via outside click.
+    let _ = harness.click_text("×", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let del_armed = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(&del_armed.output.shapes, "Delete?"));
+    let _ = harness.click_at(egui::pos2(40.0, 400.0), |ui| run(ui, &mut state));
+    let _ = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(state.last_bookmarks_popup_rect.is_none());
+    let _ = harness.click_text("★", |ui| {
+        let _ = run(ui, &mut state);
+        Option::<()>::None
+    });
+    let reopened_after_del = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(output_contains_text(
+        &reopened_after_del.output.shapes,
+        "CAMERA BOOKMARKS"
+    ));
+    assert!(
+        !output_contains_text(&reopened_after_del.output.shapes, "Delete?"),
+        "closing bookmarks popover must clear stale delete confirmation state"
+    );
+
+    // 6. Pressing Escape with no active inline edit/confirm closes the Bookmarks popover.
+    let _ = harness.run_frame(vec![esc_event], |ui| run(ui, &mut state));
+    let final_closed = harness.run_two_frames(|ui| run(ui, &mut state));
+    assert!(state.last_bookmarks_popup_rect.is_none());
+    assert!(!output_contains_text(
+        &final_closed.output.shapes,
+        "CAMERA BOOKMARKS"
+    ));
 }

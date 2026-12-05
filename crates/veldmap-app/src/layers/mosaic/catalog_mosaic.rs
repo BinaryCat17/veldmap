@@ -1130,7 +1130,7 @@ impl CatalogTemporalMosaic {
         )
     }
 
-    fn visible_open_scenes(&self) -> usize {
+    pub(in crate::layers) fn visible_open_scenes(&self) -> usize {
         self.unique_planned_keys()
             .filter(|k| self.slots.is_ready(k))
             .count()

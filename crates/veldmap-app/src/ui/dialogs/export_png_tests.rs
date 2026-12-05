@@ -97,6 +97,21 @@ fn export_png_modal_closed_returns_none_rect_and_switches_layout_mode() {
         show_export_png_window(ui.ctx(), &mut open, &mut options, inputs).0
     });
     assert_eq!(options.layout, ExportMapLayout::PrintableTemplate);
+
+    // Switching to 2× Print updates scale_factor and displays doubled output pixels.
+    let _ = harness.click_text("2× Print", |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, inputs).0
+    });
+    assert_eq!(
+        options.scale_factor,
+        crate::export::ExportScaleFactor::Print2x
+    );
+    let scaled = harness
+        .run_two_frames(|ui| show_export_png_window(ui.ctx(), &mut open, &mut options, inputs));
+    assert!(output_contains_text(
+        &scaled.output.shapes,
+        "2560 × 1600 px"
+    ));
 }
 
 #[test]
@@ -154,4 +169,62 @@ fn export_png_modal_guards_backdrop_and_escape_while_busy() {
         show_export_png_window(ui.ctx(), &mut open, &mut options, idle_inputs)
     });
     assert!(!open, "Escape must close idle Export PNG modal");
+}
+
+#[test]
+fn export_png_modal_preflight_warns_and_disables_save_when_print_2x_exceeds_bounds() {
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut open = true;
+    let mut options = CartographicExportOptions {
+        layout: ExportMapLayout::PrintableTemplate,
+        scale_factor: crate::export::ExportScaleFactor::Print2x,
+        caption_text: "Oversized Sheet".to_owned(),
+        ..CartographicExportOptions::default()
+    };
+    let inputs = ExportPngWindowInputs {
+        viewport_px: Some((5000, 3600)),
+        has_colorbar: true,
+        has_legend: true,
+        has_kpi_table: true,
+        kpi_table_title: Some("AOI Summary"),
+        provenance_preview: Some("Sentinel-2 L2A"),
+        crs_preview: Some("CRS: EPSG:4326"),
+        busy: false,
+        last_notice: None,
+    };
+
+    let warned = harness
+        .run_two_frames(|ui| show_export_png_window(ui.ctx(), &mut open, &mut options, inputs));
+    assert!(
+        output_contains_text(&warned.output.shapes, "Switch Scale to 1× Screen"),
+        "oversized Print2x must display amber hint suggesting 1× Screen"
+    );
+
+    // Clicking disabled "Save PNG…" must NOT emit SaveAs.
+    let blocked_act = harness.click_text("Save PNG\u{2026}", |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, inputs).0
+    });
+    assert_eq!(
+        blocked_act, None,
+        "Save PNG button must be disabled when pre-flight bounds check fails"
+    );
+
+    // Switching back to 1× Screen clears warning and re-enables Save PNG….
+    let _ = harness.click_text("1× Screen", |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, inputs).0
+    });
+    assert_eq!(
+        options.scale_factor,
+        crate::export::ExportScaleFactor::Screen1x
+    );
+    let ok_frame = harness
+        .run_two_frames(|ui| show_export_png_window(ui.ctx(), &mut open, &mut options, inputs));
+    assert!(!output_contains_text(
+        &ok_frame.output.shapes,
+        "Switch Scale to 1× Screen"
+    ));
+    let save_act = harness.click_text("Save PNG\u{2026}", |ui| {
+        show_export_png_window(ui.ctx(), &mut open, &mut options, inputs).0
+    });
+    assert_eq!(save_act, Some(ExportPngUiAction::SaveAs));
 }

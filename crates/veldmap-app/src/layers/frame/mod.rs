@@ -284,6 +284,15 @@ pub(super) fn prepare_single_asset_with_cap(
     ctx: &PrepareFrameCtx<'_>,
     cap_override: Option<usize>,
 ) -> PreparedAssetPlan {
+    prepare_single_asset_with_cap_and_min_level(asset, ctx, cap_override, 0)
+}
+
+pub(super) fn prepare_single_asset_with_cap_and_min_level(
+    asset: &mut RasterAsset,
+    ctx: &PrepareFrameCtx<'_>,
+    cap_override: Option<usize>,
+    min_target_level: u8,
+) -> PreparedAssetPlan {
     let desc = asset.description();
     let (img_w, img_h) = (desc.width, desc.height);
     let max_level = asset.meta().max_level();
@@ -302,7 +311,9 @@ pub(super) fn prepare_single_asset_with_cap(
     let sharpest = asset
         .geo()
         .frame()
-        .sharpest_level(img_w, img_h, ctx.viewport_mpp, max_level);
+        .sharpest_level(img_w, img_h, ctx.viewport_mpp, max_level)
+        .max(min_target_level)
+        .min(max_level);
     let (target_level, target_cells) = select_target_rung(asset, sharpest, cap_tiles, ctx.frustum);
 
     let full_ladder = asset.meta().ladder(target_level);

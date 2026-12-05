@@ -592,9 +592,10 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
     {
         let coord =
             crate::layers::dem_mosaic::GeocellCoord::from_lat_lon(fp.lat, fp.lon).expect("geocell");
-        dm.update_visible_geocells(crate::layers::dem_mosaic::VisibleGeocellQuery::Geocells(
-            vec![coord],
-        ));
+        dm.update_visible_geocells(crate::layers::dem_mosaic::VisibleGeocellQuery::Geocells {
+            coords: vec![coord],
+            tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
+        });
     }
     let all_probes = resolve_all_layer_probes(&stack, fp.lat, fp.lon, None);
     let all_ids: Vec<LayerId> = all_probes.iter().map(|p| p.layer_id).collect();
@@ -604,7 +605,8 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
         "Click-to-Inspect must report Terrain Drape followed by underlying optical layer"
     );
 
-    // Switch Terrain Drape to Slope -> surfaces Slope colorbar and 30 m GSD!
+    // Switch Terrain Drape to opaque Slope -> NO LONGER pinned on top (`!is_terrain_drape()`),
+    // returns to normal stack z-order (`[optical_id, drape_id]`)!
     assert!(
         stack
             .get_mut(drape_id)
@@ -612,6 +614,22 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
             .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::Mode(ReliefMode::Slope)))
     );
     assert!(!stack.get(drape_id).unwrap().is_multiply_hillshade());
+    assert!(
+        !stack.get(drape_id).unwrap().is_terrain_drape(),
+        "opaque Slope must NOT be pinned as Terrain Drape"
+    );
+    let opaque_order: Vec<LayerId> = stack
+        .iter_effective_top_to_bottom()
+        .map(OverlayLayer::id)
+        .collect();
+    assert_eq!(
+        opaque_order,
+        vec![optical_id, drape_id],
+        "opaque Slope must obey normal stack z-order"
+    );
+
+    // Move opaque COP-DEM above optical in normal stack order -> surfaces Slope colorbar & 30 m GSD!
+    assert!(stack.move_up(drape_id));
     let cb_slope = stack.topmost_colorbar_info().expect("slope colorbar");
     assert!(cb_slope.title.contains("Slope"));
     let (slope_px, _) = stack
@@ -619,7 +637,44 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
         .expect("slope DEM GSD");
     assert!((slope_px - 30.0).abs() < 1.0);
 
-    // Switch Terrain Drape to Aspect -> surfaces cyclic 0°–360° Aspect colorbar!
+    // Switch to Elevation (m) -> surfaces hypsometric Terrain colorbar with metres unit!
+    assert!(
+        stack
+            .get_mut(drape_id)
+            .unwrap()
+            .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::Mode(
+                ReliefMode::Elevation
+            )))
+    );
+    assert!(!stack.get(drape_id).unwrap().is_terrain_drape());
+    let cb_elev = stack.topmost_colorbar_info().expect("elevation colorbar");
+    assert!(cb_elev.title.contains("Elevation"));
+    assert_eq!(cb_elev.units.as_deref(), Some("m"));
+    assert_eq!(cb_elev.colormap, ColormapId::Terrain);
+
+    // When DemMosaic becomes `too_coarse`, its colorbar MUST hide cleanly (no orphaned legend)!
+    if let crate::layers::layer::LayerKind::DemMosaic(dm) =
+        stack.get_mut(drape_id).unwrap().kind_mut()
+    {
+        dm.update_visible_geocells(crate::layers::dem_mosaic::VisibleGeocellQuery::TooCoarse);
+    }
+    assert!(
+        stack.get(drape_id).unwrap().colorbar_info().is_none(),
+        "too_coarse DemMosaic must NEVER emit an orphaned Elevation/Slope colorbar"
+    );
+    // Restore active geocells to test Aspect & Hillshade Normal.
+    if let crate::layers::layer::LayerKind::DemMosaic(dm) =
+        stack.get_mut(drape_id).unwrap().kind_mut()
+    {
+        let coord =
+            crate::layers::dem_mosaic::GeocellCoord::from_lat_lon(fp.lat, fp.lon).expect("geocell");
+        dm.update_visible_geocells(crate::layers::dem_mosaic::VisibleGeocellQuery::Geocells {
+            coords: vec![coord],
+            tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
+        });
+    }
+
+    // Switch to Aspect -> surfaces cyclic 0°–360° Aspect colorbar!
     assert!(
         stack
             .get_mut(drape_id)
@@ -632,7 +687,7 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
     assert!((cb_aspect.min - 0.0).abs() < 1e-6);
     assert!((cb_aspect.max - 360.0).abs() < 1e-6);
 
-    // Switch back to Hillshade Normal -> falls through colorbar again.
+    // Switch back to Hillshade Normal -> opaque (`!is_terrain_drape()`), falls through colorbar.
     assert!(
         stack
             .get_mut(drape_id)
@@ -649,6 +704,7 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
                 ReliefBlendMode::Normal
             )))
     );
+    assert!(!stack.get(drape_id).unwrap().is_terrain_drape());
     let cb_back = stack.topmost_colorbar_info().expect("optical colorbar");
     assert!(cb_back.title.contains("layer_200"));
 }

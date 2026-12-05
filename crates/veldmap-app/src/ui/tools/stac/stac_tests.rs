@@ -169,6 +169,19 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
         &initial_frame.output.shapes,
         "True Color"
     ));
+    // Human-first STAC item card places date & cloud headline above muted granule ID.
+    let headline_rect = crate::ui::test_harness::find_text_rect(
+        &initial_frame.output.shapes,
+        "2026-07-15 · 4% cloud",
+    )
+    .expect("human-first STAC headline");
+    let id_rect =
+        crate::ui::test_harness::find_text_rect(&initial_frame.output.shapes, "S2A_32TMR_20260715")
+            .expect("muted STAC granule ID");
+    assert!(
+        headline_rect.top() < id_rect.top(),
+        "STAC date/cloud headline ({headline_rect:?}) must appear above raw granule ID ({id_rect:?})"
+    );
     assert!(
         !output_contains_text(&initial_frame.output.shapes, "T00:00:00Z"),
         "preset date summary must hide raw RFC3339 timestamps"

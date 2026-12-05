@@ -1109,3 +1109,96 @@ fn unpersisted_vector_predicates_treat_inline_drafts_and_oversized_aois_consiste
     mgr.begin_shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn layer_wgs84_bbox_computes_antimeridian_safe_minimal_circular_longitude_bounds() {
+    let mut stack = VectorLayerStack::default();
+    let push_geoms = |stack: &mut VectorLayerStack, name: &str, geoms: Vec<GeoJsonGeometry>| {
+        let mut builder = FeatureTableBuilder::new(CrsSpec::wgs84(), Vec::new()).expect("builder");
+        for (i, g) in geoms.into_iter().enumerate() {
+            builder
+                .push_row(Some(format!("f{i}")), None, Some(g), Vec::new())
+                .expect("push row");
+        }
+        let loaded = loader::finalize_loaded_table(
+            PathBuf::from(format!("/tmp/{name}.geojson")),
+            VectorFormatKind::GeoJson,
+            builder.finish(),
+        )
+        .expect("finalize");
+        stack
+            .push_loaded(loaded, true, 1.0, false, VectorStyle::default())
+            .0
+    };
+
+    // 1. Single polygon crossing the ±180° antimeridian (179° E to 179° W = 2° span).
+    let cross_poly = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(-18.0, 179.0),
+            GeoPoint::new(-18.0, -179.0),
+            GeoPoint::new(-16.0, -179.0),
+            GeoPoint::new(-16.0, 179.0),
+        ],
+    }));
+    let id_cross = push_geoms(&mut stack, "fiji_cross", vec![cross_poly]);
+    assert_eq!(
+        stack.layer_wgs84_bbox(id_cross),
+        Some([179.0, -18.0, -179.0, -16.0])
+    );
+
+    // 2. RFC 7946 split antimeridian MultiPolygon ([179.2..180] and [-180..-179.2]).
+    let split_mp = GeoJsonGeometry::MultiPolygon(vec![
+        Polygon::new(Ring {
+            points: vec![
+                GeoPoint::new(10.0, 179.2),
+                GeoPoint::new(10.0, 180.0),
+                GeoPoint::new(11.0, 180.0),
+                GeoPoint::new(11.0, 179.2),
+            ],
+        }),
+        Polygon::new(Ring {
+            points: vec![
+                GeoPoint::new(10.0, -180.0),
+                GeoPoint::new(10.0, -179.2),
+                GeoPoint::new(11.0, -179.2),
+                GeoPoint::new(11.0, -180.0),
+            ],
+        }),
+    ]);
+    let id_split = push_geoms(&mut stack, "split_anti", vec![split_mp]);
+    assert_eq!(
+        stack.layer_wgs84_bbox(id_split),
+        Some([179.2, 10.0, -179.2, 11.0])
+    );
+
+    // 3. Separate island features straddling ±180° -> compact antimeridian wrap.
+    let id_islands = push_geoms(
+        &mut stack,
+        "islands",
+        vec![
+            GeoJsonGeometry::Polygon(make_rect_poly(5.0, 178.0, 0.5, 0.5)),
+            GeoJsonGeometry::Polygon(make_rect_poly(5.0, -179.0, 0.5, 0.5)),
+        ],
+    );
+    assert_eq!(
+        stack.layer_wgs84_bbox(id_islands),
+        Some([178.0, 5.0, -178.5, 5.5])
+    );
+
+    // 4. Wide prime-meridian polygon (-100..0..+100 = 200°) stays [-100, +100].
+    let wide_poly = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(0.0, -100.0),
+            GeoPoint::new(0.0, 0.0),
+            GeoPoint::new(0.0, 100.0),
+            GeoPoint::new(10.0, 100.0),
+            GeoPoint::new(10.0, 0.0),
+            GeoPoint::new(10.0, -100.0),
+        ],
+    }));
+    let id_wide = push_geoms(&mut stack, "wide_prime", vec![wide_poly]);
+    assert_eq!(
+        stack.layer_wgs84_bbox(id_wide),
+        Some([-100.0, 0.0, 100.0, 10.0])
+    );
+}

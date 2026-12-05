@@ -13,7 +13,7 @@ use crate::format::{self, compute_scale_bar};
 use crate::ui::theme;
 use crate::ui::widgets::paint_colormap_ramp;
 
-pub(crate) use labels::{paint_edit_handles, paint_vector_labels};
+pub(crate) use labels::{paint_edit_handles, paint_measure_overlay, paint_vector_labels};
 pub(crate) use provenance::{ProvenancePillAction, show_provenance_pill};
 pub(crate) use swipe::{
     CompareBarMode, CompareDatesChoice, CompareDatesMode, SwipeHudAction, SwipeHudMode,
@@ -339,24 +339,25 @@ fn paint_colorbar_at(
     let mid = 0.5 * (info.min + info.max);
     let tick_y = bar_rect.bottom() + 9.0;
     let tick_font = egui::FontId::monospace(10.0);
+    let tick_units = (!info.log10_db).then_some(info.units.as_deref()).flatten();
     painter.text(
         egui::pos2(bar_rect.left(), tick_y),
         egui::Align2::LEFT_CENTER,
-        format::format_scalar(info.min),
+        format::format_colorbar_tick(info.min, tick_units),
         tick_font.clone(),
         theme::TEXT_PRIMARY,
     );
     painter.text(
         egui::pos2(bar_rect.center().x, tick_y),
         egui::Align2::CENTER_CENTER,
-        format::format_scalar(mid),
+        format::format_colorbar_tick(mid, tick_units),
         tick_font.clone(),
         theme::TEXT_PRIMARY,
     );
     painter.text(
         egui::pos2(bar_rect.right(), tick_y),
         egui::Align2::RIGHT_CENTER,
-        format::format_scalar(info.max),
+        format::format_colorbar_tick(info.max, tick_units),
         tick_font,
         theme::TEXT_PRIMARY,
     );

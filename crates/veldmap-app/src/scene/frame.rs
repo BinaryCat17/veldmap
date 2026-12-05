@@ -25,6 +25,7 @@ pub(super) struct SnapshotKey {
     height_px: u32,
     ppp_bits: u32,
     show_graticule: bool,
+    show_stac_overlays: bool,
     scene_generation: u64,
 }
 
@@ -34,6 +35,7 @@ impl SnapshotKey {
         viewport_px: [u32; 2],
         pixels_per_point: f32,
         show_graticule: bool,
+        show_stac_overlays: bool,
         scene_generation: u64,
     ) -> Self {
         let eye = camera.eye_ecef();
@@ -45,6 +47,7 @@ impl SnapshotKey {
             height_px: viewport_px[1],
             ppp_bits: pixels_per_point.to_bits(),
             show_graticule,
+            show_stac_overlays,
             scene_generation,
         }
     }
@@ -163,8 +166,9 @@ impl SceneState {
     }
 
     /// Return the cached immutable `Arc<DrawSnapshot>` when `(camera, viewport,
-    /// show_graticule, scene_generation)` is unchanged (avoiding quadtree
-    /// traversal on 120 Hz mouse hover), or rebuild and schedule missing tiles.
+    /// show_graticule, show_stac_overlays, scene_generation)` is unchanged
+    /// (avoiding quadtree traversal on 120 Hz mouse hover), or rebuild and
+    /// schedule missing tiles.
     pub(crate) fn snapshot_for_frame(
         &mut self,
         camera: Camera,
@@ -172,6 +176,7 @@ impl SceneState {
         height_px: u32,
         pixels_per_point: f32,
         show_graticule: bool,
+        show_stac_overlays: bool,
     ) -> Arc<DrawSnapshot> {
         self.update_viewport_target_vram(width_px, height_px);
         let key = SnapshotKey::new(
@@ -179,6 +184,7 @@ impl SceneState {
             [width_px, height_px],
             pixels_per_point,
             show_graticule,
+            show_stac_overlays,
             self.scene_generation,
         );
         if let Some(cached) = &self.cached_snapshot
@@ -248,13 +254,13 @@ impl SceneState {
         if let Some(selected_hl) = self.vectors.selected_feature_draw_layer() {
             draw_vectors.push(selected_hl);
         }
-        self.stac.push_draw_layers(&mut draw_vectors);
+        if show_stac_overlays {
+            self.stac.push_draw_layers(&mut draw_vectors);
+        }
         if let Some(analytics_hl) = self.analytics.draw_highlight_layer() {
             draw_vectors.push(analytics_hl.clone());
         }
-        if let Some(measure_layer) = self.measure.draw_layer() {
-            draw_vectors.push(measure_layer);
-        }
+        self.measure.push_draw_layers(&mut draw_vectors);
         if let Some(edit_overlay) = self.vector_edit.draw_overlay() {
             draw_vectors.push(edit_overlay);
         }

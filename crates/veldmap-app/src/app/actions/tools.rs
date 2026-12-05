@@ -30,6 +30,10 @@ impl VeldmapApp {
                 self.set_measure_mode(mode);
                 true
             }
+            MeasureAction::SetUnits(units) => {
+                self.scene.mutate_measure(|m| m.set_units(units));
+                true
+            }
             MeasureAction::Undo => {
                 self.scene.mutate_measure(MeasureSession::undo);
                 self.panels.measure.clear_notice();

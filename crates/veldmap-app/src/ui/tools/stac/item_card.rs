@@ -27,9 +27,10 @@ pub(super) fn show_item_card(
     let resp = frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let headline = item.meta_line.as_deref().unwrap_or(&item.id);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(selected, egui::RichText::new(&item.id).strong().small())
+                    .selectable_label(selected, egui::RichText::new(headline).strong())
                     .clicked()
                 {
                     actions.push(StacUiAction::SelectItem(idx));
@@ -50,12 +51,16 @@ pub(super) fn show_item_card(
                     );
                 }
             });
-            if let Some(meta_line) = &item.meta_line {
-                ui.label(
-                    egui::RichText::new(meta_line)
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
+            if item.meta_line.is_some() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.id)
+                            .font(egui::FontId::proportional(10.5))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&item.id);
             }
 
             let bands_expanded = state.is_item_bands_expanded(&item.id);

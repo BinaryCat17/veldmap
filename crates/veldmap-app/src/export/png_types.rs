@@ -33,10 +33,36 @@ pub(crate) enum ExportMapLayout {
     PrintableTemplate,
 }
 
+/// Output resolution / DPI multiplier selected in the Export Cartographic PNG
+/// dialog (`1× Screen` native framebuffer or `2× Print` high-DPI sheet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExportScaleFactor {
+    #[default]
+    Screen1x,
+    Print2x,
+}
+
+impl ExportScaleFactor {
+    pub(crate) const fn multiplier(self) -> u32 {
+        match self {
+            Self::Screen1x => 1,
+            Self::Print2x => 2,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Screen1x => "1× Screen",
+            Self::Print2x => "2× Print",
+        }
+    }
+}
+
 /// User-configurable toggles for the Export Cartographic PNG dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CartographicExportOptions {
     pub(crate) layout: ExportMapLayout,
+    pub(crate) scale_factor: ExportScaleFactor,
     pub(crate) include_scale_bar: bool,
     pub(crate) include_north_arrow: bool,
     pub(crate) include_colorbar: bool,
@@ -50,6 +76,7 @@ impl Default for CartographicExportOptions {
     fn default() -> Self {
         Self {
             layout: ExportMapLayout::ViewportOverlay,
+            scale_factor: ExportScaleFactor::Screen1x,
             include_scale_bar: true,
             include_north_arrow: true,
             include_colorbar: true,
@@ -213,6 +240,7 @@ pub(crate) struct ExportSwipeDivider {
 #[derive(Clone, Debug)]
 pub(crate) struct CartographicOverlaySpec {
     pub(crate) layout: ExportMapLayout,
+    pub(crate) scale_factor: ExportScaleFactor,
     pub(crate) pixels_per_point: f32,
     pub(crate) m_per_pt: f64,
     pub(crate) heading_deg: f64,
@@ -263,6 +291,7 @@ impl CartographicOverlaySpec {
         let legend = pending.legend.clone().filter(|l| !l.is_empty());
         Self {
             layout: opts.layout,
+            scale_factor: opts.scale_factor,
             pixels_per_point,
             m_per_pt,
             heading_deg,

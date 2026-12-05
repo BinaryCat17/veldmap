@@ -12,11 +12,17 @@ pub(crate) const DEFAULT_SUN_ALTITUDE_DEG: f32 = 45.0;
 pub(crate) const DEFAULT_Z_FACTOR: f32 = 1.0;
 /// Default upper slope-stretch bound in degrees (`45 deg`).
 pub(crate) const DEFAULT_SLOPE_MAX_DEG: f32 = 45.0;
+/// Default lower elevation stretch bound in metres (`0 m`, sea level).
+pub(crate) const DEFAULT_ELEV_MIN_M: f32 = 0.0;
+/// Default upper elevation stretch bound in metres (`4,500 m`, alpine peaks).
+pub(crate) const DEFAULT_ELEV_MAX_M: f32 = 4_500.0;
 
 pub(crate) const MIN_Z_FACTOR: f32 = 0.05;
 pub(crate) const MAX_Z_FACTOR: f32 = 20.0;
 pub(crate) const MIN_SLOPE_MAX_DEG: f32 = 5.0;
 pub(crate) const MAX_SLOPE_MAX_DEG: f32 = 90.0;
+pub(crate) const MIN_ELEV_M: f32 = -500.0;
+pub(crate) const MAX_ELEV_M: f32 = 9_000.0;
 
 /// Analytical GPU terrain relief shading mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,16 +35,28 @@ pub enum ReliefMode {
     Slope,
     /// Downslope compass aspect (`0..360 deg` clockwise from North; flat = neutral gray).
     Aspect,
+    /// Hypsometric elevation tint in metres (`elev_min_m..elev_max_m`) via a colormap LUT.
+    Elevation,
 }
 
 impl ReliefMode {
-    pub(crate) const ALL: [Self; 3] = [Self::Hillshade, Self::Slope, Self::Aspect];
+    pub(crate) const ALL: [Self; 4] = [Self::Hillshade, Self::Slope, Self::Aspect, Self::Elevation];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Hillshade => "Hillshade",
             Self::Slope => "Slope (°)",
             Self::Aspect => "Aspect (°)",
+            Self::Elevation => "Elevation (m)",
+        }
+    }
+
+    pub(crate) const fn short_label(self) -> &'static str {
+        match self {
+            Self::Hillshade => "Hillshade",
+            Self::Slope => "Slope",
+            Self::Aspect => "Aspect",
+            Self::Elevation => "Elev",
         }
     }
 }
@@ -104,4 +122,28 @@ pub(crate) fn clamp_slope_max_deg(deg: f32) -> f32 {
     } else {
         DEFAULT_SLOPE_MAX_DEG
     }
+}
+
+/// Clamp a hypsometric elevation `(min_m, max_m)` range into `[MIN_ELEV_M, MAX_ELEV_M]`
+/// while guaranteeing `max_m >= min_m + 1.0`, falling back to
+/// `(DEFAULT_ELEV_MIN_M, DEFAULT_ELEV_MAX_M)` for non-finite inputs.
+pub(crate) fn clamp_elev_range_m(min_m: f32, max_m: f32) -> (f32, f32) {
+    let mut lo = if min_m.is_finite() {
+        min_m.clamp(MIN_ELEV_M, MAX_ELEV_M - 1.0)
+    } else {
+        DEFAULT_ELEV_MIN_M
+    };
+    let mut hi = if max_m.is_finite() {
+        max_m.clamp(MIN_ELEV_M + 1.0, MAX_ELEV_M)
+    } else {
+        DEFAULT_ELEV_MAX_M
+    };
+    if hi < lo + 1.0 {
+        if lo + 1.0 <= MAX_ELEV_M {
+            hi = lo + 1.0;
+        } else {
+            lo = hi - 1.0;
+        }
+    }
+    (lo, hi)
 }

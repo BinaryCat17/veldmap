@@ -1648,7 +1648,10 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 
     if let LayerKind::DemMosaic(dm) = mgr.stack.layers_mut()[0].kind_mut() {
         let mut seq = 1u64;
-        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_open]));
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+            coords: vec![g_open],
+            tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
+        });
         let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;
@@ -1664,7 +1667,10 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             .is_some()
         );
 
-        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_ocean]));
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+            coords: vec![g_ocean],
+            tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
+        });
         let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;
@@ -1680,7 +1686,10 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             .is_some()
         );
 
-        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_fail]));
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells {
+            coords: vec![g_fail],
+            tier: crate::layers::dem_mosaic::DemMosaicLodTier::Detailed,
+        });
         let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;

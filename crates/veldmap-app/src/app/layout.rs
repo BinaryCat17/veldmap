@@ -1397,12 +1397,15 @@ impl VeldmapApp {
 
                     m_per_pt = self.camera.metres_per_pixel(height_pt);
                     let show_graticule = self.storage.settings().show_graticule;
+                    let show_stac_overlays = self.panels.stac_dialog_open
+                        || self.active_tool() == super::tools::ActiveTool::DrawStacBox;
                     let snapshot = self.scene.snapshot_for_frame(
                         self.camera,
                         vp.width_px,
                         vp.height_px,
                         ppp,
                         show_graticule,
+                        show_stac_overlays,
                     );
                     let swipe_render = self.swipe.to_render_state();
 
@@ -1457,6 +1460,30 @@ impl VeldmapApp {
                             .hover_pos()
                             .filter(|&p| self.viewport.is_unobstructed_globe_pos(ctx, p));
                         hud::paint_edit_handles(&painter, rect, &fresh_handles, hover_pos);
+                    }
+
+                    if self.scene.measure().is_active() {
+                        let hover_pos = response
+                            .hover_pos()
+                            .filter(|&p| self.viewport.is_unobstructed_globe_pos(ctx, p));
+                        let cursor_geo = hover_pos
+                            .and_then(|p| self.viewport.probe_screen_pos(&self.camera, rect, p));
+                        let measure_overlay = self.scene.measure().project_overlay(
+                            &self.camera,
+                            rect_xywh,
+                            vp.aspect,
+                            cursor_geo,
+                            hover_pos.map(|p| [p.x, p.y]),
+                        );
+                        let mut measure_safe = self.viewport.safe_rect().unwrap_or(rect);
+                        if let Some(pill_rect) = self.viewport.mode_pill_rect() {
+                            measure_safe.min.y = measure_safe
+                                .min
+                                .y
+                                .max(pill_rect.bottom() + 6.0)
+                                .min(measure_safe.max.y);
+                        }
+                        hud::paint_measure_overlay(&painter, measure_safe, &measure_overlay);
                     }
 
                     // Paint HiDPI-snapped inset-aware split-screen swipe curtain divider & handle.

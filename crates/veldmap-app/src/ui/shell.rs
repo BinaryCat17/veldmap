@@ -12,7 +12,7 @@ use veldmap_core::expr::DiffSign;
 use crate::colormap::ColormapId;
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
-use crate::measure::{MeasureMode, MeasureSummary};
+use crate::measure::{MeasureMode, MeasureSummary, MeasureUnitSystem};
 use crate::storage::settings::BasemapSelection;
 use crate::vectors::{EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerSummary};
 
@@ -593,6 +593,7 @@ pub(crate) fn show_low_alt_basemap_banner(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeasureAction {
     SetMode(MeasureMode),
+    SetUnits(MeasureUnitSystem),
     Undo,
     Clear,
     Close,
@@ -797,6 +798,7 @@ fn show_measure_pill_contents(
     actions: &mut Vec<ModePillAction>,
 ) {
     let mode = summary.mode;
+    let units = summary.units;
     if let Some(next_mode) = segmented_control(
         ui,
         mode,
@@ -806,6 +808,17 @@ fn show_measure_pill_contents(
         ],
     ) {
         actions.push(ModePillAction::Measure(MeasureAction::SetMode(next_mode)));
+    }
+
+    if let Some(next_units) = segmented_control(
+        ui,
+        units,
+        &[
+            (MeasureUnitSystem::Metric, "Metric"),
+            (MeasureUnitSystem::Imperial, "Imperial"),
+        ],
+    ) {
+        actions.push(ModePillAction::Measure(MeasureAction::SetUnits(next_units)));
     }
 
     ui.separator();
@@ -818,7 +831,7 @@ fn show_measure_pill_contents(
             } else {
                 format!(
                     "{} ({} pts)",
-                    format::format_distance_m(metrics.length_m),
+                    units.format_distance(metrics.length_m),
                     summary.point_count
                 )
             }
@@ -827,13 +840,13 @@ fn show_measure_pill_contents(
             if summary.point_count >= 3 {
                 format!(
                     "{} · Perim {}",
-                    format::format_area_m2(metrics.polygon.area_m2),
-                    format::format_distance_m(metrics.polygon.perimeter_m)
+                    units.format_area(metrics.polygon.area_m2),
+                    units.format_distance(metrics.polygon.perimeter_m)
                 )
             } else if summary.point_count > 0 {
                 format!(
                     "{} ({}/3 pts)",
-                    format::format_distance_m(metrics.length_m),
+                    units.format_distance(metrics.length_m),
                     summary.point_count
                 )
             } else {
@@ -1586,7 +1599,7 @@ pub(crate) fn paint_file_drop_overlay(ctx: &egui::Context, safe_rect: egui::Rect
 mod tests {
     use eframe::egui;
 
-    use crate::measure::{MeasureMode, MeasureSummary};
+    use crate::measure::{MeasureMode, MeasureSummary, MeasureUnitSystem};
     use crate::ui::test_harness::{
         HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
         output_contains_text,
@@ -1679,6 +1692,7 @@ mod tests {
                         summary: MeasureSummary {
                             active: true,
                             mode: MeasureMode::Distance,
+                            units: MeasureUnitSystem::Metric,
                             point_count: 2,
                             metrics: None,
                         },
@@ -1688,7 +1702,63 @@ mod tests {
             });
             assert_finite_panel_rect(measure.value.1, viewport);
             assert!(output_contains_text(&measure.output.shapes, "Distance"));
+            assert!(output_contains_text(&measure.output.shapes, "Metric"));
+            assert!(output_contains_text(&measure.output.shapes, "Imperial"));
             assert!(output_contains_text(&measure.output.shapes, "Done"));
+
+            // Clicking Imperial inside the Measure Mode Pill emits MeasureAction::SetUnits(Imperial).
+            let imp_act = harness.click_text("Imperial", |ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Measure {
+                        summary: MeasureSummary {
+                            active: true,
+                            mode: MeasureMode::Distance,
+                            units: MeasureUnitSystem::Metric,
+                            point_count: 2,
+                            metrics: Some(crate::measure::MeasureMetrics {
+                                length_m: 1_609.344,
+                                ..Default::default()
+                            }),
+                        },
+                        notice: None,
+                    },
+                )
+                .0
+                .into_iter()
+                .find(|a| matches!(a, ModePillAction::Measure(MeasureAction::SetUnits(_))))
+            });
+            assert!(matches!(
+                imp_act,
+                Some(ModePillAction::Measure(MeasureAction::SetUnits(
+                    MeasureUnitSystem::Imperial
+                )))
+            ));
+
+            // Imperial Measure readout displays mi / ac cleanly.
+            let imp_frame = harness.run_two_frames(|ui| {
+                show_mode_pill(
+                    ui.ctx(),
+                    vp,
+                    safe,
+                    ActiveModePill::Measure {
+                        summary: MeasureSummary {
+                            active: true,
+                            mode: MeasureMode::Distance,
+                            units: MeasureUnitSystem::Imperial,
+                            point_count: 2,
+                            metrics: Some(crate::measure::MeasureMetrics {
+                                length_m: 1_609.344,
+                                ..Default::default()
+                            }),
+                        },
+                        notice: None,
+                    },
+                )
+            });
+            assert!(output_contains_text(&imp_frame.output.shapes, "1.00 mi"));
 
             // Unified Compare Bar: Dates + Swipe, Dates + Fade, Dates + Δ Diff, and Layers.
             let lid = LayerId::from_raw_for_test(1);

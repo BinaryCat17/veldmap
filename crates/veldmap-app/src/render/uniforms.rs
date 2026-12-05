@@ -37,6 +37,7 @@ pub(super) enum ReliefShaderMode {
     Hillshade = 0,
     Slope = 1,
     Aspect = 2,
+    Elevation = 3,
 }
 
 impl ReliefShaderMode {
@@ -45,6 +46,7 @@ impl ReliefShaderMode {
             ReliefMode::Hillshade => Self::Hillshade,
             ReliefMode::Slope => Self::Slope,
             ReliefMode::Aspect => Self::Aspect,
+            ReliefMode::Elevation => Self::Elevation,
         }
     }
 
@@ -194,8 +196,8 @@ pub(super) struct ReliefPatchUniform {
     pub(super) blend_mode: u32,
     pub(super) carrier_level: u32,
     pub(super) invert_colormap: u32,
-    pub(super) _pad0: u32,
-    pub(super) _pad1: u32,
+    pub(super) elev_min_m: f32,
+    pub(super) elev_inv_range: f32,
 }
 
 #[repr(C)]
@@ -525,6 +527,8 @@ define_uniforms! {
             blend_mode => 60,
             carrier_level => 64,
             invert_colormap => 68,
+            elev_min_m => 72,
+            elev_inv_range => 76,
         },
         Vector => VectorUniform (
             48,

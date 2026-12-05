@@ -32,10 +32,18 @@ impl LayerStack {
         let Some(idx) = self.layers.iter().position(|l| l.id() == id) else {
             return false;
         };
-        if idx + 1 >= self.layers.len() {
+        if self.layers[idx].is_terrain_drape() {
             return false;
         }
-        self.layers.swap(idx, idx + 1);
+        let Some(rel_next) = self.layers[idx + 1..]
+            .iter()
+            .position(|l| !l.is_terrain_drape())
+        else {
+            return false;
+        };
+        let target = idx + 1 + rel_next;
+        let layer = self.layers.remove(idx);
+        self.layers.insert(target, layer);
         true
     }
 
@@ -43,10 +51,17 @@ impl LayerStack {
         let Some(idx) = self.layers.iter().position(|l| l.id() == id) else {
             return false;
         };
-        if idx == 0 {
+        if self.layers[idx].is_terrain_drape() || idx == 0 {
             return false;
         }
-        self.layers.swap(idx - 1, idx);
+        let Some(target) = self.layers[..idx]
+            .iter()
+            .rposition(|l| !l.is_terrain_drape())
+        else {
+            return false;
+        };
+        let layer = self.layers.remove(idx);
+        self.layers.insert(target, layer);
         true
     }
 

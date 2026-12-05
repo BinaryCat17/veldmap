@@ -851,6 +851,7 @@ fn show_unified_network_pill(
         .id(egui::Id::unique("unified_network_popover"))
         .anchor(egui::PopupAnchor::Position(anchor))
         .align(egui::RectAlign::TOP_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .frame(
             egui::Frame::NONE
                 .fill(theme::POPUP_MENU_BG)
@@ -916,7 +917,7 @@ fn show_unified_network_pill(
 
             ui.separator();
 
-            // Metered Pause toggle.
+            // Metered Pause toggle (keep popover open so mode switch is visible immediately).
             let mut metered = inputs.auto_stream_paused;
             if ui
                 .checkbox(&mut metered, "Metered (Pause background streaming)")
@@ -926,10 +927,9 @@ fn show_unified_network_pill(
                 .changed()
             {
                 emitted = Some(StatusBarAction::SetAutoStreamPaused(metered));
-                ui.close();
             }
 
-            // Offline Mode toggle.
+            // Offline Mode toggle (keep popover open so mode switch is visible immediately).
             let mut offline = inputs.offline_mode;
             if ui
                 .checkbox(&mut offline, "Offline Mode (Cache only)")
@@ -939,7 +939,6 @@ fn show_unified_network_pill(
                 .changed()
             {
                 emitted = Some(StatusBarAction::SetOfflineMode(offline));
-                ui.close();
             }
         });
 

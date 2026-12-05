@@ -495,6 +495,7 @@ fn show_empty_inputs_state(
     ui: &mut egui::Ui,
     layers: &[LayerSummary],
     state: &BandMathBuilderState,
+    has_any_compatible_source: bool,
     actions: &mut Vec<LayerUiAction>,
 ) {
     let has_dem = layers
@@ -503,21 +504,35 @@ fn show_empty_inputs_state(
     let has_catalog_mosaic = layers
         .iter()
         .any(|l| matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)));
-    let message = if state.is_recipe("chm") {
+    let primary_message = if !has_any_compatible_source {
+        if state.is_recipe("chm") {
+            "Load a local DSM GeoTIFF and add Global COP-DEM 30 m (or a second elevation raster) to compute Canopy Height."
+        } else {
+            "Add a multispectral raster layer to build custom Band Math."
+        }
+    } else if state.is_recipe("chm") {
         "Load a local DSM GeoTIFF and add Global COP-DEM 30 m (or a second elevation raster) to compute Canopy Height."
-    } else if has_catalog_mosaic {
-        "Live Sentinel-2 mosaics compute indices inline on their layer card. Open a local GeoTIFF or stream individual STAC bands for custom Band Math."
     } else if has_dem && !state.template_allows_dem_mosaic() {
         "Elevation-only DEM layers are excluded from optical recipes. Open a multi-band optical GeoTIFF or search STAC imagery, or switch Recipe to CHM / Custom Expression."
     } else {
-        "Open a multi-band local GeoTIFF or stream optical bands from STAC to assign inputs."
+        "Add a multispectral raster layer to build custom Band Math."
     };
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.label(
-        egui::RichText::new(message)
+        egui::RichText::new(primary_message)
             .small()
             .color(theme::TEXT_MUTED),
     );
+    if !has_any_compatible_source && has_catalog_mosaic {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Live Sentinel-2 mosaics compute indices inline on their layer card. Open a local GeoTIFF or stream individual STAC bands for custom Band Math.",
+            )
+            .small()
+            .color(theme::TEXT_MUTED),
+        );
+    }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         if ui.small_button("Open Local GeoTIFF…").clicked() {
@@ -535,6 +550,15 @@ fn show_band_math_builder_contents(
     state: &mut BandMathBuilderState,
     actions: &mut Vec<LayerUiAction>,
 ) {
+    let any_compatible_source = !collect_band_choices(layers, true).is_empty();
+    if !any_compatible_source {
+        if state.is_recipe("chm") {
+            show_chm_inline_helper(ui, layers, actions);
+        }
+        show_empty_inputs_state(ui, layers, state, false, actions);
+        return;
+    }
+
     let combo_w = (ui.available_width() - GRID_LABEL_RESERVE_PT).clamp(110.0, MAX_COMBO_WIDTH_PT);
     let prev_template = state.template.clone();
 
@@ -601,7 +625,7 @@ fn show_band_math_builder_contents(
     }
 
     if choices.is_empty() {
-        show_empty_inputs_state(ui, layers, state, actions);
+        show_empty_inputs_state(ui, layers, state, true, actions);
         return;
     }
 
@@ -976,7 +1000,8 @@ mod tests {
             ..BandMathBuilderState::default()
         };
 
-        // 1. With 0 layers loaded, stays open with "Open Local GeoTIFF…" and "Search STAC…".
+        // 1. With 0 layers loaded, stays open with crisp empty-state prompt,
+        //    action buttons, and ZERO dangling Recipe dropdown!
         let settled = harness.run_two_frames(|ui| show_band_math_dialog(ui.ctx(), &[], &mut state));
         assert!(state.open);
         assert!(output_contains_text(
@@ -985,18 +1010,35 @@ mod tests {
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
+            "Add a multispectral raster layer to build custom Band Math."
+        ));
+        assert!(
+            !output_contains_text(&settled.output.shapes, "Recipe"),
+            "empty Band Math Builder must hide the dangling Recipe dropdown"
+        );
+        assert!(output_contains_text(
+            &settled.output.shapes,
             "Open Local GeoTIFF…"
         ));
         assert!(output_contains_text(&settled.output.shapes, "Search STAC…"));
 
-        // 2. With only CatalogMosaic loaded, explains inline mosaic indices + offers GeoTIFF / STAC.
+        // 2. With only CatalogMosaic loaded, still hides dangling Recipe dropdown
+        //    and explains inline mosaic indices + offers GeoTIFF / STAC.
         let mosaic_only = vec![sample_catalog_mosaic_layer(LayerId::from_raw_for_test(99))];
         let mosaic_frame =
             harness.run_two_frames(|ui| show_band_math_dialog(ui.ctx(), &mosaic_only, &mut state));
+        assert!(
+            !output_contains_text(&mosaic_frame.output.shapes, "Recipe"),
+            "CatalogMosaic-only Band Math Builder must hide dangling Recipe dropdown"
+        );
         assert!(output_contains_text(
             &mosaic_frame.output.shapes,
             "Live Sentinel-2 mosaics compute indices inline"
         ));
+        assert!(
+            !output_contains_text(&mosaic_frame.output.shapes, "or Live Sentinel-2 layer"),
+            "empty-state copy must never contradict Live Sentinel-2 inline note"
+        );
 
         let open_act = harness.click_text("Open Local GeoTIFF…", |ui| {
             show_band_math_dialog(ui.ctx(), &[], &mut state)

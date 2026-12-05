@@ -7,12 +7,14 @@
 //   `2^(-carrier_level)` with strict `NaN`-free purity checks and one-sided
 //   boundary fallback.
 // - Analytical Hillshade (Normal alpha or linear-light shadow-calibrated
-//   Multiply), Slope (`deg`, 256-entry palette LUT), and Aspect (`0..360 deg`
-//   cyclic compass wheel with neutral flat gray).
+//   Multiply), Slope (`deg`, 256-entry palette LUT), Aspect (`0..360 deg`
+//   cyclic compass wheel with neutral flat gray), and hypsometric Elevation
+//   (`m`, 256-entry palette LUT).
 
 const RELIEF_MODE_HILLSHADE: u32 = 0u;
 const RELIEF_MODE_SLOPE: u32 = 1u;
 const RELIEF_MODE_ASPECT: u32 = 2u;
+const RELIEF_MODE_ELEVATION: u32 = 3u;
 
 const RELIEF_BLEND_NORMAL: u32 = 0u;
 const RELIEF_BLEND_MULTIPLY: u32 = 1u;
@@ -36,16 +38,18 @@ struct ReliefPatchUniform {
     z_factor: f32,
     /// Reciprocal slope upper stretch bound (`1.0 / slope_max_deg`).
     slope_inv_max_deg: f32,
-    /// `0u` = Hillshade, `1u` = Slope, `2u` = Aspect.
+    /// `0u` = Hillshade, `1u` = Slope, `2u` = Aspect, `3u` = Elevation.
     relief_mode: u32,
     /// `0u` = Normal alpha blend, `1u` = linear-light Multiply blend.
     blend_mode: u32,
     /// Carrier tile pyramid level (`0` = native base pixels; derivatives scale by `2^-carrier_level`).
     carrier_level: u32,
-    /// Non-zero to reverse the slope colormap LUT.
+    /// Non-zero to reverse the slope/elevation colormap LUT.
     invert_colormap: u32,
-    _pad0: u32,
-    _pad1: u32,
+    /// Lower hypsometric elevation bound in metres.
+    elev_min_m: f32,
+    /// Reciprocal elevation stretch span (`1.0 / (elev_max_m - elev_min_m)`).
+    elev_inv_range: f32,
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
@@ -199,6 +203,18 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
     let physical_center = fma(center.x, tile.scale, tile.offset);
     if !is_finite_f32(physical_center) {
         discard;
+    }
+
+    if tile.relief_mode == RELIEF_MODE_ELEVATION {
+        let lut_color = sample_palette_lut_inverted(
+            (physical_center - tile.elev_min_m) * tile.elev_inv_range,
+            tile.invert_colormap,
+        );
+        let alpha = lut_color.a * opacity;
+        if alpha <= 0.001 {
+            discard;
+        }
+        return vec4<f32>(lut_color.rgb, alpha);
     }
 
     let dims_i = vec2<i32>(textureDimensions(tile_tex, 0));

@@ -23,9 +23,130 @@ use crate::render::snap_split_x;
 
 use super::font::DejaVuRasterizer;
 use super::png_types::{
-    CartographicOverlaySpec, ExportCrsProvenance, ExportKpiTable, ExportLegend, ExportMapLayout,
+    CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportScaleFactor,
     ExportSwipeDivider, ExportVectorLabel, MAX_EXPORT_VECTOR_LABELS, PixelCardRect,
 };
+
+const MIN_EXPORT_PPP: f32 = 0.75;
+const MAX_EXPORT_PPP: f32 = 8.0;
+
+/// Clamp `raw_ppp` into `[MIN_EXPORT_PPP, MAX_EXPORT_PPP]` while scaling
+/// `m_per_pt` proportionally whenever clamping occurs so metric scale-bar pixel
+/// lengths stay exact to ground metres across all HiDPI & `Print2x` factors.
+fn resolve_effective_ppp_and_m_per_pt(raw_ppp: f32, m_per_pt: f64) -> (f32, f64) {
+    if !raw_ppp.is_finite() || raw_ppp <= 0.0 {
+        return (1.0, m_per_pt);
+    }
+    let clamped = raw_ppp.clamp(MIN_EXPORT_PPP, MAX_EXPORT_PPP);
+    let adjusted_m_per_pt = if m_per_pt.is_finite() && m_per_pt > 0.0 {
+        m_per_pt * (f64::from(clamped) / f64::from(raw_ppp))
+    } else {
+        m_per_pt
+    };
+    (clamped, adjusted_m_per_pt)
+}
+
+/// Validated final PNG canvas dimensions returned by
+/// [`preflight_png_export_bounds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PngExportBoundsPreview {
+    pub(crate) out_width: u32,
+    pub(crate) out_height: u32,
+}
+
+/// Pure pre-flight bounds check for Cartographic PNG export enforcing
+/// `MAX_PNG_ENCODE_SIDE` (`16,384 px`) and `MAX_PNG_ENCODE_BYTES` (`256 MiB` /
+/// `64 MiPx`) before launching the native Save dialog or GPU readback.
+///
+/// For [`ExportMapLayout::PrintableTemplate`], evaluates
+/// [`plan_template_layout`] with the scaled viewport dimensions and scaled
+/// `pixels_per_point` so margins, header, footer, and Legend / KPI sidebars
+/// are accounted for in the final canvas limit check.
+pub(crate) fn preflight_png_export_bounds(
+    viewport_px: (u32, u32),
+    pixels_per_point: f32,
+    options: &CartographicExportOptions,
+    has_legend: bool,
+    has_kpi_table: bool,
+    has_provenance: bool,
+) -> Result<PngExportBoundsPreview, String> {
+    let (w, h) = viewport_px;
+    let scale = options.scale_factor.multiplier();
+    let scaled_w = w
+        .checked_mul(scale)
+        .ok_or_else(|| format!("PNG export width overflow ({w} × {scale})"))?;
+    let scaled_h = h
+        .checked_mul(scale)
+        .ok_or_else(|| format!("PNG export height overflow ({h} × {scale})"))?;
+    let _ = validate_png_canvas_bounds(scaled_w, scaled_h)?;
+
+    if options.layout == ExportMapLayout::ViewportOverlay {
+        return Ok(PngExportBoundsPreview {
+            out_width: scaled_w,
+            out_height: scaled_h,
+        });
+    }
+
+    let base_ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let (eff_ppp, eff_m_per_pt) = resolve_effective_ppp_and_m_per_pt(base_ppp * scale as f32, 1.0);
+    let legend = (has_legend && options.include_colorbar).then(|| ExportLegend {
+        colorbar: None,
+        vector_title: None,
+        swatches: vec![ExportLegendSwatch {
+            label: "Legend".to_owned(),
+            rgb: [255, 255, 255],
+            outline_only: false,
+        }],
+        extra_swatches: 0,
+    });
+    let kpi_table = (has_kpi_table && options.include_kpi_table).then(|| ExportKpiTable {
+        title: "Summary".to_owned(),
+        subtitle: None,
+        columns: vec![ExportKpiColumn {
+            label: "Col".to_owned(),
+            align_right: false,
+            monospace: false,
+        }],
+        rows: vec![vec!["1".to_owned()]],
+        total_rows: 1,
+    });
+    let caption = options
+        .include_caption
+        .then(|| options.caption_text.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let provenance = (options.include_caption && has_provenance).then(|| "provenance".to_owned());
+    let spec = CartographicOverlaySpec {
+        layout: ExportMapLayout::PrintableTemplate,
+        scale_factor: options.scale_factor,
+        pixels_per_point: eff_ppp,
+        m_per_pt: eff_m_per_pt,
+        heading_deg: 0.0,
+        include_scale_bar: options.include_scale_bar,
+        include_north_arrow: options.include_north_arrow,
+        include_colorbar: options.include_colorbar,
+        include_kpi_table: options.include_kpi_table,
+        include_crs_badge: options.include_crs_badge,
+        colorbar: None,
+        legend,
+        kpi_table,
+        caption,
+        provenance,
+        crs: ExportCrsProvenance::default(),
+        vector_labels: Vec::new(),
+        swipe_divider: None,
+        fallback_font: None,
+    };
+    let plan = plan_template_layout(scaled_w, scaled_h, &spec)?;
+    Ok(PngExportBoundsPreview {
+        out_width: plan.out_width,
+        out_height: plan.out_height,
+    })
+}
 
 const BG_CARD: [u8; 4] = [11, 19, 32, 204];
 const BORDER_SUBTLE: [u8; 4] = [168, 185, 155, 130];
@@ -246,8 +367,8 @@ struct OverlayMetrics {
 
 impl OverlayMetrics {
     fn from_canvas(width: u32, height: u32, pixels_per_point: f32) -> Self {
-        let ppp = if pixels_per_point.is_finite() {
-            pixels_per_point.clamp(0.75, 4.0)
+        let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point.clamp(MIN_EXPORT_PPP, MAX_EXPORT_PPP)
         } else {
             1.0
         };
@@ -255,8 +376,8 @@ impl OverlayMetrics {
             ppp,
             width_pt: (width as f32) / ppp,
             height_pt: (height as f32) / ppp,
-            font_px: (11.5 * ppp).clamp(8.0, 48.0),
-            tick_font_px: (10.0 * ppp).clamp(7.5, 42.0),
+            font_px: (11.5 * ppp).clamp(8.0, 96.0),
+            tick_font_px: (10.0 * ppp).clamp(7.5, 84.0),
             margin: (16.0 * ppp).round() as i32,
             border_t: (1.0 * ppp).round().max(1.0) as i32,
         }
@@ -327,12 +448,14 @@ fn draw_scale_bar(
     {
         return None;
     }
+    let (eff_ppp, eff_m_per_pt) =
+        resolve_effective_ppp_and_m_per_pt(spec.pixels_per_point, spec.m_per_pt);
     let max_w_pt = (m.width_pt * 0.35).clamp(48.0, 160.0);
-    if spec.m_per_pt * f64::from(max_w_pt) > 10_000_000.0 {
+    if eff_m_per_pt * f64::from(max_w_pt) > 10_000_000.0 {
         return None;
     }
-    let (label, bar_w_pt) = compute_scale_bar(spec.m_per_pt, max_w_pt);
-    let bar_w_px = (bar_w_pt * m.ppp).round().max(8.0) as i32;
+    let (label, bar_w_pt) = compute_scale_bar(eff_m_per_pt, max_w_pt);
+    let bar_w_px = (bar_w_pt * eff_ppp).round().max(8.0) as i32;
     let tm = font.measure(&label, m.tick_font_px);
     let pad_x = (10.0 * m.ppp).round() as i32;
     let content_w = bar_w_px.max(tm.width_px);
@@ -463,8 +586,9 @@ fn draw_colorbar_content(
     }
     canvas.stroke_rect(bar_x, bar_y, bar_w, bar_h, m.border_t, BORDER_SUBTLE);
 
-    let min_s = format::format_scalar(cb.min);
-    let max_s = format::format_scalar(cb.max);
+    let tick_units = (!cb.log10_db).then_some(cb.units.as_deref()).flatten();
+    let min_s = format::format_colorbar_tick(cb.min, tick_units);
+    let max_s = format::format_colorbar_tick(cb.max, tick_units);
     let tick_y = bar_y + bar_h + (4.0 * m.ppp).round() as i32;
     let min_tm = font.measure(&min_s, m.tick_font_px);
     let max_tm = font.measure(&max_s, m.tick_font_px);
@@ -583,7 +707,7 @@ fn draw_vector_labels(
         } else {
             11.0
         };
-        let font_px = (pt * m.ppp).clamp(8.0, 64.0);
+        let font_px = (pt * m.ppp).clamp(8.0, 128.0);
         let tm = font.measure(text, font_px);
         if tm.width_px <= 0 {
             continue;
@@ -638,7 +762,7 @@ fn draw_swipe_side_badge(
     let pad_y = (3.0 * m.ppp).round().max(2.0) as i32;
     let gap = (10.0 * m.ppp).round() as i32;
     let edge_margin = (8.0 * m.ppp).round() as i32;
-    let font_px = (11.0 * m.ppp).clamp(8.0, 44.0);
+    let font_px = (11.0 * m.ppp).clamp(8.0, 88.0);
 
     let avail_w = if align_left_of_divider {
         (split_x - gap - edge_margin).max(0)
@@ -870,11 +994,8 @@ pub(super) fn plan_template_layout(
     spec: &CartographicOverlaySpec,
 ) -> Result<TemplateLayoutPlan, String> {
     let _ = validate_png_canvas_bounds(map_w, map_h)?;
-    let ppp = if spec.pixels_per_point.is_finite() {
-        spec.pixels_per_point.clamp(0.75, 4.0)
-    } else {
-        1.0
-    };
+    let (ppp, eff_m_per_pt) =
+        resolve_effective_ppp_and_m_per_pt(spec.pixels_per_point, spec.m_per_pt);
     let margin = (16.0 * ppp).round() as i32;
     let gap = (12.0 * ppp).round() as i32;
 
@@ -927,13 +1048,13 @@ pub(super) fn plan_template_layout(
 
     let map_w_pt = (map_w as f32) / ppp;
     let scale_bar_label = if spec.include_scale_bar
-        && spec.m_per_pt.is_finite()
-        && spec.m_per_pt > 0.0
+        && eff_m_per_pt.is_finite()
+        && eff_m_per_pt > 0.0
         && map_w_pt >= 120.0
     {
         let max_w_pt = (map_w_pt * 0.35).clamp(48.0, 180.0);
-        if spec.m_per_pt * f64::from(max_w_pt) <= 10_000_000.0 {
-            let (label, bar_w_pt) = compute_scale_bar(spec.m_per_pt, max_w_pt);
+        if eff_m_per_pt * f64::from(max_w_pt) <= 10_000_000.0 {
+            let (label, bar_w_pt) = compute_scale_bar(eff_m_per_pt, max_w_pt);
             let bar_w_px = (bar_w_pt * ppp).round().max(8.0) as i32;
             Some((label, bar_w_px))
         } else {
@@ -1114,8 +1235,8 @@ fn draw_template_header(
     let pad_x = (10.0 * m.ppp).round() as i32;
     let pad_y = (7.0 * m.ppp).round() as i32;
     let max_w = (rect.w - pad_x * 2).max(16);
-    let title_px = (14.0 * m.ppp).clamp(10.0, 56.0);
-    let sub_px = (10.5 * m.ppp).clamp(8.0, 42.0);
+    let title_px = (14.0 * m.ppp).clamp(10.0, 112.0);
+    let sub_px = (10.5 * m.ppp).clamp(8.0, 84.0);
 
     let mut cur_y = rect.y + pad_y;
     if let Some(caption) = spec
@@ -1303,7 +1424,7 @@ fn draw_template_kpi_table(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let sub_px = (9.5 * m.ppp).clamp(7.5, 36.0);
+        let sub_px = (9.5 * m.ppp).clamp(7.5, 72.0);
         let sub_clipped = sans.clip_to_width(sub, sub_px, inner_w);
         canvas.draw_text(
             sans,
@@ -1345,7 +1466,7 @@ fn draw_template_kpi_table(
         cx += cw + col_gap;
     }
 
-    let cell_px = (9.5 * m.ppp).clamp(7.5, 34.0);
+    let cell_px = (9.5 * m.ppp).clamp(7.5, 68.0);
     let row_h = (17.0 * m.ppp).round() as i32;
     let mut cur_y = rect.y + title_bar_h + (4.0 * m.ppp).round() as i32;
     let bottom_limit = rect.y + rect.h - (6.0 * m.ppp).round() as i32;
@@ -1471,7 +1592,7 @@ fn draw_template_crs_badge(
     );
 
     if let Some(warn) = warning {
-        let warn_px = (9.0 * m.ppp).clamp(7.0, 34.0);
+        let warn_px = (9.0 * m.ppp).clamp(7.0, 68.0);
         let warn_clipped = sans.clip_to_width(&warn, warn_px, max_w);
         let tm = sans.measure(&clipped, m.tick_font_px);
         canvas.draw_text(
@@ -1485,11 +1606,80 @@ fn draw_template_crs_badge(
     }
 }
 
+/// Bilinearly upscale an RGBA8 buffer by an exact integer factor `2` for
+/// high-DPI `2× Print` cartographic exports so map imagery stays smooth while
+/// vector labels, scale bar, colorbar, legend, and frame render at crisp 2×
+/// print resolution.
+fn upscale_rgba8_2x(width: u32, height: u32, src: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let dst_w = width
+        .checked_mul(2)
+        .ok_or_else(|| "2× export width overflow".to_owned())?;
+    let dst_h = height
+        .checked_mul(2)
+        .ok_or_else(|| "2× export height overflow".to_owned())?;
+    let dst_bytes = validate_png_canvas_bounds(dst_w, dst_h)?;
+    let mut dst = vec![0u8; dst_bytes];
+    let sw = width as usize;
+    let sh = height as usize;
+    let dw = dst_w as usize;
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
+    for dy in 0..(dst_h as usize) {
+        // Sample center mapping: src_y = (dy + 0.5) * 0.5 - 0.5 = (dy - 0.5) * 0.5.
+        let sy_num = dy as isize * 2 - 1;
+        let y0 = (sy_num.div_euclid(4)).clamp(0, max_y as isize) as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy1 = if sy_num < 0 || y0 == y1 {
+            0u32
+        } else {
+            (sy_num.rem_euclid(4)) as u32
+        };
+        let wy0 = 4 - wy1;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let dst_row = dy * dw * 4;
+
+        for dx in 0..dw {
+            let sx_num = dx as isize * 2 - 1;
+            let x0 = (sx_num.div_euclid(4)).clamp(0, max_x as isize) as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let wx1 = if sx_num < 0 || x0 == x1 {
+                0u32
+            } else {
+                (sx_num.rem_euclid(4)) as u32
+            };
+            let wx0 = 4 - wx1;
+
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+            let out_i = dst_row + dx * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[i00 + c]) * w00
+                    + u32::from(src[i10 + c]) * w10
+                    + u32::from(src[i01 + c]) * w01
+                    + u32::from(src[i11 + c]) * w11
+                    + 8;
+                dst[out_i + c] = (sum >> 4) as u8;
+            }
+        }
+    }
+    Ok((dst_w, dst_h, dst))
+}
+
 /// Composite a captured `width × height` sRGB RGBA8 viewport according to
-/// `spec.layout` off the UI thread, returning `(out_width, out_height, rgba)`:
+/// `spec.layout` and `spec.scale_factor` off the UI thread, returning
+/// `(out_width, out_height, rgba)`:
 ///
 /// - [`ExportMapLayout::ViewportOverlay`] composites translucent corner badges
-///   directly onto `pixels` in place (zero extra buffer allocation).
+///   directly onto `pixels` in place (or onto the 2× print buffer when
+///   `Print2x` is selected).
 /// - [`ExportMapLayout::PrintableTemplate`] allocates a framed canvas obeying
 ///   `MAX_PNG_ENCODE_SIDE` (`16_384`) and `MAX_PNG_ENCODE_BYTES` (`256 MiB` /
 ///   `64 MiPx`), blits `pixels` 1:1 (preserving exact `m_per_pt` scale-bar
@@ -1510,25 +1700,50 @@ pub(crate) fn composite_cartographic_export(
         ));
     }
 
-    match spec.layout {
+    let mut scaled_spec_owned;
+    let (width, height, effective_spec) = if spec.scale_factor == ExportScaleFactor::Print2x {
+        let (sw, sh, upscaled) = upscale_rgba8_2x(width, height, &pixels)?;
+        pixels = upscaled;
+        scaled_spec_owned = spec.clone();
+        let base_ppp = if spec.pixels_per_point.is_finite() && spec.pixels_per_point > 0.0 {
+            spec.pixels_per_point
+        } else {
+            1.0
+        };
+        let (eff_ppp, eff_m_per_pt) =
+            resolve_effective_ppp_and_m_per_pt(base_ppp * 2.0, spec.m_per_pt);
+        scaled_spec_owned.pixels_per_point = eff_ppp;
+        scaled_spec_owned.m_per_pt = eff_m_per_pt;
+        (sw, sh, &scaled_spec_owned)
+    } else {
+        (width, height, spec)
+    };
+
+    match effective_spec.layout {
         ExportMapLayout::ViewportOverlay => {
-            composite_cartographic_overlays(width, height, &mut pixels, spec);
+            composite_cartographic_overlays(width, height, &mut pixels, effective_spec);
             Ok((width, height, pixels))
         }
         ExportMapLayout::PrintableTemplate => {
-            let plan = plan_template_layout(width, height, spec)?;
+            let plan = plan_template_layout(width, height, effective_spec)?;
             let out_bytes = validate_png_canvas_bounds(plan.out_width, plan.out_height)?;
-            let sans = DejaVuRasterizer::with_fallback(spec.fallback_font.clone());
+            let sans = DejaVuRasterizer::with_fallback(effective_spec.fallback_font.clone());
 
             // Composite projected vector labels & active swipe divider onto the
             // exact `width × height` captured viewport buffer BEFORE 1:1 blitting
             // so `Canvas::blend_px` hard-clips every pixel to the map frame.
-            if (!spec.vector_labels.is_empty() || spec.swipe_divider.is_some())
+            if (!effective_spec.vector_labels.is_empty() || effective_spec.swipe_divider.is_some())
                 && let Some(ref sans) = sans
                 && let Some(mut vp_canvas) = Canvas::new(width, height, &mut pixels)
             {
-                let vp_metrics = OverlayMetrics::from_canvas(width, height, spec.pixels_per_point);
-                composite_map_viewport_annotations(&mut vp_canvas, sans, spec, &vp_metrics);
+                let vp_metrics =
+                    OverlayMetrics::from_canvas(width, height, effective_spec.pixels_per_point);
+                composite_map_viewport_annotations(
+                    &mut vp_canvas,
+                    sans,
+                    effective_spec,
+                    &vp_metrics,
+                );
             }
 
             let mut out_rgba = vec![0u8; out_bytes];
@@ -1546,7 +1761,7 @@ pub(crate) fn composite_cartographic_export(
                 let m = OverlayMetrics::from_canvas(
                     plan.out_width,
                     plan.out_height,
-                    spec.pixels_per_point,
+                    effective_spec.pixels_per_point,
                 );
                 canvas.stroke_rect(
                     plan.map_rect.x - m.border_t,
@@ -1558,11 +1773,12 @@ pub(crate) fn composite_cartographic_export(
                 );
 
                 if let Some(sans) = sans {
-                    let mono = DejaVuRasterizer::mono_with_fallback(spec.fallback_font.clone());
+                    let mono =
+                        DejaVuRasterizer::mono_with_fallback(effective_spec.fallback_font.clone());
                     let mono_ref = mono.as_ref().unwrap_or(&sans);
 
                     if let Some(rect) = plan.header_rect {
-                        draw_template_header(&mut canvas, &sans, rect, spec, &m);
+                        draw_template_header(&mut canvas, &sans, rect, effective_spec, &m);
                     }
                     if let Some(rect) = plan.north_arrow_rect {
                         let radius = (rect.w.min(rect.h) as f32) * 0.46;
@@ -1573,7 +1789,7 @@ pub(crate) fn composite_cartographic_export(
                             &sans,
                             [cx, cy],
                             radius,
-                            spec.heading_deg,
+                            effective_spec.heading_deg,
                             &m,
                             CardPalette {
                                 bg: PANEL_BG,
@@ -1581,11 +1797,13 @@ pub(crate) fn composite_cartographic_export(
                             },
                         );
                     }
-                    if let (Some(rect), Some(legend)) = (plan.legend_rect, effective_legend(spec)) {
+                    if let (Some(rect), Some(legend)) =
+                        (plan.legend_rect, effective_legend(effective_spec))
+                    {
                         draw_template_legend(&mut canvas, &sans, rect, legend, &m);
                     }
                     if let (Some(rect), Some(kpi)) =
-                        (plan.kpi_table_rect, effective_kpi_table(spec))
+                        (plan.kpi_table_rect, effective_kpi_table(effective_spec))
                     {
                         let _ =
                             draw_template_kpi_table(&mut canvas, &sans, mono_ref, rect, kpi, &m);
@@ -1607,7 +1825,7 @@ pub(crate) fn composite_cartographic_export(
                         );
                     }
                     if let Some(rect) = plan.crs_badge_rect {
-                        draw_template_crs_badge(&mut canvas, &sans, rect, &spec.crs, &m);
+                        draw_template_crs_badge(&mut canvas, &sans, rect, &effective_spec.crs, &m);
                     }
                 }
             }

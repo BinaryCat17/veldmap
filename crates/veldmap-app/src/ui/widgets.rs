@@ -46,6 +46,24 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
     current: T,
     options: &[(T, &str)],
 ) -> Option<T> {
+    segmented_control_iter(ui, current, options.iter().map(|&(v, l)| (v, l, None)))
+}
+
+/// Compact horizontal segmented control with optional per-segment hover
+/// tooltips, returning `Some(new_value)` on click.
+pub(crate) fn segmented_control_with_tooltips<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: T,
+    options: &[(T, &str, Option<&str>)],
+) -> Option<T> {
+    segmented_control_iter(ui, current, options.iter().copied())
+}
+
+fn segmented_control_iter<'a, T: Copy + PartialEq + 'a>(
+    ui: &mut egui::Ui,
+    current: T,
+    options: impl IntoIterator<Item = (T, &'a str, Option<&'a str>)>,
+) -> Option<T> {
     let mut picked = None;
     egui::Frame::NONE
         .fill(theme::INPUT_WELL_BG)
@@ -55,7 +73,8 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for &(value, label) in options {
+                ui.spacing_mut().button_padding.x = 4.5;
+                for (value, label, tooltip) in options {
                     let active = value == current;
                     let fill = if active {
                         theme::ACCENT_FILL_SUBTLE
@@ -80,7 +99,11 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
                             .fill(fill)
                             .stroke(stroke)
                             .corner_radius(4.0);
-                    if ui.add(btn).clicked() && !active {
+                    let mut resp = ui.add(btn);
+                    if let Some(tip) = tooltip {
+                        resp = resp.on_hover_text(tip);
+                    }
+                    if resp.clicked() && !active {
                         picked = Some(value);
                     }
                 }

@@ -68,6 +68,10 @@ pub(crate) struct ReliefSummary {
     pub(crate) slope_max_deg: f32,
     pub(crate) colormap: ColormapId,
     pub(crate) invert_colormap: bool,
+    pub(crate) elev_min_m: f32,
+    pub(crate) elev_max_m: f32,
+    pub(crate) elev_colormap: ColormapId,
+    pub(crate) elev_invert_colormap: bool,
     pub(crate) scale: f64,
     pub(crate) offset: f64,
     pub(crate) vertical_label: Option<String>,
@@ -140,7 +144,13 @@ pub(crate) struct LayerSummary {
 
 impl LayerSummary {
     pub(crate) fn is_terrain_drape(&self) -> bool {
-        matches!(&self.kind, LayerSummaryKind::DemMosaic(dm) if dm.terrain_drape)
+        matches!(
+            &self.kind,
+            LayerSummaryKind::DemMosaic(dm)
+                if dm.terrain_drape
+                    && dm.relief.mode == ReliefMode::Hillshade
+                    && dm.relief.blend_mode == ReliefBlendMode::Multiply
+        )
     }
 
     pub(crate) fn is_reloading(&self) -> bool {
@@ -597,6 +607,15 @@ fn relief_colorbar(title: String, relief: &ReliefStyle) -> Option<ColorbarInfo> 
             colormap: ColormapId::AspectCyclic,
             invert_colormap: false,
         }),
+        ReliefMode::Elevation => Some(ColorbarInfo {
+            title: format!("{title} · Elevation"),
+            units: Some("m".to_owned()),
+            min: f64::from(relief.elev_min_m()),
+            max: f64::from(relief.elev_max_m()),
+            log10_db: false,
+            colormap: relief.elev_colormap(),
+            invert_colormap: relief.elev_invert_colormap(),
+        }),
     }
 }
 
@@ -719,9 +738,14 @@ impl OverlayLayer {
                 }
                 TimelineCompareMode::CrossFade { .. } => None,
             },
-            LayerKind::DemMosaic(dm) => relief_colorbar(self.name().to_owned(), dm.style()),
+            LayerKind::DemMosaic(dm) => {
+                if dm.too_coarse() {
+                    return None;
+                }
+                relief_colorbar(self.name().to_owned(), dm.style())
+            }
             LayerKind::CatalogMosaic(cm) => {
-                if cm.is_too_coarse() {
+                if cm.is_too_coarse() || cm.visible_open_scenes() == 0 {
                     return None;
                 }
                 let style = cm.band_math_style();

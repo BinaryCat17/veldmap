@@ -143,7 +143,7 @@ impl VisibleGeocellsSnapshot {
 }
 
 struct DemMosaicFrameSnapshot {
-    too_coarse: bool,
+    lod_tier: super::dem_mosaic::DemMosaicLodTier,
     visible_geocells: VisibleGeocellsSnapshot,
     active_stream_count: usize,
     source_pixel_size_m: Option<(f64, f64)>,
@@ -152,7 +152,7 @@ struct DemMosaicFrameSnapshot {
 impl DemMosaicFrameSnapshot {
     fn capture(dm: &super::dem_mosaic::DemMosaicLayerData) -> Self {
         Self {
-            too_coarse: dm.too_coarse(),
+            lod_tier: dm.lod_tier(),
             visible_geocells: VisibleGeocellsSnapshot::capture(dm.visible_geocells()),
             active_stream_count: dm.active_stream_count(),
             source_pixel_size_m: dm.source_pixel_size_m(),
@@ -160,7 +160,7 @@ impl DemMosaicFrameSnapshot {
     }
 
     fn differs_from(&self, dm: &super::dem_mosaic::DemMosaicLayerData) -> bool {
-        self.too_coarse != dm.too_coarse()
+        self.lod_tier != dm.lod_tier()
             || self.visible_geocells.as_slice() != dm.visible_geocells()
             || self.active_stream_count != dm.active_stream_count()
             || self.source_pixel_size_m != dm.source_pixel_size_m()
@@ -571,11 +571,16 @@ impl OverlayManager {
                             .iter()
                             .any(|above| !above.is_terrain_drape())
                     };
+                    let can_move_down = if layer.is_terrain_drape() {
+                        false
+                    } else {
+                        layers[..idx].iter().any(|below| !below.is_terrain_drape())
+                    };
                     layer.to_summary_with_network(
                         in_flight,
                         pass_active,
                         can_move_up,
-                        idx > 0,
+                        can_move_down,
                         is_offline,
                         auto_stream_paused,
                     )

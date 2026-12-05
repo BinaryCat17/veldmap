@@ -2,7 +2,9 @@
 //! 5-tier Omnibar, and bottom Status Bar) for [`VeldmapApp`].
 
 use crate::format;
-use crate::layers::{DemMosaicOpenRequest, LayerSummaryKind, MAX_DEM_MOSAIC_LOAD_MPP, OverlayEdit};
+use crate::layers::{
+    DemMosaicOpenRequest, LayerSummaryKind, MAX_DEM_MOSAIC_REGIONAL_MPP, OverlayEdit,
+};
 use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
 use crate::ui::WorkspaceCommand;
@@ -109,7 +111,7 @@ impl VeldmapApp {
                 let viewport_mpp = self
                     .camera
                     .metres_per_pixel(self.viewport.viewport_height_px());
-                let notice = if viewport_mpp > MAX_DEM_MOSAIC_LOAD_MPP {
+                let notice = if viewport_mpp > MAX_DEM_MOSAIC_REGIONAL_MPP {
                     "Added Global Terrain (COP-DEM 30 m). Zoom in to stream terrain tiles."
                 } else {
                     "Added Global Terrain (COP-DEM 30 m)."
@@ -346,6 +348,12 @@ impl VeldmapApp {
                         bm.pose.height_m,
                         bm.pose.heading_deg,
                     );
+                    needs_repaint = true;
+                }
+                TopBarAction::RenameBookmark(idx, name) => {
+                    let _ = self
+                        .storage
+                        .mutate_session(|s| s.rename_bookmark(idx, name));
                     needs_repaint = true;
                 }
                 TopBarAction::DeleteBookmark(idx) => {
